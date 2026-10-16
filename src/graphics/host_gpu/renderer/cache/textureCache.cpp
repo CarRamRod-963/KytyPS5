@@ -423,6 +423,10 @@ void TextureCache::UntrackImageHead(ImageId id) {
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
 		MarkAsMaybeDirty(id, image);
+	} else {
+		// Stores into the image's own bytes on the unwatched page no longer fault. Hash the edges
+		// while the page is still watched and compare them at the next refresh.
+		image.MarkMaybeCpuDirty();
 	}
 	if (size != 0) {
 		m_page_manager.UpdatePageWatchers<false>(begin, size);
@@ -442,6 +446,8 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
 		MarkAsMaybeDirty(id, image);
+	} else {
+		image.MarkMaybeCpuDirty();
 	}
 	if (size != 0) {
 		m_page_manager.UpdatePageWatchers<false>(address, size);
@@ -1329,9 +1335,21 @@ void TextureCache::RefreshImage(ImageId id) {
 	     m_slot_images[image.depth_id].info.samples != 1)) {
 		return;
 	}
+	// An image tracked in part is maybe-dirty for stores into its bytes on the unwatched edge
+	// pages. With readback on, a GPU-written image's own bytes land there without a fault (as for
+	// MarkDirtyIfEdgesModified): changed edges prove no guest store then.
+	const bool own_readback =
+	    image.IsGpuModified() && image.IsTracked() && image.track_addr < image.track_addr_end &&
+	    (image.track_addr != image.info.data.address ||
+	     image.track_addr_end != image.info.data.End()) &&
+	    (m_readback_linear_images || m_readback_tiled_images || m_readback_storage_images);
 	TrackImage(id);
 	if (image.IsMaybeCpuDirty()) {
-		image.ResolveMaybeCpuHash(image.HashGuestEdges());
+		if (own_readback) {
+			image.ClearMaybeCpuDirty();
+		} else {
+			image.ResolveMaybeCpuHash(image.HashGuestEdges());
+		}
 	}
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {

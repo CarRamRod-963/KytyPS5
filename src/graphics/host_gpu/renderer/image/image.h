@@ -89,6 +89,7 @@ public:
 		m_maybe_cpu_dirty = false;
 		m_cpu_dirty       = hash != m_maybe_cpu_hash;
 	}
+	void ClearMaybeCpuDirty() { m_maybe_cpu_dirty = false; }
 
 	void RefreshComplete() {
 		m_cpu_dirty       = false;
