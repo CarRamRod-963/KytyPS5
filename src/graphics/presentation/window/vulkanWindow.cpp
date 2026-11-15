@@ -698,6 +698,23 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.multiViewport                        = VK_TRUE;
 	device_features.fillModeNonSolid                      = VK_TRUE;
 	device_features.vertexPipelineStoresAndAtomics       = VK_TRUE;
+	// Large tables of which the guest uses a little (the BDA page table) bind memory in pages
+	// when the queue can bind sparse memory and unbound pages read as zeros.
+	{
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+		graphics.sparse_buffer_residency_enabled =
+		    supported2.features.sparseBinding && supported2.features.sparseResidencyBuffer &&
+		    graphics.physical_device_properties.sparseProperties.residencyNonResidentStrict &&
+		    queue_family < families.size() &&
+		    (families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding);
+		device_features.sparseBinding         = graphics.sparse_buffer_residency_enabled;
+		device_features.sparseResidencyBuffer = graphics.sparse_buffer_residency_enabled;
+		LOGF("Vulkan sparse buffer residency: %s\n",
+		     graphics.sparse_buffer_residency_enabled ? "true" : "false");
+	}
 	// Storage image sample counts beyond 1x require the feature.
 	if (!device_features.shaderStorageImageMultisample) {
 		graphics.physical_device_properties.limits.storageImageSampleCounts =

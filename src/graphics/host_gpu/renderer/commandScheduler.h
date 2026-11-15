@@ -88,6 +88,11 @@ public:
 	CommandBuffer&                 Current();
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
 	[[nodiscard]] bool             IsFree(uint64_t tick);
+	// The next submission waits until the timeline `semaphore` reaches `value`, which a queue
+	// operation submitted before it signals (SparseBuffer binds memory that way).
+	void WaitBeforeNextSubmit(vk::Semaphore semaphore, uint64_t value);
+	// The value WaitBeforeNextSubmit asked the next submission to wait for, or 0.
+	[[nodiscard]] uint64_t NextSubmitWaitValue() const noexcept { return m_next_wait_value; }
 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
 	[[nodiscard]] DynamicState&    GetDynamicState() noexcept { return m_dynamic_state; }
 	[[nodiscard]] GpuTimestamps&   GetTimestamps() noexcept { return m_timestamps; }
@@ -141,6 +146,8 @@ private:
 	MasterSemaphore              m_master;
 	const char*                  m_name;
 	CommandLog::Ring             m_command_log;
+	vk::Semaphore                m_next_wait_semaphore = nullptr;
+	uint64_t                     m_next_wait_value     = 0;
 	RenderContext&               m_context;
 	GraphicContext&              m_graphics;
 	CommandPool                  m_command_pool;

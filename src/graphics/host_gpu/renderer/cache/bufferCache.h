@@ -122,7 +122,9 @@ public:
 		EXIT("BufferCache: invalid utility-buffer usage\n");
 	}
 	[[nodiscard]] const Buffer* GetGdsBuffer() const noexcept { return &m_gds_buffer; }
-	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
+	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return m_bda_pagetable_buffer.get(); }
+	// The page table's sparse buffer, or null when the device binds the whole table at once.
+	[[nodiscard]] SparseBuffer* GetSparseBdaPageTable() noexcept { return m_bda_pagetable_sparse; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	// An upload source holding the guest bytes of the range, whatever buffers hold of it.
@@ -419,7 +421,10 @@ private:
 	CommandScheduler&                                 m_scheduler;
 	FaultManager                                      m_fault_manager;
 	Buffer                                            m_gds_buffer;
-	Buffer                                            m_bda_pagetable_buffer;
+	// Indexed by guest page (BDA_PAGETABLE_SIZE): sparse where the device allows it, since the
+	// guest uses a small part of its address space.
+	std::unique_ptr<Buffer>                            m_bda_pagetable_buffer;
+	SparseBuffer*                                      m_bda_pagetable_sparse = nullptr;
 	Common::SlotVector<Buffer>                        m_slot_buffers;
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;

@@ -2948,6 +2948,7 @@ public:
   }
   void SkipRasterizationCases(u32 count) { m_skipped_cases += count; }
   bool m_native_indirect_draws = false;
+  bool m_sparse_residency = false;
   [[nodiscard]] u32 SkippedCaseCount() const { return m_skipped_cases; }
   [[nodiscard]] GraphicContext &RuntimeContext() {
     EnsureRuntimeContext();
@@ -10344,6 +10345,143 @@ public:
     }
     DestroyBuffer(&readback);
     std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // The BDA page table binds memory only for the table pages guest buffers use:
+  // their entries hold the buffers' addresses, the rest of a bound page reads
+  // zero (it was zeroed before it was bound), and pages no buffer reached read
+  // zero without memory.
+  void CheckBdaPageTableResidency() {
+    constexpr const char *name = "BdaPageTableResidency";
+    if (!m_sparse_residency) {
+      std::printf("[gpu]     %-32s skipped (no sparse buffer residency)\n",
+                  name);
+      return;
+    }
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    auto &cache = context.GetBufferCache();
+    auto *sparse = cache.GetSparseBdaPageTable();
+    Require(name, "sparse table",
+            sparse != nullptr && sparse == cache.GetBdaPageTableBuffer() &&
+                sparse->ResidentBytes() == 0,
+            "the page table was not sparse or bound memory before any buffer");
+    const uint64_t table_page = sparse->PageSize();
+    const auto table_offset = [](uint64_t address) {
+      return BufferCache::PageIndex(address) * sizeof(vk::DeviceAddress);
+    };
+    // Guest bytes one table page covers.
+    const uint64_t window = table_page / sizeof(vk::DeviceAddress) * page;
+    const uint64_t a = 0x0000000207b00000ull;
+    const uint64_t c = a + 4 * page;
+    // Two pages on each side of the next window boundary after `a`.
+    const uint64_t d = (a / window + 1) * window - 2 * page;
+    const uint64_t b = LibKernel::Memory::kExtendedMemoryBase + 0x10000000ull;
+    struct Registration {
+      uint64_t address;
+      uint64_t pages;
+      vk::DeviceAddress device_address = 0;
+    };
+    std::array<Registration, 4> buffers{{{a, 2}, {c, 1}, {d, 4}, {b, 3}}};
+    for (auto &registration : buffers) {
+      const auto id =
+          cache.FindBuffer(registration.address, registration.pages * page);
+      const auto &buffer = cache.GetBuffer(id);
+      Require(name, "registration",
+              buffer.CpuAddress() == registration.address &&
+                  buffer.Size() == registration.pages * page,
+              "a test buffer was merged with another one");
+      registration.device_address = buffer.BufferDeviceAddress();
+    }
+    // The last registration bound a page: the next submission must wait for the
+    // bind.
+    Require(
+        name, "bind ordering", scheduler.NextSubmitWaitValue() != 0,
+        "the scheduler's next submission does not wait for the sparse bind");
+    // a, c and d's first half share one window; d's second half and b have one
+    // each.
+    Require(name, "bound pages", sparse->ResidentBytes() == 3 * table_page,
+            "the table bound pages no buffer needed, or missed one");
+    for (const auto &registration : buffers) {
+      for (uint64_t index = 0; index < registration.pages; ++index) {
+        Require(name, "bound entries",
+                sparse->IsResident(
+                    table_offset(registration.address + index * page)),
+                "an entry of a registered buffer has no memory");
+      }
+    }
+    // Entries to read back: every registered page, then entries that must read
+    // zero.
+    std::vector<uint64_t> offsets;
+    std::vector<uint64_t> expected;
+    for (const auto &registration : buffers) {
+      for (uint64_t index = 0; index < registration.pages; ++index) {
+        offsets.push_back(table_offset(registration.address + index * page));
+        expected.push_back(registration.device_address + index * page);
+      }
+    }
+    const std::array<uint64_t, 4> zero_addresses{
+        a + 2 * page,           // next to a, in a bound page
+        b + 3 * page,           // past b, in a page bound for b
+        d + 4 * page,           // past d, in a page bound for d
+        0x0000000107b00000ull}; // a page no buffer reached
+    for (const auto address : zero_addresses) {
+      offsets.push_back(table_offset(address));
+      expected.push_back(0);
+    }
+    Require(name, "unbound probe",
+            !sparse->IsResident(table_offset(zero_addresses[3])),
+            "the probe of an unused page has memory");
+    auto readback =
+        CreateHostBuffer(name, offsets.size() * sizeof(vk::DeviceAddress),
+                         vk::BufferUsageFlagBits::eTransferDst, {});
+    std::vector<vk::BufferCopy> copies;
+    for (size_t index = 0; index < offsets.size(); ++index) {
+      copies.push_back({offsets[index], index * sizeof(vk::DeviceAddress),
+                        sizeof(vk::DeviceAddress)});
+    }
+    scheduler.Current().Handle().copyBuffer(sparse->Handle(), readback.buffer,
+                                            static_cast<u32>(copies.size()),
+                                            copies.data());
+    vk::BufferMemoryBarrier barrier{};
+    barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = readback.buffer;
+    barrier.size = readback.size;
+    scheduler.Current().Handle().pipelineBarrier(
+        vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+        {}, 0, nullptr, 1, &barrier, 0, nullptr);
+    scheduler.Finish();
+    const auto words = ReadBuffer(name, readback, offsets.size() * 2);
+    for (size_t index = 0; index < expected.size(); ++index) {
+      const auto actual =
+          uint64_t{words[index * 2]} | (uint64_t{words[index * 2 + 1]} << 32);
+      if (actual != expected[index]) {
+        std::printf("[gpu]     %s: entry %zu at table offset 0x%llx is 0x%llx, "
+                    "expected 0x%llx\n",
+                    name, index,
+                    static_cast<unsigned long long>(offsets[index]),
+                    static_cast<unsigned long long>(actual),
+                    static_cast<unsigned long long>(expected[index]));
+      }
+      Require(name,
+              index < expected.size() - zero_addresses.size() ? "entries"
+                                                              : "zero entries",
+              actual == expected[index],
+              "a sparse page-table entry did not hold its buffer's address or "
+              "zero");
+    }
+    DestroyBuffer(&readback);
+    std::printf("[gpu]     %-32s ok (page %llu KiB)\n", name,
+                static_cast<unsigned long long>(table_page >> 10u));
   }
 
   void CheckLargeSparseImageUpload() {
@@ -37887,6 +38025,7 @@ private:
         m_rasterization_supported;
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
     m_runtime_context.mesh_shader_enabled = true;
+    m_runtime_context.sparse_buffer_residency_enabled = m_sparse_residency;
     m_runtime_context.subgroup_size = SubgroupSize();
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
         .format = vk::Format::eBc1RgbaUnormBlock,
@@ -38270,6 +38409,28 @@ private:
     device_features.multiDrawIndirect = m_rasterization_supported;
     device_features.depthBounds = m_rasterization_supported;
     device_features.fragmentStoresAndAtomics = m_rasterization_supported;
+    // As the emulator does: the BDA page table binds pages on demand where the
+    // queue can bind sparse memory. KYTY_TEST_FLAT_BDA_TABLE=1 keeps the
+    // whole-table fallback.
+    {
+      u32 family_count = 0;
+      m_physical_device.getQueueFamilyProperties(&family_count, nullptr);
+      std::vector<vk::QueueFamilyProperties> families(family_count);
+      m_physical_device.getQueueFamilyProperties(&family_count,
+                                                 families.data());
+      vk::PhysicalDeviceProperties sparse_properties{};
+      m_physical_device.getProperties(&sparse_properties);
+      const char *flat = std::getenv("KYTY_TEST_FLAT_BDA_TABLE");
+      m_sparse_residency =
+          !(flat != nullptr && std::strcmp(flat, "1") == 0) &&
+          available_features.sparseBinding &&
+          available_features.sparseResidencyBuffer &&
+          sparse_properties.sparseProperties.residencyNonResidentStrict &&
+          (families[m_queue_family].queueFlags &
+           vk::QueueFlagBits::eSparseBinding);
+      device_features.sparseBinding = m_sparse_residency;
+      device_features.sparseResidencyBuffer = m_sparse_residency;
+    }
     m_native_indirect_draws = available_features.multiDrawIndirect &&
                               available_features.drawIndirectFirstInstance &&
                               available_features12.drawIndirectCount &&
@@ -76900,6 +77061,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
+    vulkan.CheckBdaPageTableResidency();
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
@@ -77194,6 +77356,7 @@ int main(int argc, char **argv) {
   CheckComputePrecompile(vulkan);
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
+  vulkan.CheckBdaPageTableResidency();
   vulkan.CheckBdaSyncUploads();
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();

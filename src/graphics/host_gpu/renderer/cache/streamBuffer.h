@@ -123,6 +123,11 @@ private:
 	void ReadMappedEdge(const uint8_t* source, uint64_t size, uint8_t* target) const;
 
 protected:
+	// Takes `handle`, a buffer without memory (sparse binding) that the derived class binds.
+	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer handle, uint64_t size);
+	// Destroys the handle before the derived class frees memory bound to it.
+	void DestroyHandle();
+
 	[[nodiscard]] GraphicContext&   Graphics() const noexcept { return *m_graphics; }
 	[[nodiscard]] CommandScheduler& Scheduler() const noexcept { return *m_scheduler; }
 
@@ -143,6 +148,72 @@ private:
 	uint32_t                      m_directory_handle = UINT32_MAX;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;
+};
+
+// A device buffer whose memory is bound page by page when a range is first used (sparse
+// residency): a large table of which only a few pages are ever written costs only those pages.
+// Pages without memory read as zeros and drop writes (residencyNonResidentStrict), and a page
+// gets memory zeroed before it is bound, so the buffer reads as if it were zero-filled whole.
+// Pages stay bound until the buffer is destroyed. Single-threaded, like the rest of the cache.
+//
+// Nothing waits on the host: a chunk of pages is zeroed by a fill submitted on the queue ahead
+// of its use, a bind waits on the queue for that fill, and the scheduler's next submission waits
+// for the bind (a timeline semaphore orders the three). Commands recorded before the bind and
+// submitted after it may see the new pages too, which read zero as unbound pages do.
+class SparseBuffer final: public Buffer {
+public:
+	// Whether the device can create one (GraphicContext::sparse_buffer_residency_enabled).
+	[[nodiscard]] static bool Supported(const GraphicContext& graphics) noexcept;
+
+	SparseBuffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::BufferUsageFlags flags,
+	             uint64_t size);
+	~SparseBuffer();
+	KYTY_CLASS_NO_COPY(SparseBuffer);
+
+	// Binds zeroed memory to every page of the range that has none, for the commands of the
+	// scheduler's next submission on.
+	void                   MakeResident(uint64_t offset, uint64_t size);
+	[[nodiscard]] bool     IsResident(uint64_t offset) const;
+	[[nodiscard]] uint64_t PageSize() const noexcept { return m_page_size; }
+	[[nodiscard]] uint64_t ResidentBytes() const noexcept { return m_resident_pages * m_page_size; }
+	// Device memory held: bound pages and the zeroed pages kept ready for the next binds.
+	[[nodiscard]] uint64_t AllocatedBytes() const noexcept {
+		return m_chunks.size() * ChunkPages * m_page_size;
+	}
+
+private:
+	// Pages are zeroed in chunks, one GPU fill each, ahead of their use.
+	static constexpr uint32_t ChunkPages = 32;
+	// Free zeroed pages below which the next chunk is zeroed.
+	static constexpr uint32_t ReservePages = 8;
+
+	struct Chunk {
+		VmaAllocation           allocation    = nullptr;
+		MemoryPriority::Object* memory        = nullptr;
+		vk::DeviceMemory        device_memory = nullptr;
+		uint64_t                memory_offset = 0;
+		uint32_t                used_pages    = 0;
+		// The timeline value the fill that zeroes the chunk signals.
+		uint64_t zeroed_value = 0;
+		// The fill's objects, until the fill completed.
+		vk::Buffer        fill_buffer  = nullptr;
+		vk::CommandBuffer fill_command = nullptr;
+		vk::Fence         fill_fence   = nullptr;
+	};
+
+	void AllocateChunk();
+	// Releases the objects of completed fills (all of them, waiting, with `wait`).
+	void ReleaseFills(bool wait);
+
+	uint64_t           m_page_size        = 0;
+	uint32_t           m_memory_type_bits = 0;
+	uint64_t           m_resident_pages   = 0;
+	std::vector<bool>  m_resident;
+	std::vector<Chunk> m_chunks;
+	vk::CommandPool    m_command_pool   = nullptr;
+	vk::Semaphore      m_timeline       = nullptr;
+	uint64_t           m_timeline_value = 0;
+	uint64_t           m_binds          = 0;
 };
 
 class StreamBuffer final: public Buffer {

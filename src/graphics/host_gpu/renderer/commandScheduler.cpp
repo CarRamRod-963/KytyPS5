@@ -426,8 +426,20 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	return m_command;
 }
 
+void CommandScheduler::WaitBeforeNextSubmit(vk::Semaphore semaphore, uint64_t value) {
+	EXIT_IF(semaphore == nullptr ||
+	        (m_next_wait_semaphore != nullptr && m_next_wait_semaphore != semaphore));
+	m_next_wait_semaphore = semaphore;
+	m_next_wait_value     = std::max(m_next_wait_value, value);
+}
+
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
+	if (m_next_wait_semaphore != nullptr) {
+		submit.AddWait(m_next_wait_semaphore, m_next_wait_value);
+		m_next_wait_semaphore = nullptr;
+		m_next_wait_value     = 0;
+	}
 
 	m_context.GetBufferCache().RecordAsyncDownloads();
 	m_command.EndRendering();

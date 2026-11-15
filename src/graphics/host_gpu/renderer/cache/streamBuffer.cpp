@@ -3,11 +3,13 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/gpuTiming.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstring>
 #include <immintrin.h>
 #include <numeric>
@@ -172,11 +174,274 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	}
 }
 
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer handle,
+               uint64_t size)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_buffer(handle), m_size(size) {
+	EXIT_IF(handle == nullptr || size == 0);
+}
+
 Buffer::~Buffer() {
+	DestroyHandle();
+}
+
+void Buffer::DestroyHandle() {
 	if (m_buffer != nullptr) {
 		m_graphics->device_addresses.Remove(m_directory_handle, m_scheduler->CurrentTick());
 		m_graphics->UntrackAllocation(m_memory, MemoryPriority::Class::Pinned);
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
+		m_buffer     = nullptr;
+		m_allocation = nullptr;
+		m_memory     = nullptr;
+	}
+}
+
+namespace {
+
+[[nodiscard]] vk::Buffer CreateSparseHandle(GraphicContext& graphics, vk::BufferUsageFlags flags,
+                                            uint64_t size) {
+	EXIT_IF(!SparseBuffer::Supported(graphics) || size == 0);
+	vk::BufferCreateInfo info {};
+	info.flags =
+	    vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+	info.size         = size;
+	info.usage        = flags;
+	vk::Buffer handle = nullptr;
+	const auto result = graphics.device.createBuffer(&info, nullptr, &handle);
+	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	return handle;
+}
+
+} // namespace
+
+bool SparseBuffer::Supported(const GraphicContext& graphics) noexcept {
+	return graphics.sparse_buffer_residency_enabled && graphics.allocator != nullptr;
+}
+
+SparseBuffer::SparseBuffer(GraphicContext& graphics, CommandScheduler& scheduler,
+                           vk::BufferUsageFlags flags, uint64_t size)
+    : Buffer(graphics, scheduler, CreateSparseHandle(graphics, flags, size), size) {
+	vk::MemoryRequirements requirements {};
+	graphics.device.getBufferMemoryRequirements(Handle(), &requirements);
+	EXIT_IF(requirements.alignment == 0 || requirements.memoryTypeBits == 0);
+	m_page_size        = requirements.alignment;
+	m_memory_type_bits = requirements.memoryTypeBits;
+	m_resident.assign(static_cast<size_t>((size + m_page_size - 1) / m_page_size), false);
+
+	vk::CommandPoolCreateInfo pool_info {};
+	pool_info.flags            = vk::CommandPoolCreateFlagBits::eTransient;
+	pool_info.queueFamilyIndex = graphics.queue_family;
+	EXIT_NOT_IMPLEMENTED(graphics.device.createCommandPool(&pool_info, nullptr, &m_command_pool) !=
+	                     vk::Result::eSuccess);
+	vk::SemaphoreTypeCreateInfo timeline_info {};
+	timeline_info.semaphoreType = vk::SemaphoreType::eTimeline;
+	timeline_info.initialValue  = 0;
+	vk::SemaphoreCreateInfo semaphore_info {};
+	semaphore_info.pNext = &timeline_info;
+	EXIT_NOT_IMPLEMENTED(graphics.device.createSemaphore(&semaphore_info, nullptr, &m_timeline) !=
+	                     vk::Result::eSuccess);
+	// The first pages of the reserve, zeroed while the renderer starts.
+	AllocateChunk();
+}
+
+SparseBuffer::~SparseBuffer() {
+	auto& device = Graphics().device;
+	// Fills and binds end before the memory they use is freed, and the buffer goes first.
+	vk::SemaphoreWaitInfo wait {};
+	wait.semaphoreCount = 1;
+	wait.pSemaphores    = &m_timeline;
+	wait.pValues        = &m_timeline_value;
+	EXIT_NOT_IMPLEMENTED(device.waitSemaphores(&wait, UINT64_MAX) != vk::Result::eSuccess);
+	ReleaseFills(true);
+	DestroyHandle();
+	for (auto& chunk: m_chunks) {
+		Graphics().UntrackAllocation(chunk.memory, MemoryPriority::Class::Pinned);
+		vmaFreeMemory(Graphics().allocator, chunk.allocation);
+	}
+	device.destroySemaphore(m_timeline, nullptr);
+	device.destroyCommandPool(m_command_pool, nullptr);
+}
+
+bool SparseBuffer::IsResident(uint64_t offset) const {
+	EXIT_IF(offset >= Size());
+	return m_resident[static_cast<size_t>(offset / m_page_size)];
+}
+
+void SparseBuffer::AllocateChunk() {
+	auto&      graphics = Graphics();
+	const auto bytes    = uint64_t {ChunkPages} * m_page_size;
+
+	VkMemoryRequirements requirements {};
+	requirements.size           = bytes;
+	requirements.alignment      = m_page_size;
+	requirements.memoryTypeBits = m_memory_type_bits;
+	VmaAllocationCreateInfo info {};
+	info.requiredFlags   = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	uint32_t memory_type = UINT32_MAX;
+	if (vmaFindMemoryTypeIndex(graphics.allocator, m_memory_type_bits, &info, &memory_type) !=
+	    VK_SUCCESS) {
+		info.requiredFlags = 0;
+		memory_type        = UINT32_MAX;
+	}
+	// Shaders read the pages without a cache lookup that could mark them used (as Buffer).
+	auto pooled = info;
+	graphics.PreparePriorityAllocation(pooled, MemoryPriority::Class::Pinned, memory_type);
+	Chunk             chunk {};
+	VmaAllocationInfo result_info {};
+	auto result = vmaAllocateMemory(graphics.allocator, &requirements, &pooled, &chunk.allocation,
+	                                &result_info);
+	if (result != VK_SUCCESS && pooled.pool != nullptr) {
+		pooled.pool = nullptr;
+		result = vmaAllocateMemory(graphics.allocator, &requirements, &pooled, &chunk.allocation,
+		                           &result_info);
+	}
+	if (result != VK_SUCCESS) {
+		graphics.LogMemoryBudget();
+	}
+	EXIT_NOT_IMPLEMENTED(result != VK_SUCCESS);
+	EXIT_IF(result_info.offset % m_page_size != 0);
+	chunk.memory        = graphics.TrackAllocation(chunk.allocation, MemoryPriority::Class::Pinned,
+	                                               pooled.pool != nullptr);
+	chunk.device_memory = result_info.deviceMemory;
+	chunk.memory_offset = result_info.offset;
+
+	// Device memory starts with undefined contents: zero it through a buffer over the same
+	// memory before any page of it is bound.
+	VkBufferCreateInfo fill_info {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	fill_info.size       = bytes;
+	fill_info.usage      = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	VkBuffer fill_buffer = VK_NULL_HANDLE;
+	EXIT_NOT_IMPLEMENTED(vmaCreateAliasingBuffer(graphics.allocator, chunk.allocation, &fill_info,
+	                                             &fill_buffer) != VK_SUCCESS);
+	chunk.fill_buffer = fill_buffer;
+	vk::CommandBufferAllocateInfo command_info {};
+	command_info.commandPool        = m_command_pool;
+	command_info.level              = vk::CommandBufferLevel::ePrimary;
+	command_info.commandBufferCount = 1;
+	EXIT_NOT_IMPLEMENTED(graphics.device.allocateCommandBuffers(
+	                         &command_info, &chunk.fill_command) != vk::Result::eSuccess);
+	vk::CommandBufferBeginInfo begin {};
+	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+	EXIT_NOT_IMPLEMENTED(chunk.fill_command.begin(&begin) != vk::Result::eSuccess);
+	chunk.fill_command.fillBuffer(chunk.fill_buffer, 0, bytes, 0);
+	EXIT_NOT_IMPLEMENTED(chunk.fill_command.end() != vk::Result::eSuccess);
+	vk::FenceCreateInfo fence_info {};
+	EXIT_NOT_IMPLEMENTED(graphics.device.createFence(&fence_info, nullptr, &chunk.fill_fence) !=
+	                     vk::Result::eSuccess);
+	chunk.zeroed_value = ++m_timeline_value;
+	vk::TimelineSemaphoreSubmitInfo timeline {};
+	timeline.signalSemaphoreValueCount = 1;
+	timeline.pSignalSemaphoreValues    = &chunk.zeroed_value;
+	vk::SubmitInfo submit {};
+	submit.pNext                = &timeline;
+	submit.commandBufferCount   = 1;
+	submit.pCommandBuffers      = &chunk.fill_command;
+	submit.signalSemaphoreCount = 1;
+	submit.pSignalSemaphores    = &m_timeline;
+	{
+		// Unordered with the schedulers' submissions: no other command uses this memory yet.
+		Common::LockGuard lock(graphics.queue_mutex);
+		EXIT_NOT_IMPLEMENTED(graphics.queue.submit(1, &submit, chunk.fill_fence) !=
+		                     vk::Result::eSuccess);
+	}
+	m_chunks.push_back(chunk);
+}
+
+void SparseBuffer::ReleaseFills(bool wait) {
+	auto& device = Graphics().device;
+	for (auto& chunk: m_chunks) {
+		if (chunk.fill_fence == nullptr) {
+			continue;
+		}
+		if (wait) {
+			EXIT_NOT_IMPLEMENTED(device.waitForFences(1, &chunk.fill_fence, VK_TRUE, UINT64_MAX) !=
+			                     vk::Result::eSuccess);
+		} else if (device.getFenceStatus(chunk.fill_fence) != vk::Result::eSuccess) {
+			continue;
+		}
+		device.destroyFence(chunk.fill_fence, nullptr);
+		device.freeCommandBuffers(m_command_pool, 1, &chunk.fill_command);
+		device.destroyBuffer(chunk.fill_buffer, nullptr);
+		chunk.fill_fence   = nullptr;
+		chunk.fill_command = nullptr;
+		chunk.fill_buffer  = nullptr;
+	}
+}
+
+void SparseBuffer::MakeResident(uint64_t offset, uint64_t size) {
+	if (size == 0) {
+		return;
+	}
+	EXIT_IF(offset >= Size() || size > Size() - offset);
+	const auto                        first = offset / m_page_size;
+	const auto                        last  = (offset + size - 1) / m_page_size;
+	std::vector<vk::SparseMemoryBind> binds;
+	uint64_t                          zeroed_value = 0;
+	size_t                            chunk_index  = 0;
+	for (auto page = first; page <= last; ++page) {
+		if (m_resident[static_cast<size_t>(page)]) {
+			continue;
+		}
+		// Chunks fill in order: only the last one or two have free pages.
+		while (chunk_index < m_chunks.size() && m_chunks[chunk_index].used_pages == ChunkPages) {
+			++chunk_index;
+		}
+		if (chunk_index == m_chunks.size()) {
+			AllocateChunk();
+		}
+		auto&                chunk = m_chunks[chunk_index];
+		vk::SparseMemoryBind bind {};
+		bind.resourceOffset = page * m_page_size;
+		bind.size           = std::min(m_page_size, Size() - bind.resourceOffset);
+		bind.memory         = chunk.device_memory;
+		bind.memoryOffset   = chunk.memory_offset + uint64_t {chunk.used_pages} * m_page_size;
+		binds.push_back(bind);
+		zeroed_value = std::max(zeroed_value, chunk.zeroed_value);
+		++chunk.used_pages;
+		m_resident[static_cast<size_t>(page)] = true;
+		++m_resident_pages;
+	}
+	if (binds.empty()) {
+		return;
+	}
+	auto&                          graphics = Graphics();
+	vk::SparseBufferMemoryBindInfo buffer_bind {};
+	buffer_bind.buffer                          = Handle();
+	buffer_bind.bindCount                       = static_cast<uint32_t>(binds.size());
+	buffer_bind.pBinds                          = binds.data();
+	const auto                      bound_value = ++m_timeline_value;
+	vk::TimelineSemaphoreSubmitInfo timeline {};
+	timeline.waitSemaphoreValueCount   = 1;
+	timeline.pWaitSemaphoreValues      = &zeroed_value;
+	timeline.signalSemaphoreValueCount = 1;
+	timeline.pSignalSemaphoreValues    = &bound_value;
+	vk::BindSparseInfo info {};
+	info.pNext                = &timeline;
+	info.waitSemaphoreCount   = 1;
+	info.pWaitSemaphores      = &m_timeline;
+	info.bufferBindCount      = 1;
+	info.pBufferBinds         = &buffer_bind;
+	info.signalSemaphoreCount = 1;
+	info.pSignalSemaphores    = &m_timeline;
+	{
+		Common::LockGuard lock(graphics.queue_mutex);
+		EXIT_NOT_IMPLEMENTED(graphics.queue.bindSparse(1, &info, nullptr) != vk::Result::eSuccess);
+	}
+	// Commands recorded from now on may use the pages: their submission waits for the bind.
+	Scheduler().WaitBeforeNextSubmit(m_timeline, bound_value);
+	++m_binds;
+
+	// Keep zeroed pages ready, so that a bind never waits for a fill behind queued work.
+	ReleaseFills(false);
+	uint64_t free_pages = 0;
+	for (const auto& chunk: m_chunks) {
+		free_pages += ChunkPages - chunk.used_pages;
+	}
+	if (free_pages < ReservePages) {
+		AllocateChunk();
+		LOGF("SparseBuffer 0x%016" PRIx64 ": %" PRIu64 " KiB of %" PRIu64 " MiB bound in %" PRIu64
+		     " binds, %" PRIu64 " KiB allocated\n",
+		     reinterpret_cast<uint64_t>(static_cast<VkBuffer>(Handle())), ResidentBytes() >> 10u,
+		     Size() >> 20u, m_binds, AllocatedBytes() >> 10u);
 	}
 }
 

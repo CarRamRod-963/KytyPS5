@@ -141,8 +141,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 		}
 		m_total_used_memory -= buffer.Size();
 		m_lru_cache.Free(buffer.lru_id);
-		m_bda_pagetable_buffer.Fill(table_offset,
-		                            size_pages * sizeof(vk::DeviceAddress), 0);
+		m_bda_pagetable_buffer->Fill(table_offset, size_pages * sizeof(vk::DeviceAddress), 0);
 		m_directory.Clear(id.index);
 		buffer.is_deleted = true;
 	}
@@ -221,9 +220,12 @@ void BufferCache::WriteBdaEntries(const Buffer& buffer) {
 		EXIT_IF((address & BdaWatchBit) != 0);
 		addresses.push_back(address | flags);
 	}
-	WriteDataBuffer(m_bda_pagetable_buffer,
-	                PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress), addresses.data(),
-	                addresses.size() * sizeof(vk::DeviceAddress));
+	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
+	const auto table_size   = addresses.size() * sizeof(vk::DeviceAddress);
+	if (m_bda_pagetable_sparse != nullptr) {
+		m_bda_pagetable_sparse->MakeResident(table_offset, table_size);
+	}
+	WriteDataBuffer(*m_bda_pagetable_buffer, table_offset, addresses.data(), table_size);
 }
 
 bool BufferCache::NoteBdaAccess(uint64_t address, uint64_t window_start) {
@@ -541,19 +543,29 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
                          PageManager& page_manager, TextureCache& texture_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_fault_manager(graphics, scheduler, *this),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
-      m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
-                             BDA_PAGETABLE_SIZE),
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache) {
+	if (SparseBuffer::Supported(graphics)) {
+		auto table =
+		    std::make_unique<SparseBuffer>(graphics, scheduler, AllFlags, BDA_PAGETABLE_SIZE);
+		m_bda_pagetable_sparse = table.get();
+		m_bda_pagetable_buffer = std::move(table);
+	} else {
+		m_bda_pagetable_buffer = std::make_unique<Buffer>(
+		    graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, BDA_PAGETABLE_SIZE);
+	}
+	LOGF("BufferCache: BDA page table of %" PRIu64 " MiB, %s\n", BDA_PAGETABLE_SIZE >> 20u,
+	     m_bda_pagetable_sparse != nullptr ? "bound in pages as guest buffers need them"
+	                                       : "bound whole (no sparse residency)");
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
-	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
+	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer->Handle(),
 	                     "BDA Page Table Buffer");
-	m_bda_pagetable_buffer.SetFaultLabel("BDA page table");
+	m_bda_pagetable_buffer->SetFaultLabel("BDA page table");
 	m_fault_manager.GetFaultBuffer()->SetFaultLabel("BDA fault report buffer");
 	m_gds_buffer.SetFaultLabel("GDS buffer");
 	m_staging_buffer.SetFaultLabel("upload staging ring");
@@ -561,9 +573,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_download_buffer.SetFaultLabel("download ring");
 	m_device_buffer.SetFaultLabel("device ring");
 	m_scheduler.BeginCommand();
-	for (auto* buffer: {&m_bda_pagetable_buffer, m_fault_manager.GetFaultBuffer()}) {
-		buffer->Fill(0, buffer->Size(), 0);
+	// Sparse pages are zeroed when they are bound.
+	if (m_bda_pagetable_sparse == nullptr) {
+		m_bda_pagetable_buffer->Fill(0, m_bda_pagetable_buffer->Size(), 0);
 	}
+	m_fault_manager.GetFaultBuffer()->Fill(0, m_fault_manager.GetFaultBuffer()->Size(), 0);
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);

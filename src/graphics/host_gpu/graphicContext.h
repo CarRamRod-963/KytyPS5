@@ -54,6 +54,9 @@ struct GraphicContext {
 	// VK_NV_device_diagnostic_checkpoints: a marker before each noted command
 	// (CommandLog) names the last commands the GPU reached when the device is lost.
 	bool                               diagnostic_checkpoints_enabled        = false;
+	// sparseBinding and sparseResidencyBuffer on the queue, with non-resident pages reading as
+	// zeros (residencyNonResidentStrict): SparseBuffer.
+	bool                               sparse_buffer_residency_enabled       = false;
 	bool                               ray_query_enabled                     = false;
 	bool                               r8_srgb_views                         = false;
 	bool                               r8g8_srgb_views                       = false;
