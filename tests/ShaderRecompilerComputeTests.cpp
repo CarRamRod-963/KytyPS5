@@ -10484,6 +10484,144 @@ public:
                 static_cast<unsigned long long>(table_page >> 10u));
   }
 
+  // A bind waits for the fill that zeroed its pages even when an earlier bind
+  // of already zeroed pages completed first: the queue is held by a submission
+  // that waits on the host, the reserve chunk's fill queues behind it, a bind
+  // of the first chunk's last pages runs at once, and the bind of a page of the
+  // second chunk must still wait for its fill (and the next submission for that
+  // bind).
+  void CheckSparseBindOrdering() {
+    constexpr const char *name = "SparseBindOrdering";
+    if (!m_sparse_residency) {
+      std::printf("[gpu]     %-32s skipped (no sparse buffer residency)\n",
+                  name);
+      return;
+    }
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    auto &graphics = context.GetGraphics();
+    auto *sparse = context.GetBufferCache().GetSparseBdaPageTable();
+    Require(name, "sparse table",
+            sparse != nullptr && sparse->ResidentBytes() == 0,
+            "the page table was not sparse or bound memory before any buffer");
+    scheduler.Finish(); // the first chunk is zeroed
+    const uint64_t table_page = sparse->PageSize();
+    const uint64_t chunk_pages = sparse->FreePages();
+    Require(name, "chunk", chunk_pages > 9,
+            "the first chunk holds too few pages");
+
+    // Hold the queue: a batch that waits for a host-signaled timeline.
+    vk::SemaphoreTypeCreateInfo type_info{};
+    type_info.semaphoreType = vk::SemaphoreType::eTimeline;
+    vk::SemaphoreCreateInfo semaphore_info{};
+    semaphore_info.pNext = &type_info;
+    vk::Semaphore gate = nullptr;
+    Require(name, "gate",
+            graphics.device.createSemaphore(&semaphore_info, nullptr, &gate) ==
+                vk::Result::eSuccess,
+            "no timeline semaphore");
+    {
+      const uint64_t gate_value = 1;
+      const vk::PipelineStageFlags stage =
+          vk::PipelineStageFlagBits::eAllCommands;
+      vk::TimelineSemaphoreSubmitInfo timeline{};
+      timeline.waitSemaphoreValueCount = 1;
+      timeline.pWaitSemaphoreValues = &gate_value;
+      vk::SubmitInfo submit{};
+      submit.pNext = &timeline;
+      submit.waitSemaphoreCount = 1;
+      submit.pWaitSemaphores = &gate;
+      submit.pWaitDstStageMask = &stage;
+      Common::LockGuard lock(graphics.queue_mutex);
+      Require(name, "held queue",
+              graphics.queue.submit(1, &submit, nullptr) ==
+                  vk::Result::eSuccess,
+              "the holding batch was not submitted");
+    }
+    const uint64_t base = 1024 * table_page;
+    // 1: leaves fewer free pages than the reserve: the next chunk's fill queues
+    // behind the held batch.
+    const uint64_t first = chunk_pages - 7;
+    sparse->MakeResident(base, first * table_page);
+    Require(name, "reserve", sparse->FreePages() > 7 + chunk_pages - 1,
+            "no reserve chunk was zeroed after the first bind");
+    // 2: the first chunk's last pages (zeroed long ago): bound at once.
+    sparse->MakeResident(base + first * table_page, 7 * table_page);
+    const auto reserve_fill = sparse->LastFillValue();
+    // 3: a page of the reserve chunk, whose fill is held.
+    sparse->MakeResident(base + chunk_pages * table_page, table_page);
+    const auto held_bind = sparse->LastBindValue();
+    // The bind waits for the reserve chunk's fill on a timeline only fills
+    // signal: on one shared timeline the second bind's value would already
+    // satisfy that wait (queues may run the binds before the held fill).
+    Require(name, "bind waits for its fill",
+            sparse->FillTimeline() != nullptr &&
+                sparse->FillTimeline() != sparse->BindTimeline() &&
+                reserve_fill == 2 &&
+                sparse->LastBindWaits()[0].first == sparse->FillTimeline() &&
+                sparse->LastBindWaits()[0].second == reserve_fill &&
+                sparse->LastBindWaits()[1].first == sparse->BindTimeline() &&
+                sparse->LastBindWaits()[1].second == held_bind - 1,
+            "the bind of the reserve chunk's page does not wait for that "
+            "chunk's fill");
+    Require(name, "bind values", held_bind == 3,
+            "the bind timeline carries values other than one per bind");
+    const auto wait_for = [&](vk::Semaphore semaphore, uint64_t value) {
+      vk::SemaphoreWaitInfo wait{};
+      wait.semaphoreCount = 1;
+      wait.pSemaphores = &semaphore;
+      wait.pValues = &value;
+      return graphics.device.waitSemaphores(&wait, 10'000'000'000ull);
+    };
+    const auto released = scheduler.NextSubmitWaitValue();
+    Require(name, "next submission waits", released == held_bind,
+            "the next submission does not wait for the latest bind");
+    vk::SemaphoreSignalInfo signal{};
+    signal.semaphore = gate;
+    signal.value = 1;
+    Require(name, "release",
+            graphics.device.signalSemaphore(&signal) == vk::Result::eSuccess,
+            "the holding batch was not released");
+    Require(name, "held bind",
+            wait_for(sparse->BindTimeline(), held_bind) ==
+                    vk::Result::eSuccess &&
+                wait_for(sparse->FillTimeline(), reserve_fill) ==
+                    vk::Result::eSuccess,
+            "the bind of the reserve chunk or its fill never completed");
+    // The reserve page reads zero once bound.
+    auto readback = CreateHostBuffer(name, table_page,
+                                     vk::BufferUsageFlagBits::eTransferDst, {});
+    const vk::BufferCopy copy{base + chunk_pages * table_page, 0, table_page};
+    scheduler.Current().Handle().copyBuffer(sparse->Handle(), readback.buffer,
+                                            1, &copy);
+    vk::BufferMemoryBarrier barrier{};
+    barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = readback.buffer;
+    barrier.size = readback.size;
+    scheduler.Current().Handle().pipelineBarrier(
+        vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+        {}, 0, nullptr, 1, &barrier, 0, nullptr);
+    scheduler.Finish();
+    const auto words = ReadBuffer(name, readback, table_page / 4);
+    bool zero = true;
+    for (const auto word : words) {
+      zero = zero && word == 0;
+    }
+    Require(name, "zeroed page", zero,
+            "a page of the reserve chunk was bound before it was zeroed");
+    DestroyBuffer(&readback);
+    graphics.device.destroySemaphore(gate, nullptr);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckLargeSparseImageUpload() {
     constexpr const char *name = "LargeSparseImageUpload";
     constexpr uint64_t size = 576ull << 20, ring_size = 512ull << 20,
@@ -77062,6 +77200,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
     vulkan.CheckBdaPageTableResidency();
+    vulkan.CheckSparseBindOrdering();
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
@@ -77357,6 +77496,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaPageTableResidency();
+  vulkan.CheckSparseBindOrdering();
   vulkan.CheckBdaSyncUploads();
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();

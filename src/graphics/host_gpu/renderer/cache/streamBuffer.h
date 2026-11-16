@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/memoryPriority.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -158,8 +159,12 @@ private:
 //
 // Nothing waits on the host: a chunk of pages is zeroed by a fill submitted on the queue ahead
 // of its use, a bind waits on the queue for that fill, and the scheduler's next submission waits
-// for the bind (a timeline semaphore orders the three). Commands recorded before the bind and
-// submitted after it may see the new pages too, which read zero as unbound pages do.
+// for the bind. Fills and binds signal two timelines of their own, each operation after the
+// previous one of its kind: queue operations may complete out of order, so on one shared
+// timeline a bind of already zeroed pages could satisfy the wait of a later bind for a fill that
+// has not run yet. Commands recorded before the bind and submitted after it may see the new
+// pages too, which read zero as unbound pages do (in-flight commands of earlier submissions
+// read a page while its binding changes, which Vulkan leaves undefined; NVIDIA reads zero).
 class SparseBuffer final: public Buffer {
 public:
 	// Whether the device can create one (GraphicContext::sparse_buffer_residency_enabled).
@@ -180,6 +185,20 @@ public:
 	[[nodiscard]] uint64_t AllocatedBytes() const noexcept {
 		return m_chunks.size() * ChunkPages * m_page_size;
 	}
+	// The timeline the binds signal (the scheduler's next submission waits on it) and the value
+	// of the latest bind.
+	[[nodiscard]] vk::Semaphore BindTimeline() const noexcept { return m_timeline; }
+	[[nodiscard]] uint64_t      LastBindValue() const noexcept { return m_timeline_value; }
+	// The timeline the fills that zero chunks signal and the value of the latest fill.
+	[[nodiscard]] vk::Semaphore FillTimeline() const noexcept { return m_fill_timeline; }
+	[[nodiscard]] uint64_t      LastFillValue() const noexcept { return m_fill_value; }
+	// The semaphores and values the latest bind waited for.
+	using BindWaits = std::array<std::pair<vk::Semaphore, uint64_t>, 2>;
+	[[nodiscard]] const BindWaits& LastBindWaits() const noexcept { return m_last_bind_waits; }
+	// Zeroed pages not bound yet.
+	[[nodiscard]] uint64_t FreePages() const noexcept {
+		return m_chunks.size() * ChunkPages - m_resident_pages;
+	}
 
 private:
 	// Pages are zeroed in chunks, one GPU fill each, ahead of their use.
@@ -193,7 +212,7 @@ private:
 		vk::DeviceMemory        device_memory = nullptr;
 		uint64_t                memory_offset = 0;
 		uint32_t                used_pages    = 0;
-		// The timeline value the fill that zeroes the chunk signals.
+		// The fill timeline's value the fill that zeroes the chunk signals.
 		uint64_t zeroed_value = 0;
 		// The fill's objects, until the fill completed.
 		vk::Buffer        fill_buffer  = nullptr;
@@ -211,9 +230,14 @@ private:
 	std::vector<bool>  m_resident;
 	std::vector<Chunk> m_chunks;
 	vk::CommandPool    m_command_pool   = nullptr;
+	// Binds signal m_timeline, each after the previous one (the scheduler waits on it); the
+	// fills that zero chunks signal m_fill_timeline, each after the previous one.
 	vk::Semaphore      m_timeline       = nullptr;
 	uint64_t           m_timeline_value = 0;
+	vk::Semaphore      m_fill_timeline  = nullptr;
+	uint64_t           m_fill_value     = 0;
 	uint64_t           m_binds          = 0;
+	BindWaits          m_last_bind_waits {};
 };
 
 class StreamBuffer final: public Buffer {

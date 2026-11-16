@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstring>
 #include <immintrin.h>
@@ -239,6 +240,8 @@ SparseBuffer::SparseBuffer(GraphicContext& graphics, CommandScheduler& scheduler
 	semaphore_info.pNext = &timeline_info;
 	EXIT_NOT_IMPLEMENTED(graphics.device.createSemaphore(&semaphore_info, nullptr, &m_timeline) !=
 	                     vk::Result::eSuccess);
+	EXIT_NOT_IMPLEMENTED(graphics.device.createSemaphore(&semaphore_info, nullptr,
+	                                                     &m_fill_timeline) != vk::Result::eSuccess);
 	// The first pages of the reserve, zeroed while the renderer starts.
 	AllocateChunk();
 }
@@ -246,10 +249,12 @@ SparseBuffer::SparseBuffer(GraphicContext& graphics, CommandScheduler& scheduler
 SparseBuffer::~SparseBuffer() {
 	auto& device = Graphics().device;
 	// Fills and binds end before the memory they use is freed, and the buffer goes first.
-	vk::SemaphoreWaitInfo wait {};
-	wait.semaphoreCount = 1;
-	wait.pSemaphores    = &m_timeline;
-	wait.pValues        = &m_timeline_value;
+	const std::array<vk::Semaphore, 2> semaphores {m_timeline, m_fill_timeline};
+	const std::array<uint64_t, 2>      values {m_timeline_value, m_fill_value};
+	vk::SemaphoreWaitInfo              wait {};
+	wait.semaphoreCount = 2;
+	wait.pSemaphores    = semaphores.data();
+	wait.pValues        = values.data();
 	EXIT_NOT_IMPLEMENTED(device.waitSemaphores(&wait, UINT64_MAX) != vk::Result::eSuccess);
 	ReleaseFills(true);
 	DestroyHandle();
@@ -258,6 +263,7 @@ SparseBuffer::~SparseBuffer() {
 		vmaFreeMemory(Graphics().allocator, chunk.allocation);
 	}
 	device.destroySemaphore(m_timeline, nullptr);
+	device.destroySemaphore(m_fill_timeline, nullptr);
 	device.destroyCommandPool(m_command_pool, nullptr);
 }
 
@@ -327,16 +333,26 @@ void SparseBuffer::AllocateChunk() {
 	vk::FenceCreateInfo fence_info {};
 	EXIT_NOT_IMPLEMENTED(graphics.device.createFence(&fence_info, nullptr, &chunk.fill_fence) !=
 	                     vk::Result::eSuccess);
-	chunk.zeroed_value = ++m_timeline_value;
+	// Fills signal a timeline of their own, each after the previous fill: queue operations may
+	// complete out of order, and a timeline must never be signaled below its current value (a
+	// later fill completing first would otherwise also release a bind's waiters early).
+	const auto                   previous_fill = m_fill_value;
+	const vk::PipelineStageFlags fill_stage    = vk::PipelineStageFlagBits::eTransfer;
+	chunk.zeroed_value                         = ++m_fill_value;
 	vk::TimelineSemaphoreSubmitInfo timeline {};
+	timeline.waitSemaphoreValueCount   = 1;
+	timeline.pWaitSemaphoreValues      = &previous_fill;
 	timeline.signalSemaphoreValueCount = 1;
 	timeline.pSignalSemaphoreValues    = &chunk.zeroed_value;
 	vk::SubmitInfo submit {};
 	submit.pNext                = &timeline;
+	submit.waitSemaphoreCount   = 1;
+	submit.pWaitSemaphores      = &m_fill_timeline;
+	submit.pWaitDstStageMask    = &fill_stage;
 	submit.commandBufferCount   = 1;
 	submit.pCommandBuffers      = &chunk.fill_command;
 	submit.signalSemaphoreCount = 1;
-	submit.pSignalSemaphores    = &m_timeline;
+	submit.pSignalSemaphores    = &m_fill_timeline;
 	{
 		// Unordered with the schedulers' submissions: no other command uses this memory yet.
 		Common::LockGuard lock(graphics.queue_mutex);
@@ -408,16 +424,22 @@ void SparseBuffer::MakeResident(uint64_t offset, uint64_t size) {
 	buffer_bind.buffer                          = Handle();
 	buffer_bind.bindCount                       = static_cast<uint32_t>(binds.size());
 	buffer_bind.pBinds                          = binds.data();
+	// A bind waits for the fills of its pages and for the previous bind, so that the binds
+	// timeline only moves forward and its value N means every bind up to N is done.
+	const std::array<vk::Semaphore, 2> wait_semaphores {m_fill_timeline, m_timeline};
+	const std::array<uint64_t, 2>      wait_values {zeroed_value, m_timeline_value};
+	m_last_bind_waits = {
+	    {{wait_semaphores[0], wait_values[0]}, {wait_semaphores[1], wait_values[1]}}};
 	const auto                      bound_value = ++m_timeline_value;
 	vk::TimelineSemaphoreSubmitInfo timeline {};
-	timeline.waitSemaphoreValueCount   = 1;
-	timeline.pWaitSemaphoreValues      = &zeroed_value;
+	timeline.waitSemaphoreValueCount   = static_cast<uint32_t>(wait_values.size());
+	timeline.pWaitSemaphoreValues      = wait_values.data();
 	timeline.signalSemaphoreValueCount = 1;
 	timeline.pSignalSemaphoreValues    = &bound_value;
 	vk::BindSparseInfo info {};
 	info.pNext                = &timeline;
-	info.waitSemaphoreCount   = 1;
-	info.pWaitSemaphores      = &m_timeline;
+	info.waitSemaphoreCount   = static_cast<uint32_t>(wait_semaphores.size());
+	info.pWaitSemaphores      = wait_semaphores.data();
 	info.bufferBindCount      = 1;
 	info.pBufferBinds         = &buffer_bind;
 	info.signalSemaphoreCount = 1;
