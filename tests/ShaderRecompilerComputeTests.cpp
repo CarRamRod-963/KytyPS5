@@ -36526,7 +36526,7 @@ public:
         // building waits for it: left out, it would count no samples and its
         // object would read as hidden.
         if (auto &queries = context.GetOcclusionQueries(); queries.Enabled()) {
-          // Counters in mapped guest memory.
+          // Counters in mapped guest memory, read as predication does.
           constexpr uint64_t counters_size = 0x4000;
           int64_t counters_offset = -1;
           void *counters_memory = nullptr;
@@ -36546,7 +36546,7 @@ public:
           queries.Dump(counters);
           const auto pixels = draw_pixel(3);
           queries.Dump(counters + 8u);
-          queries.Publish();
+          queries.Publish(true);
           uint64_t passed = 0;
           bool ready = true;
           for (uint32_t db = 0; db < OCCLUSION_QUERY_DBS; db++) {
@@ -78544,7 +78544,10 @@ void CheckPm4Flip() {
   const auto image_base = reinterpret_cast<uint64_t>(image_memory);
   renderer.MapMemory(image_base, image_size);
 
-  alignas(16) std::array<uint64_t, OCCLUSION_QUERY_DBS * 2> results{};
+  // The counters live in guest memory the GPU may write, as a title's do.
+  const std::span<uint64_t, OCCLUSION_QUERY_DBS * 2> results(
+      reinterpret_cast<uint64_t *>(image_base + 0x8000), OCCLUSION_QUERY_DBS * 2);
+  std::ranges::fill(results, 0);
   constexpr int64_t flip_arg = 0x123456789ll;
   std::array<uint32_t, 8 + 64 + 32 + 32> commands{};
   const auto dump = [&](size_t at, const uint64_t *counter) {
@@ -78603,6 +78606,122 @@ void CheckPm4Flip() {
               blank[2] == 0xcb00001fu && blank[3] == 0xc0071000u &&
               blank[14] == 0xcb00003fu,
           "the flip or wait packets are not the native ones");
+  // The guest that sees a label finds the counters dumped before it: for a
+  // query nothing was drawn in, one whose draw the host skipped, dumps with
+  // nothing recorded behind the last submission, and counters the GPU thread
+  // writes because a cached buffer watches their page. That thread is kept
+  // busy behind the label, so a label that overtook them shows.
+  for (uint32_t round = 0; round < 32; ++round) {
+    const bool skipped_draw = (round & 1u) != 0;
+    const bool recorded = (round & 2u) != 0;
+    const bool watched = (round & 4u) != 0;
+    const auto counters = image_base + (watched ? 0x18000u : 0x10000u);
+    const auto fence = image_base + 0x14000u;
+    constexpr size_t words = OCCLUSION_QUERY_DBS * 2;
+    const std::array<uint64_t, words> zero{};
+    const uint64_t expected = round + 1u;
+    Require(name, "label fixture",
+            LibKernel::Memory::TryWriteBacking(counters, zero.data(),
+                                               sizeof(zero)),
+            "the counters could not be cleared");
+    bool page_watched = false;
+    CommandProcessor processor(renderer, 0);
+    gpu.SendCommandSync([&] {
+      processor.BufferInit();
+      auto &cache = renderer.GetBufferCache();
+      if (watched) {
+        cache.InvalidateMemory(counters, sizeof(zero));
+        (void)cache.ObtainBuffer(counters, 0x8000, false);
+      }
+      renderer.GetCommandScheduler().Finish();
+      page_watched = !cache.IsRegionCpuModified(counters, 8);
+    });
+    Require(name, "label fixture", page_watched == watched,
+            "the counters' page is not watched as the round needs");
+    gpu.SendCommand([&] {
+      processor.BufferInit();
+      processor.TriggerEvent(0x39u, 1, counters);
+      if (recorded) {
+        auto [buffer, offset] = renderer.GetBufferCache().ObtainBuffer(
+            image_base + 0x28000u, 256, true);
+        buffer->Fill(offset, 256, round);
+      }
+      if (skipped_draw) {
+        renderer.GetOcclusionQueries().CountUnissuedDraw();
+      }
+      processor.TriggerEvent(0x39u, 1, counters + 8u);
+      processor.ReleaseMem(2, 0, reinterpret_cast<void *>(fence), expected, 0,
+                           false);
+      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    uint64_t seen = 0;
+    while (seen != expected && std::chrono::steady_clock::now() < deadline) {
+      (void)LibKernel::Memory::TryReadBacking(fence, &seen, sizeof(seen));
+    }
+    std::array<uint64_t, words> stored{};
+    (void)LibKernel::Memory::TryReadBacking(counters, stored.data(),
+                                            sizeof(stored));
+    gpu.SendCommandSync([] {});
+    uint64_t samples = 0;
+    bool ready = seen == expected;
+    for (size_t db = 0; db < words; db += 2) {
+      ready &= (stored[db] & stored[db + 1] & OCCLUSION_QUERY_READY) != 0;
+      samples += stored[db + 1] - stored[db];
+    }
+    Require(name, "counters before the label",
+            ready && samples == (skipped_draw ? 1u : 0u),
+            std::string("a label became visible before the counters dumped "
+                        "ahead of it (") +
+                (watched ? "watched" : "unwatched") + " page, " +
+                (recorded ? "work" : "nothing") + " recorded, " +
+                (skipped_draw ? "a skipped draw" : "no draw") + ")");
+  }
+  // A caller that reads the counters itself (predication) finds them written,
+  // and an unmap of their memory waits for the ones still queued.
+  for (const bool watched : {false, true}) {
+    const auto counters = image_base + (watched ? 0x18000u : 0x10000u);
+    std::array<uint64_t, OCCLUSION_QUERY_DBS * 2> stored{};
+    bool pending = false;
+    CommandProcessor processor(renderer, 0);
+    Require(name, "counters fixture",
+            LibKernel::Memory::TryWriteBacking(counters, stored.data(),
+                                               sizeof(stored)),
+            "the counters could not be cleared");
+    gpu.SendCommandSync([&] {
+      processor.BufferInit();
+      auto &cache = renderer.GetBufferCache();
+      auto &scheduler = renderer.GetCommandScheduler();
+      if (watched) {
+        cache.InvalidateMemory(counters, sizeof(stored));
+        (void)cache.ObtainBuffer(counters, 0x8000, false);
+      }
+      auto [buffer, offset] =
+          cache.ObtainBuffer(image_base + 0x20000u, 0x10000, true);
+      for (uint32_t i = 0; i < 4096; ++i) {
+        buffer->Fill(offset, 0x10000, i);
+      }
+      processor.TriggerEvent(0x39u, 1, counters);
+      processor.TriggerEvent(0x39u, 1, counters + 8u);
+      auto &queries = renderer.GetOcclusionQueries();
+      queries.Publish();
+      pending = scheduler.HasPendingPriorityWrites(counters, sizeof(stored)) &&
+                !scheduler.HasPendingPriorityWrites(counters + 0x4000u, 16);
+      queries.Publish(true);
+      (void)LibKernel::Memory::TryReadBacking(counters, stored.data(),
+                                              sizeof(stored));
+    });
+    Require(name, "pending counters", pending,
+            "queued counters do not name the guest memory they write");
+    Require(name, "counters for a reader",
+            std::all_of(stored.begin(), stored.end(),
+                        [](uint64_t value) {
+                          return (value & OCCLUSION_QUERY_READY) != 0;
+                        }),
+            "a caller that waits for the counters read them unwritten");
+  }
+
   bool complete = false;
   bool published = true;
   bool queued = false;
@@ -78631,12 +78750,31 @@ void CheckPm4Flip() {
     Pm4Execution execution;
     complete =
         processor.Process(execution, commands) == Pm4ProcessResult::Complete;
-    for (const auto counter : results) {
-      published &= (counter & OCCLUSION_QUERY_READY) != 0;
-    }
     copied = !TextureCacheTestAccess::PendingDownload(texture_cache, image);
     processor.BufferFlush();
+    // The completion thread writes the counters once the GPU ran the dumps,
+    // ahead of the flip's completion; the GPU thread does not wait for them.
+    renderer.GetCommandScheduler().DrainPriorityOperations();
   });
+  // (Counters handed to the GPU thread are written before its next command.)
+  gpu.SendCommandSync([] {});
+  for (const auto counter : results) {
+    published &= (counter & OCCLUSION_QUERY_READY) != 0;
+  }
+
+  // Counters of memory that is no longer mapped are dropped, not written raw
+  // into whatever the address holds now.
+  {
+    alignas(16) std::array<uint64_t, OCCLUSION_QUERY_DBS * 2> unmapped{};
+    const std::array<ZPassCounter, 2> counters{
+        {{reinterpret_cast<uint64_t>(unmapped.data()), 5},
+         {reinterpret_cast<uint64_t>(unmapped.data()) + 8u, 9}}};
+    renderer.DeliverZPassCounters(counters);
+    gpu.SendCommandSync([] {});
+    Require(name, "unmapped z-pass counters",
+            std::ranges::all_of(unmapped, [](uint64_t word) { return word == 0; }),
+            "z-pass counters were written into memory that is not mapped");
+  }
   Require(name, "GL2 writeback", queued && copied,
           "the flip did not copy a GPU-written storage image back");
 
@@ -78774,6 +78912,7 @@ void CheckPm4Flip() {
     window.presenter->Discard(frame);
   });
 
+  renderer.UnmapMemory(image_base, image_size);
   gpu.WaitForIdle();
   Require(name, "close",
           VideoOut::VideoOutClose(headset) == 0 &&

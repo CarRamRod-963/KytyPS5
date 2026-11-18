@@ -5,7 +5,9 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -109,8 +111,20 @@ private:
 	Counts                m_counts;
 };
 
+// The guest memory a z-pass dump writes, at most, from its address (WriteZPassCounters): a begin
+// dump the 16 begin/end pairs, an end dump (8 bytes in) one word of each.
+constexpr uint64_t OCCLUSION_QUERY_DUMP_SIZE = OCCLUSION_QUERY_DBS * 2u * sizeof(uint64_t);
+
+// A dump's counter value: the samples its queries passed, as dumped to address.
+struct ZPassCounter {
+	uint64_t address;
+	uint64_t samples;
+};
+
 // The guest's z-pass counters from host occlusion queries: a draw counts its samples while a guest
-// query is open, and the dumps' counters are written before the guest can see the GPU ran them.
+// query is open. The dumps are published like end-of-pipe labels: the completion thread reads
+// their queries once the GPU has run them and writes the counters, before the labels and the
+// flip queued after them reach the guest. The GPU thread does not wait for them.
 class OcclusionQueries {
 public:
 	OcclusionQueries(GraphicContext& graphics, CommandScheduler& scheduler);
@@ -136,34 +150,44 @@ public:
 	// A PIXEL_PIPE_STAT_DUMP to address, after the draws recorded so far.
 	void Dump(uint64_t address);
 	// The guest queries that ended since the last call (ZPassQueryCounter).
-	[[nodiscard]] ZPassQueryCounter::Counts TakeQueryCounts() { return m_query_counter.Take(); }
-	// Waits for the GPU to run the dumps and writes their counters.
-	void Publish() {
-		if (!m_dumps.empty()) {
-			PublishDumps();
+	[[nodiscard]] ZPassQueryCounter::Counts TakeQueryCounts() {
+		std::scoped_lock lock(m_query_counter_mutex);
+		return m_query_counter.Take();
+	}
+	// Before a label, a flush or a flip: the counters of the dumps recorded so far are written
+	// once the GPU has run them, ahead of what the guest is told next. `now`: the caller reads
+	// the counters itself (predication) and waits until they are written.
+	void Publish(bool now = false) {
+		if (!m_dumps.empty() || (now && m_queued_tick != 0)) {
+			PublishDumps(now);
 		}
 	}
 
 private:
-	struct PendingDump {
-		ZPassLedger::Dump dump;
-		uint64_t          tick;
-	};
-
 	int32_t BeginQuery(vk::CommandBuffer command);
-	void    PublishDumps();
+	void    PublishDumps(bool now);
+	// Completion thread: reads the dumps' queries and delivers their counters.
+	void Complete(const std::vector<ZPassLedger::Dump>& dumps);
 
 	CommandScheduler&        m_scheduler;
 	vk::Device               m_device;
 	vk::QueryPool            m_pool;
 	vk::QueryControlFlags    m_control;
-	std::vector<PendingDump> m_dumps;
-	std::vector<uint64_t>    m_results;
-	ZPassLedger              m_ledger;
-	ZPassQueryCounter        m_query_counter;
-	uint64_t                 m_begun   = 0;
-	uint64_t                 m_read    = 0;
-	uint64_t                 m_samples = 0;
+	// GPU thread.
+	std::vector<ZPassLedger::Dump> m_dumps;
+	ZPassLedger                    m_ledger;
+	uint64_t                       m_begun = 0;
+	// The tick the dumps queued last wait for; 0 once a predication waited for them.
+	uint64_t m_queued_tick = 0;
+	// Queries read and reset: the completion thread advances it, BeginQuery reads it.
+	std::atomic<uint64_t> m_read {0};
+	// Completion thread.
+	std::vector<uint64_t>     m_results;
+	std::vector<ZPassCounter> m_counters;
+	uint64_t                  m_samples = 0;
+	// Completion thread; taken by the GPU thread for reports.
+	std::mutex        m_query_counter_mutex;
+	ZPassQueryCounter m_query_counter;
 };
 
 } // namespace Libs::Graphics

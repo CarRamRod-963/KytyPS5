@@ -12,6 +12,7 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -239,6 +240,74 @@ void RenderContext::DeliverLabel(void* dst, uint64_t value, uint32_t size,
 		}
 		m_gpu_thread_labels.fetch_sub(1, std::memory_order_release);
 	});
+}
+
+void RenderContext::DeliverZPassCounters(std::span<const ZPassCounter> counters) {
+	bool handed = false;
+	for (const auto& counter: counters) {
+		// The words WriteZPassCounters stores: a begin dump one block of counters and cleared
+		// ends, an end dump every other word from 8 bytes in.
+		std::array<uint64_t, OCCLUSION_QUERY_DBS * 2u> block {};
+		WriteZPassCounters(block.data(), counter.samples, true);
+		std::array<uint64_t, OCCLUSION_QUERY_DBS> words {};
+		for (uint32_t db = 0; db < OCCLUSION_QUERY_DBS; db++) {
+			words[db] = block[db * 2u];
+		}
+		const bool begin = (counter.address & 8u) == 0;
+		if (m_gpu_thread_labels.load(std::memory_order_acquire) == 0 &&
+		    (begin ? m_page_manager.TryWriteUnwatched(counter.address, block.data(), sizeof(block))
+		           : m_page_manager.TryWriteUnwatchedWords(counter.address, words.data(),
+		                                                   OCCLUSION_QUERY_DBS,
+		                                                   2u * sizeof(uint64_t)))) {
+			continue;
+		}
+		// From here on these counters, and the labels after them, are written in order on the
+		// GPU thread.
+		m_gpu_thread_labels.fetch_add(1, std::memory_order_relaxed);
+		std::lock_guard lock(m_zpass_mutex);
+		m_zpass_pending.push_back(counter);
+		handed = true;
+	}
+	if (handed) {
+		m_gpu_notifiers.fetch_add(1);
+		if (auto* gpu = m_notified_gpu.load(); gpu != nullptr) {
+			gpu->SendCommand([this] { WritePendingZPassCounters(); });
+		} else {
+			// No GPU thread (it has shut down): nobody reads the counters any more.
+			std::lock_guard lock(m_zpass_mutex);
+			m_gpu_thread_labels.fetch_sub(static_cast<uint32_t>(m_zpass_pending.size()),
+			                              std::memory_order_release);
+			m_zpass_pending.clear();
+		}
+		m_gpu_notifiers.fetch_sub(1);
+	}
+	NotifyGpuMemoryWritten();
+}
+
+void RenderContext::WritePendingZPassCounters() {
+	std::vector<ZPassCounter> pending;
+	{
+		std::lock_guard lock(m_zpass_mutex);
+		pending.swap(m_zpass_pending);
+	}
+	const Common::GuestStoreScope store_path(Common::GuestStorePath::OcclusionCounters);
+	for (const auto& [address, samples]: pending) {
+		// Unlike a label's, the guest memory may have been unmapped since the dump was queued
+		// (the unmap waited for the completion thread, which handed the counters here): then
+		// nothing is written. Otherwise, as for a label, GPU-written bytes under the counters are
+		// read back first and the caches give up the pages before the store.
+		const auto size = OCCLUSION_QUERY_DUMP_SIZE - (address & 8u);
+		if (IsMapped(address, size)) {
+			if (m_buffer_cache.HasGpuDirtyBytes(address, size)) {
+				m_buffer_cache.ReadMemory(address, size, true);
+			}
+			if (InvalidateMemory(address, size)) {
+				WriteZPassCounters(reinterpret_cast<volatile uint64_t*>(address), samples,
+				                   (address & 8u) == 0);
+			}
+		}
+		m_gpu_thread_labels.fetch_sub(1, std::memory_order_release);
+	}
 }
 
 void RenderContext::SettleElidedLabels(uint64_t vaddr, uint64_t size) {

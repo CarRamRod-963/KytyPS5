@@ -27,7 +27,9 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <vector>
 
 namespace Libs::VideoOut {
@@ -100,6 +102,14 @@ public:
 	void DeliverLabel(void* dst, uint64_t value, uint32_t size,
 	                  Common::UniqueFunction<void>&& notify, uint64_t label_id = 0);
 
+	// The counters of z-pass dumps the GPU ran (OcclusionQueries), in order, delivered as labels
+	// are and in order with them: by the completion thread through the guest backing, or by the
+	// GPU thread when a cache watches the memory or a label already waits for that thread.
+	void DeliverZPassCounters(std::span<const ZPassCounter> counters);
+	// GPU thread: writes the counters handed to it that are not written yet. Those of memory
+	// unmapped since their dump are dropped.
+	void WritePendingZPassCounters();
+
 	// End-of-pipe labels recorded and not yet stored (GPU thread adds, delivery removes).
 	PendingLabels& GetPendingLabels() { return m_pending_labels; }
 	// GPU thread: a WAIT_REG_MEM for `size` bytes at `address` that the latest pending label
@@ -156,10 +166,12 @@ private:
 	std::unique_ptr<VulkanRecording::PauseScope> m_recording_pause;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;
-	// Labels handed to the GPU thread and not yet written.
+	// Labels and z-pass counters handed to the GPU thread and not yet written.
 	std::atomic<uint32_t> m_gpu_thread_labels {0};
 	// Labels handed to the GPU thread whose range was unmapped before it stored them.
 	std::atomic<uint64_t> m_labels_skipped_unmapped {0};
+	std::mutex                m_zpass_mutex;
+	std::vector<ZPassCounter> m_zpass_pending;
 	PendingLabels         m_pending_labels;
 	// m_gpu for threads outside the GPU thread's lifetime, and how many of them use it now.
 	std::atomic<GuestGpu*> m_notified_gpu {nullptr};

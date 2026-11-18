@@ -239,7 +239,8 @@ void CommandProcessor::BufferInit() {
 
 void CommandProcessor::BufferFlush() {
 	GetScheduler().Flush();
-	// The occlusion counters reach a guest that polls them without waiting for a later fence.
+	// The occlusion counters reach a guest that polls them without waiting for a later fence:
+	// they are written when the flushed work completes.
 	m_renderer.GetOcclusionQueries().Publish();
 }
 
@@ -1196,7 +1197,8 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
-			m_renderer.GetOcclusionQueries().Publish();
+			// The counters are read here, so they must be written first.
+			m_renderer.GetOcclusionQueries().Publish(true);
 			// One begin/end pair per DB; bit 63 marks each counter ready.
 			constexpr uint64_t ready_bit = 1ull << 63u;
 			SettleLabelAccess(address, 16u * 2u * sizeof(uint64_t));
