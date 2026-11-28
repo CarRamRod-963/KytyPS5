@@ -406,14 +406,17 @@ void TextureCache::TrackImage(ImageId id) {
 		return;
 	}
 	if (!image.IsTracked()) {
-		m_page_manager.UpdatePageWatchers<true>(image_begin, image.info.data.size);
+		m_page_manager.UpdatePageWatchers<true>(image_begin, image.info.data.size,
+		                                        PageWatcher::TextureImage);
 	} else {
 		if (image_begin < image.track_addr) {
-			m_page_manager.UpdatePageWatchers<true>(image_begin, image.track_addr - image_begin);
+			m_page_manager.UpdatePageWatchers<true>(image_begin, image.track_addr - image_begin,
+			                                        PageWatcher::TextureImage);
 		}
 		if (image.track_addr_end < image_end) {
 			m_page_manager.UpdatePageWatchers<true>(image.track_addr_end,
-			                                        image_end - image.track_addr_end);
+			                                        image_end - image.track_addr_end,
+			                                        PageWatcher::TextureImage);
 		}
 	}
 	image.track_addr     = image_begin;
@@ -433,7 +436,7 @@ void TextureCache::UntrackImage(ImageId id) {
 	image.track_addr     = 0;
 	image.track_addr_end = 0;
 	if (size != 0) {
-		m_page_manager.UpdatePageWatchers<false>(address, size);
+		m_page_manager.UpdatePageWatchers<false>(address, size, PageWatcher::TextureImage);
 	}
 }
 
@@ -456,7 +459,7 @@ void TextureCache::UntrackImageHead(ImageId id) {
 		image.MarkMaybeCpuDirty();
 	}
 	if (size != 0) {
-		m_page_manager.UpdatePageWatchers<false>(begin, size);
+		m_page_manager.UpdatePageWatchers<false>(begin, size, PageWatcher::TextureImage);
 	}
 }
 
@@ -477,7 +480,7 @@ void TextureCache::UntrackImageTail(ImageId id) {
 		image.MarkMaybeCpuDirty();
 	}
 	if (size != 0) {
-		m_page_manager.UpdatePageWatchers<false>(address, size);
+		m_page_manager.UpdatePageWatchers<false>(address, size, PageWatcher::TextureImage);
 	}
 }
 
