@@ -1687,13 +1687,21 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 		EXIT_IF(!published);
 	}
 
-	LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
-	     "\t out_addr = 0x%016" PRIx64 "\n"
-	     "\t size     = %" PRIu64 "\n"
-	     "\t mode     = %s\n"
-	     "\t flags    = 0x%08" PRIx32 "\n"
-	     "\t name     = %s\n",
-	     in_addr, out_addr, len, magic_enum::enum_name(mode), static_cast<uint32_t>(flags), name);
+	// A streaming game maps memory tens of thousands of times a session: without the name trace
+	// one line per mapping (crash reports are read against it), the parameters with it.
+	if (PRINT_NAME_ENABLED) {
+		LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
+		     "\t out_addr = 0x%016" PRIx64 "\n"
+		     "\t size     = %" PRIu64 "\n"
+		     "\t mode     = %s\n"
+		     "\t flags    = 0x%08" PRIx32 "\n"
+		     "\t name     = %s\n",
+		     in_addr, out_addr, len, magic_enum::enum_name(mode), static_cast<uint32_t>(flags),
+		     name);
+	} else {
+		LOGF("\t flexible map 0x%016" PRIx64 " size 0x%" PRIx64 " %s %s\n", out_addr,
+		     static_cast<uint64_t>(len), magic_enum::enum_name(mode), name);
+	}
 
 	MapGpuRange(out_addr, len);
 
@@ -1934,9 +1942,7 @@ static void UnmapMemoryOwners(const std::vector<VirtualRanges::Range>& ranges, C
 
 // The ABI entry point and batch operations hold g_memory_operation_mutex.
 static int UnmapMemory(uint64_t vaddr, size_t len) {
-	LOGF("\t start = 0x%016" PRIx64 "\n"
-	     "\t len   = 0x%016" PRIx64 "\n",
-	     vaddr, len);
+	LOGF("\t unmap 0x%016" PRIx64 " size 0x%" PRIx64 "\n", vaddr, static_cast<uint64_t>(len));
 
 	constexpr uint64_t page_size = 0x4000;
 	if (len == 0 || (vaddr & (page_size - 1)) != 0 || len > UINT64_MAX - vaddr - (page_size - 1)) {
@@ -2389,17 +2395,25 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 
 	*addr = reinterpret_cast<void*>(out_addr);
 
-	LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
-	     "\t out_addr = 0x%016" PRIx64 "\n"
-	     "\t dmem     = 0x%016" PRIx64 "\n"
-	     "\t size     = 0x%016" PRIx64 "\n"
-	     "\t mode     = %s\n"
-	     "\t flags    = 0x%08" PRIx32 "\n"
-	     "\t align    = 0x%016" PRIx64 "\n"
-	     "\t reason   = %s\n",
-	     in_addr, out_addr, static_cast<uint64_t>(direct_memory_start), len,
-	     magic_enum::enum_name(mode), static_cast<uint32_t>(flags), alignment,
-	     GuestBackingStore::GetFailureReasonName(shared_failure));
+	// As for flexible maps: one line per mapping without the name trace, unless it failed.
+	const bool full_trace = PRINT_NAME_ENABLED || out_addr == 0;
+	if (full_trace) {
+		LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
+		     "\t out_addr = 0x%016" PRIx64 "\n"
+		     "\t dmem     = 0x%016" PRIx64 "\n"
+		     "\t size     = 0x%016" PRIx64 "\n"
+		     "\t mode     = %s\n"
+		     "\t flags    = 0x%08" PRIx32 "\n"
+		     "\t align    = 0x%016" PRIx64 "\n"
+		     "\t reason   = %s\n",
+		     in_addr, out_addr, static_cast<uint64_t>(direct_memory_start), len,
+		     magic_enum::enum_name(mode), static_cast<uint32_t>(flags), alignment,
+		     GuestBackingStore::GetFailureReasonName(shared_failure));
+	} else {
+		LOGF("\t direct map 0x%016" PRIx64 " size 0x%" PRIx64 " dmem 0x%016" PRIx64 " %s\n",
+		     out_addr, static_cast<uint64_t>(len), static_cast<uint64_t>(direct_memory_start),
+		     magic_enum::enum_name(mode));
+	}
 
 	if (out_addr == 0) {
 		return KERNEL_ERROR_ENOMEM;
@@ -2417,7 +2431,9 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 		}
 	}
 
-	LOGF_COLOR(Log::Color::Green, "\t [Ok]\n");
+	if (full_trace) {
+		LOGF_COLOR(Log::Color::Green, "\t [Ok]\n");
+	}
 
 	return OK;
 }
@@ -3101,12 +3117,16 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
 
-	LOGF("\t entries         = %p\n"
-	     "\t num_entries     = %d\n"
-	     "\t num_entries_out = %p\n"
-	     "\t flags           = 0x%08" PRIx32 "\n",
-	     static_cast<void*>(entries), num_entries, static_cast<void*>(num_entries_out),
-	     static_cast<uint32_t>(flags));
+	// Each operation logs a line of its own (map, unmap, protect); the call and its entries are
+	// traced only with the name trace.
+	if (PRINT_NAME_ENABLED) {
+		LOGF("\t entries         = %p\n"
+		     "\t num_entries     = %d\n"
+		     "\t num_entries_out = %p\n"
+		     "\t flags           = 0x%08" PRIx32 "\n",
+		     static_cast<void*>(entries), num_entries, static_cast<void*>(num_entries_out),
+		     static_cast<uint32_t>(flags));
+	}
 
 	enum MemoryOpTypes {
 		MAP_OP_MAP_DIRECT   = 0,
@@ -3125,14 +3145,17 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 	for (int i = 0; i < num_entries; i++, processed++) {
 		auto* entry = &entries[i];
 
-		LOGF("\t [%d] start = %p, offset = 0x%016" PRIx64 ", length = 0x%016" PRIx64
-		     ", prot = 0x%02" PRIx32 ", type = 0x%02" PRIx32 ", op = %d\n",
-		     i, entry->start, entry->offset, entry->length,
-		     static_cast<uint32_t>(entry->protection), static_cast<uint32_t>(entry->type),
-		     entry->operation);
+		const bool invalid = entry->length == 0 || entry->operation < MAP_OP_MAP_DIRECT ||
+		                     entry->operation > MAP_OP_TYPE_PROTECT;
+		if (PRINT_NAME_ENABLED || invalid) {
+			LOGF("\t [%d] start = %p, offset = 0x%016" PRIx64 ", length = 0x%016" PRIx64
+			     ", prot = 0x%02" PRIx32 ", type = 0x%02" PRIx32 ", op = %d\n",
+			     i, entry->start, entry->offset, entry->length,
+			     static_cast<uint32_t>(entry->protection), static_cast<uint32_t>(entry->type),
+			     entry->operation);
+		}
 
-		if (entry->length == 0 || entry->operation < MAP_OP_MAP_DIRECT ||
-		    entry->operation > MAP_OP_TYPE_PROTECT) {
+		if (invalid) {
 			break;
 		}
 
