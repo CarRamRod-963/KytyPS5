@@ -208,6 +208,8 @@ static std::unordered_map<uint32_t, AjmInstanceState> g_ajm_instances;
 // Slots of live instances, and the slot last handed out (slot 0 is never used).
 static std::bitset<AJM_INSTANCE_SLOT_COUNT> g_ajm_instance_slots;
 static uint32_t                             g_ajm_last_instance_slot = 0;
+// The most instances alive at once that was reported (powers of two).
+static size_t g_ajm_reported_live_instances = 0;
 
 // The next free slot after the last one handed out, so a destroyed instance's id is not reused
 // at once. A slot is never shared by two live instances: games create and destroy instances all
@@ -744,13 +746,23 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 		}
 		*instance                  = (codec << AJM_INSTANCE_SLOT_BITS) | slot;
 		g_ajm_instances[*instance] = std::move(state);
+		// Games create and destroy instances all the time (one per sound): instead of a line per
+		// instance, each new power of two of instances alive at once is reported.
+		const auto live = g_ajm_instances.size();
+		if (live > g_ajm_reported_live_instances && (live & (live - 1)) == 0) {
+			g_ajm_reported_live_instances = live;
+			LOGF("Ajm: %zu instances alive (of %" PRIu32 " slots)\n", live,
+			     AJM_INSTANCE_SLOT_COUNT - 1);
+		}
 	}
 
-	LOGF("\t context  = %" PRIu32 "\n"
-	     "\t codec    = %" PRIu32 "\n"
-	     "\t flags    = 0x%016" PRIx64 "\n"
-	     "\t instance = 0x%08" PRIx32 "\n",
-	     context, codec, flags, *instance);
+	if (PRINT_NAME_ENABLED) {
+		LOGF("\t context  = %" PRIu32 "\n"
+		     "\t codec    = %" PRIu32 "\n"
+		     "\t flags    = 0x%016" PRIx64 "\n"
+		     "\t instance = 0x%08" PRIx32 "\n",
+		     context, codec, flags, *instance);
+	}
 	if (!supported) {
 		LOGF("\t unsupported codec instance created without decoder\n");
 	}
@@ -760,7 +772,9 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 
 int KYTY_SYSV_ABI AjmInstanceDestroy(uint32_t context, uint32_t instance) {
 	PRINT_NAME();
-	LOGF("\t context = %" PRIu32 ", instance = 0x%08" PRIx32 "\n", context, instance);
+	if (PRINT_NAME_ENABLED) {
+		LOGF("\t context = %" PRIu32 ", instance = 0x%08" PRIx32 "\n", context, instance);
+	}
 
 	std::scoped_lock lock(g_ajm_instances_mutex);
 	if (g_ajm_instances.erase(instance) != 0) {
