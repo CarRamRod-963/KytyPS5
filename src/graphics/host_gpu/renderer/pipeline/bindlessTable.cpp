@@ -67,6 +67,8 @@ void BindlessTable::Create() {
 	m_feedback       = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
 	                                            vk::BufferUsageFlagBits::eStorageBuffer, bytes);
 	EXIT_IF(m_translation->Mapped().empty() || m_feedback->Mapped().empty());
+	m_translation->SetFaultLabel("bindless translation buffer");
+	m_feedback->SetFaultLabel("bindless feedback buffer");
 	std::memset(m_feedback->Mapped().data(), 0, bytes);
 	m_entries.emplace(
 	    std::span {reinterpret_cast<uint32_t*>(m_translation->Mapped().data()), Entries},

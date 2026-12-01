@@ -952,6 +952,9 @@ add_executable(device_fault_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DeviceFaultTests.cpp"
 )
 target_include_directories(device_fault_tests PRIVATE ${inc_headers})
+if(LINUX)
+	target_link_libraries(device_fault_tests Threads::Threads)
+endif()
 
 add_executable(command_log_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/CommandLogTests.cpp"

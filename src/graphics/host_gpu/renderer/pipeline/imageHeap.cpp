@@ -65,11 +65,13 @@ uint64_t Hash(const IR::DescriptorValue& value) {
 
 // Tables grow a little on most frames, so their slot words get room to double.
 std::unique_ptr<Buffer> SlotBuffer(RenderContext& context, uint64_t size) {
-	return std::make_unique<Buffer>(
+	auto buffer = std::make_unique<Buffer>(
 	    context.GetGraphics(), context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0,
 	    vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eStorageBuffer |
 	        vk::BufferUsageFlagBits::eShaderDeviceAddress,
 	    std::bit_ceil(size + 4u));
+	buffer->SetFaultLabel("image heap slot table");
+	return buffer;
 }
 
 // Guest bytes of a table that its tracker pages [begin, end) cover.

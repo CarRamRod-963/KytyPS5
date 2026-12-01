@@ -553,6 +553,13 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
 	                     "BDA Page Table Buffer");
+	m_bda_pagetable_buffer.SetFaultLabel("BDA page table");
+	m_fault_manager.GetFaultBuffer()->SetFaultLabel("BDA fault report buffer");
+	m_gds_buffer.SetFaultLabel("GDS buffer");
+	m_staging_buffer.SetFaultLabel("upload staging ring");
+	m_stream_buffer.SetFaultLabel("stream ring");
+	m_download_buffer.SetFaultLabel("download ring");
+	m_device_buffer.SetFaultLabel("device ring");
 	m_scheduler.BeginCommand();
 	for (auto* buffer: {&m_bda_pagetable_buffer, m_fault_manager.GetFaultBuffer()}) {
 		buffer->Fill(0, buffer->Size(), 0);
@@ -561,6 +568,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);
 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
+	GetBuffer(null_id).SetFaultLabel("null buffer");
 	// Bindings of empty buffers read this one, so it must hold zeros, not leftover memory.
 	GetBuffer(null_id).Fill(0, 16, 0);
 	UpdateGcMarks();

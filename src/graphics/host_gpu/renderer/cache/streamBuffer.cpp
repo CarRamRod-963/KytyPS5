@@ -46,6 +46,20 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 	return VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 }
 
+// What a buffer is called in a lost-device report until its owner names it (SetFaultLabel).
+[[nodiscard]] const char* DefaultFaultLabel(MemoryUsage usage, uint64_t cpu_address) {
+	if (cpu_address != 0) {
+		return "game buffer";
+	}
+	switch (usage) {
+		case MemoryUsage::DeviceLocal: return "device-local buffer";
+		case MemoryUsage::Upload: return "upload buffer";
+		case MemoryUsage::Download: return "download buffer";
+		case MemoryUsage::Stream: return "stream buffer";
+	}
+	return "buffer";
+}
+
 [[nodiscard]] bool AlignUp(uint64_t value, uint64_t alignment, uint64_t& result) {
 	if (alignment == 0) {
 		result = value;
@@ -68,11 +82,12 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(graphics.allocator == nullptr || size == 0);
 
+	const bool           with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	vk::BufferCreateInfo buffer_info {};
 	buffer_info.size        = size;
-	buffer_info.usage       = flags;
-
-	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
+	// Every buffer gets a device address, so that a lost-device report can tell which buffer a
+	// faulting address lies in (GraphicContext::device_addresses).
+	buffer_info.usage = flags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
 	VmaAllocationCreateInfo allocation_info {};
 	allocation_info.flags =
 	    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
@@ -138,10 +153,13 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	}
 
 	m_buffer = native_buffer;
+	vk::BufferDeviceAddressInfo address_info {};
+	address_info.buffer = m_buffer;
+	const auto address  = graphics.device.getBufferAddress(address_info);
+	m_directory_handle  = graphics.device_addresses.Add(
+	    address, size, cpu_address, DefaultFaultLabel(usage, cpu_address), scheduler.CurrentTick());
 	if (with_bda) {
-		vk::BufferDeviceAddressInfo address_info {};
-		address_info.buffer = m_buffer;
-		m_device_address    = graphics.device.getBufferAddress(address_info);
+		m_device_address = address;
 		EXIT_IF(m_device_address == 0);
 	}
 
@@ -156,9 +174,14 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 Buffer::~Buffer() {
 	if (m_buffer != nullptr) {
+		m_graphics->device_addresses.Remove(m_directory_handle, m_scheduler->CurrentTick());
 		m_graphics->UntrackAllocation(m_memory, MemoryPriority::Class::Pinned);
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 	}
+}
+
+void Buffer::SetFaultLabel(const char* label) {
+	m_graphics->device_addresses.SetLabel(m_directory_handle, label);
 }
 
 void Buffer::Flush(uint64_t offset, uint64_t size) {
