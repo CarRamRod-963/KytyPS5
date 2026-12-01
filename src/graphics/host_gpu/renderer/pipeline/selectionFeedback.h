@@ -53,8 +53,9 @@ public:
 	void EndFrame();
 
 	// Device memory usage and the marks of the nulling gate (NullingGate::Update), once per frame.
-	// Without a call no candidate binds as null.
+	// Without a call only candidates of tables quiet as a whole bind as null.
 	void UpdateMemory(uint64_t usage, uint64_t on_mark, uint64_t off_mark, uint64_t now_ms);
+	// Whether single quiet candidates of tables in use bind as null.
 	[[nodiscard]] bool Nulling() const noexcept { return m_gate.Active(); }
 
 	[[nodiscard]] const CandidateSelection& Selection() const noexcept { return m_selection; }
@@ -115,6 +116,7 @@ private:
 	uint64_t                              m_report_frames  = 0;
 	uint64_t                              m_report_binds   = 0;
 	uint64_t                              m_report_demoted = 0;
+	uint64_t                              m_report_demoted_tables = 0;
 	uint64_t                              m_report_bound   = 0;
 	uint64_t                              m_report_full    = 0;
 	std::chrono::steady_clock::time_point m_report_time;
