@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/slotVector.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -94,8 +95,30 @@ public:
 	// A translated entry takes another slot in one write: work in flight reads the old slot or
 	// the new one, never a pending entry. The old slot stops listing the entry.
 	void Retranslate(uint32_t entry, uint32_t slot);
-	// The slot's entries become pending again (its image is gone).
-	void FreeSlot(uint32_t slot);
+	// The slot's entries become pending again (its image is gone). The slot is not handed out
+	// again before ReleaseSlots finds `tick` completed: work submitted up to `tick` may have read
+	// one of those entries before it went pending and still read the slot's descriptor after it,
+	// and must not find another image there.
+	void FreeSlot(uint32_t slot, uint64_t tick);
+	// Returns the slots freed at ticks `completed(tick)` says the GPU finished to the free list,
+	// oldest first; the caller writes no descriptor into a held slot. Returns how many.
+	template <typename Completed>
+	uint32_t ReleaseSlots(Completed&& completed) {
+		uint32_t released = 0;
+		while (m_held_first < m_held_slots.size() && completed(m_held_slots[m_held_first].tick)) {
+			m_free_slots.push_back(m_held_slots[m_held_first++].slot);
+			released++;
+		}
+		if (m_held_first == m_held_slots.size()) {
+			m_held_slots.clear();
+			m_held_first = 0;
+		}
+		return released;
+	}
+	// Freed slots not handed out again yet.
+	[[nodiscard]] uint32_t HeldSlots() const {
+		return static_cast<uint32_t>(m_held_slots.size() - m_held_first);
+	}
 	// Drops every heap and region: all entries become pending and the next heap starts at
 	// FirstEntry again. Slots keep their images. Only valid while no GPU work reads the entries.
 	void Reset();
@@ -107,6 +130,11 @@ private:
 		uint32_t heap  = NoHeap;
 	};
 
+	struct HeldSlot {
+		uint64_t tick = 0;
+		uint32_t slot = 0;
+	};
+
 	[[nodiscard]] const Region* FindRegion(uint32_t entry) const;
 
 	std::span<uint32_t>   m_entries;
@@ -115,6 +143,9 @@ private:
 	std::vector<Region>   m_regions;
 	std::vector<Slot>     m_slots;
 	std::vector<uint32_t> m_free_slots;
+	// Freed slots in the order they were freed (ticks never decrease), from m_held_first on.
+	std::vector<HeldSlot> m_held_slots;
+	size_t                m_held_first = 0;
 };
 
 } // namespace Libs::Graphics

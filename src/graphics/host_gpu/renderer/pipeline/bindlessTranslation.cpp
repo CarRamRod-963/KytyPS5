@@ -159,8 +159,9 @@ void BindlessTranslation::Reset() {
 	}
 }
 
-void BindlessTranslation::FreeSlot(uint32_t slot) {
+void BindlessTranslation::FreeSlot(uint32_t slot, uint64_t tick) {
 	EXIT_IF(slot == PlaceholderSlot || slot >= m_slots.size() || !m_slots[slot].InUse());
+	EXIT_IF(m_held_first < m_held_slots.size() && tick < m_held_slots.back().tick);
 	for (const auto entry: m_slots[slot].entries) {
 		m_entries[entry] = ShaderRecompiler::IR::BindlessPending;
 	}
@@ -168,7 +169,7 @@ void BindlessTranslation::FreeSlot(uint32_t slot) {
 		std::erase(heap.slots, slot);
 	}
 	m_slots[slot] = {};
-	m_free_slots.push_back(slot);
+	m_held_slots.push_back({tick, slot});
 }
 
 } // namespace Libs::Graphics

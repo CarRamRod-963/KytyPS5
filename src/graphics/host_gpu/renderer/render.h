@@ -486,6 +486,7 @@ private:
 	void                      CommitBindlessImages(const PreparedBindings& prepared,
 	                                               vk::CommandBuffer       vk_buffer);
 	void                      ValidateBindlessSlots();
+	void                      ReleaseBindlessSlots();
 	[[nodiscard]] uint32_t    ResolveBindlessKey(uint32_t                            heap,
 	                                             const BindlessTranslation::Request& request);
 	void                      FillBindlessHeap(uint32_t heap);

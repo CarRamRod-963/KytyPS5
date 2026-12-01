@@ -86,10 +86,11 @@ void TestHeapsAndKeys() {
             table.GetSlot(slot).entries[0] == 13 + 10,
         "the slot's entries follow the heap");
 
-  table.FreeSlot(slot);
+  table.FreeSlot(slot, 5);
   Check(entries[13 + 10] == Pending && table.GetHeap(heap).slots.empty() &&
             !table.GetSlot(slot).InUse(),
         "freeing a slot makes its entries pending again");
+  table.ReleaseSlots([](uint64_t tick) { return tick <= 5; });
   Check(table.AllocateSlot(Common::SlotId{8}, 80, 0) == slot,
         "a freed slot is reused");
   Check(table.AllocateSlot(Common::SlotId{9}, 90, 0) !=
@@ -145,7 +146,7 @@ void TestReset() {
             table.GetHeap(heap).region == BindlessTranslation::FirstEntry,
         "the next heap starts at the first entry again");
   table.Translate(BindlessTranslation::FirstEntry, slot);
-  table.FreeSlot(slot);
+  table.FreeSlot(slot, 1);
   Check(entries[BindlessTranslation::FirstEntry] == Pending &&
             entries[10] == Pending,
         "freeing a slot after a reset touches only its new entries");
@@ -176,7 +177,7 @@ void TestSlotOnes() {
   BindlessTranslation::Request request;
   Check(entries[region + 2] != Pending && !table.Decode(region + 2, request),
         "an entry with every component one is not pending");
-  table.FreeSlot(bits);
+  table.FreeSlot(bits, 1);
   Check(entries[region + 1] == Pending,
         "freeing a slot with ones makes its entries pending");
 }
@@ -201,7 +202,7 @@ void TestRetranslate() {
   Check(entries[entry] == new_slot && table.GetSlot(old_slot).entries.empty() &&
             table.GetSlot(new_slot).entries.size() == 1,
         "a key resolved again takes the new slot and leaves the old one");
-  table.FreeSlot(old_slot);
+  table.FreeSlot(old_slot, 1);
   Check(entries[entry] == new_slot,
         "freeing the slot a key left does not make the key pending");
   table.Retranslate(entry, BindlessTranslation::PlaceholderSlot);
@@ -213,6 +214,49 @@ void TestRetranslate() {
   Check(table.EntryOf(heap, 1, 2) == table.GetHeap(heap).region + 6 &&
             table.EntryOf(heap, 1, 2) != entry,
         "a key's entry follows its heap to the new region");
+}
+
+// A slot freed while submitted work may still read it is held until the GPU
+// finished the tick it was freed at: a wave that read one of its entries
+// before the entry went pending reads the slot's descriptor afterwards, and a
+// slot handed to another image at once would give it that image.
+void TestHeldSlots() {
+  std::vector<uint32_t> entries(32, 0);
+  BindlessTranslation table(entries, 3);
+  const auto heap = table.FindOrCreateHeap(Key(0x1000), 2);
+  const auto region = table.GetHeap(heap).region;
+  const auto a = table.AllocateSlot(Common::SlotId{7}, 70, 0x10);
+  const auto b = table.AllocateSlot(Common::SlotId{8}, 80, 0x20);
+  Check(a != BindlessTranslation::NoSlot && b != BindlessTranslation::NoSlot,
+        "the two slots are not handed out");
+  table.Translate(region, a);
+  table.Translate(region + 1, b);
+  table.FreeSlot(a, 5);
+  Check(entries[region] == Pending && table.HeldSlots() == 1,
+        "freeing a slot does not make its entries pending or hold the slot");
+  Check(table.AllocateSlot(Common::SlotId{9}, 90, 0x30) ==
+            BindlessTranslation::NoSlot,
+        "a held slot is handed out before its tick completed");
+  uint64_t completed = 4;
+  const auto done = [&completed](uint64_t tick) { return tick <= completed; };
+  Check(table.ReleaseSlots(done) == 0 && table.HeldSlots() == 1,
+        "a slot is released before the tick it was freed at completed");
+  table.FreeSlot(b, 7);
+  completed = 6;
+  Check(table.ReleaseSlots(done) == 1 && table.HeldSlots() == 1,
+        "slots are not released in the order they were freed");
+  Check(table.AllocateSlot(Common::SlotId{9}, 90, 0x30) == a &&
+            table.AllocateSlot(Common::SlotId{10}, 100, 0x40) ==
+                BindlessTranslation::NoSlot,
+        "only the slot freed at a completed tick is handed out again");
+  completed = 7;
+  Check(table.ReleaseSlots(done) == 1 && table.HeldSlots() == 0 &&
+            table.AllocateSlot(Common::SlotId{10}, 100, 0x40) == b,
+        "the last held slot is not released");
+  // A reset drops heaps but neither releases nor loses held slots.
+  table.FreeSlot(a, 9);
+  table.Reset();
+  Check(table.HeldSlots() == 1, "a reset forgets a held slot");
 }
 
 // The report line comes in the first frame, every 5 s for a minute, then every
@@ -266,6 +310,7 @@ int main() {
   TestReset();
   TestSlotOnes();
   TestRetranslate();
+  TestHeldSlots();
   TestReportSchedule();
   TestDiagnosticMarker();
   std::printf("BindlessTranslationTests: all tests passed\n");
