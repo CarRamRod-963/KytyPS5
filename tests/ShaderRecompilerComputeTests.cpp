@@ -18793,10 +18793,13 @@ public:
   }
 
   // A table of eight 1x1 textures selected per workgroup by a key the shader
-  // loads: candidates the shader stopped selecting bind as null descriptors
-  // once SelectionFeedback saw them unused for QuietFrames frames; a later
-  // selection of one is detected and the table binds all its candidates again;
-  // a table the shader writes never drops a candidate, so no store is lost.
+  // loads: while device memory is short (the nulling gate is open), candidates
+  // the shader stopped selecting bind as null descriptors once
+  // SelectionFeedback saw them unused for QuietFrames frames, and the
+  // selections made while the gate was closed count; with the gate closed every
+  // candidate binds; a later selection of a null candidate is detected and the
+  // table binds all its candidates again; a table the shader writes never drops
+  // a candidate, so no store is lost.
   void CheckSelectionFeedback() {
     constexpr const char *name = "SelectionFeedback";
     constexpr uintptr_t base = 0x0000000204b00000ull;
@@ -18975,12 +18978,59 @@ public:
         return values;
       };
       const auto quiet = CandidateSelection::QuietFrames + 4u;
+      const auto bound_rows = [&](const Bound &bound) {
+        u32 count = 0;
+        for (u32 row = 0; row < rows; ++row)
+          count += bound.bound[row] ? 1u : 0u;
+        return count;
+      };
+      // Times of the nulling gate (SelectionFeedback::UpdateMemory); usage 2
+      // with an on mark of 1 opens it, usage 0 below an off mark of 1 closes
+      // it once held.
+      uint64_t now_ms = 1'000'000;
+
+      // (0) While the gate is closed (no memory pressure), a candidate
+      // unselected for QuietFrames frames stays bound: a later selection of it
+      // must not read zeros, which a temporally accumulated result would keep.
+      select(1);
+      Bound last{};
+      for (u32 i = 0; i < quiet; ++i)
+        last = frame(false);
+      Require(name, "no null candidates without memory pressure",
+              bound_rows(last) == rows && !feedback.Nulling(),
+              "a quiet candidate was bound as null while memory was not short");
+      const u32 fresh = last.root_row == 3 ? 2u : 3u;
+      select(fresh);
+      last = frame(false);
+      Require(name, "a long unselected candidate is served at once",
+              outputs() == std::array<u32, groups>{100 + fresh, 100 + fresh,
+                                                   100 + fresh, 100 + fresh} &&
+                  feedback.Selection().Misses() == 0,
+              "a candidate unselected for QuietFrames frames read zeros");
+      // One more frame reads the feedback of the frame that selected `fresh`.
+      select(1);
+      last = frame(false);
+
+      // (a0) Memory turns short: the first frame demotes the candidates that
+      // went QuietFrames frames unselected while the gate was closed, but not
+      // `fresh`, selected two frames ago.
+      feedback.UpdateMemory(2, 1, 0, now_ms);
+      const auto opened_ms = now_ms;
+      last = frame(false);
+      Require(
+          name, "null binding starts with the recorded selections",
+          feedback.Nulling() && last.bound[1] && last.bound[fresh] &&
+              last.root_row < rows && last.bound[last.root_row] &&
+              bound_rows(last) ==
+                  (last.root_row == 1 || last.root_row == fresh ? 2u : 3u) &&
+              feedback.Selection().Misses() == 0,
+          "the first frame under memory pressure bound a long unselected "
+          "candidate or dropped a recently selected one");
 
       // (a) Only row 1 is selected: after QuietFrames frames the other rows
       // bind as null, except the table's own descriptor (ordinal 0), which
       // always binds.
       select(1);
-      Bound last{};
       for (u32 i = 0; i < quiet; ++i) {
         last = frame(false);
         Require(name, "selected row served",
@@ -18996,6 +19046,36 @@ public:
                   dropped == rows - (last.root_row == 1 ? 1u : 2u) &&
                   feedback.Selection().EagerTables() == 0,
               "quiet candidates stayed bound or the selected one was dropped");
+
+      // (a1) Memory is no longer short: once usage held below the off mark
+      // (and the gate stayed open for its minimum time) every candidate binds
+      // again, and a candidate that was bound as null is served in the first
+      // frame, without a miss.
+      now_ms = opened_ms + NullingGate::MinActiveMs;
+      feedback.UpdateMemory(0, 1, 1, now_ms);
+      Require(name, "null binding holds until usage stayed low",
+              feedback.Nulling(),
+              "the gate closed on the first reading below the off mark");
+      now_ms += NullingGate::ReleaseHoldMs;
+      feedback.UpdateMemory(0, 1, 1, now_ms);
+      const u32 back = last.root_row == 7 ? 6u : 7u;
+      const bool back_dropped = !last.bound[back];
+      select(back);
+      last = frame(false);
+      Require(name, "every candidate binds once memory is no longer short",
+              !feedback.Nulling() && back_dropped && bound_rows(last) == rows &&
+                  outputs() == std::array<u32, groups>{100 + back, 100 + back,
+                                                       100 + back,
+                                                       100 + back} &&
+                  feedback.Selection().Misses() == 0 &&
+                  feedback.Selection().EagerTables() == 0,
+              "a candidate bound as null before stayed null or read zeros "
+              "after the gate closed");
+      // Memory turns short again: the candidates still unselected are dropped
+      // in the next frame.
+      feedback.UpdateMemory(2, 1, 0, now_ms += 1000);
+      select(1);
+      last = frame(false);
 
       // (b) Row 5 (bound as null) is selected: the frame reads zero, the
       // feedback reports the miss within a few frames, and from then on every

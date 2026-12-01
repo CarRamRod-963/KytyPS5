@@ -25,11 +25,17 @@ constexpr uint64_t Mix(uint64_t hash, uint64_t value) {
 	return hash;
 }
 
+uint64_t NowMs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
 } // namespace
 
 SelectionFeedback::SelectionFeedback(GraphicContext& graphics, CommandScheduler& scheduler)
-    : m_graphics(graphics), m_scheduler(scheduler),
-      m_report_time(std::chrono::steady_clock::now()) {
+    : m_graphics(graphics), m_scheduler(scheduler), m_report_time(std::chrono::steady_clock::now()),
+      m_start_time(m_report_time) {
 	m_current.frame = m_frame;
 	m_current.stamp = Stamp(m_frame);
 }
@@ -121,7 +127,8 @@ void SelectionFeedback::PrepareStage(const IR::CompiledShaderInfo& program,
 			}
 			auto& candidate = CandidateSelection::FindCandidate(
 			    table, XXH3_64bits(value.data(), sizeof(value)), m_frame);
-			const bool demote = CandidateSelection::Demotes(table, candidate, writes);
+			const bool demote =
+			    m_gate.Active() && CandidateSelection::Demotes(table, candidate, writes);
 			m_scratch[k]      = {&candidate, demote};
 			content = Mix(content, reinterpret_cast<uint64_t>(&candidate) | uint64_t {demote});
 		}
@@ -214,6 +221,25 @@ void SelectionFeedback::EndFrame() {
 	Report();
 }
 
+void SelectionFeedback::UpdateMemory(uint64_t usage, uint64_t on_mark, uint64_t off_mark,
+                                     uint64_t now_ms) {
+	if (!Config::SelectionFeedbackEnabled() || !m_gate.Update(usage, on_mark, off_mark, now_ms)) {
+		return;
+	}
+	constexpr uint64_t MiB = 1024ull * 1024;
+	if (m_gate.Active()) {
+		LOGF("Selection feedback: device memory %" PRIu64 " MiB reached %" PRIu64
+		     " MiB; candidates unselected for %u frames bind as null for at least %" PRIu64
+		     " s (start %" PRIu64 ")\n",
+		     usage / MiB, on_mark / MiB, CandidateSelection::QuietFrames, m_gate.MinActive() / 1000,
+		     m_gate.Starts());
+	} else {
+		LOGF("Selection feedback: device memory %" PRIu64 " MiB stayed below %" PRIu64
+		     " MiB; every candidate binds again (null binding was on for %" PRIu64 " s in total)\n",
+		     usage / MiB, off_mark / MiB, m_gate.TotalMs(now_ms) / 1000);
+	}
+}
+
 void SelectionFeedback::Decode(PendingFrame& frame) {
 	const uint32_t* words = nullptr;
 	if (frame.end != frame.start || frame.wrap_end != 0) {
@@ -246,15 +272,21 @@ void SelectionFeedback::Decode(PendingFrame& frame) {
 	m_decoded = std::max(m_decoded, frame.frame);
 }
 
-// One line every 30 s while candidates are demoted or a table turned eager.
+// One line every 30 s once programs with enumerated tables ran: whether null binding is on (how
+// long since it started, how long in total this session), then what the bindings did.
 void SelectionFeedback::Report() {
 	const auto now = std::chrono::steady_clock::now();
 	if (now - m_report_time < std::chrono::seconds(30)) return;
-	if (m_report_demoted != 0 || m_selection.EagerTables() != 0) {
-		const auto frames = static_cast<double>(std::max<uint64_t>(m_report_frames, 1));
-		LOGF("Selection feedback: %.0f table bindings/frame, %.0f of %.0f candidates/frame bound "
-		     "null, %zu tables (%zu eager), %" PRIu64 " misses, %" PRIu64
+	if (m_report_binds != 0 || m_selection.TableCount() != 0) {
+		const auto frames  = static_cast<double>(std::max<uint64_t>(m_report_frames, 1));
+		const auto now_ms  = NowMs();
+		const auto session = std::chrono::duration_cast<std::chrono::seconds>(now - m_start_time);
+		LOGF("Selection feedback: null binding %s (%" PRIu64 " s now, %" PRIu64 " of %" PRIu64
+		     " s this session, %" PRIu64 " starts), %.0f table bindings/frame, %.0f of %.0f "
+		     "candidates/frame bound null, %zu tables (%zu eager), %" PRIu64 " misses, %" PRIu64
 		     " bindings without feedback, frame lag %" PRIu64 "\n",
+		     m_gate.Active() ? "on" : "off", m_gate.CurrentMs(now_ms) / 1000,
+		     m_gate.TotalMs(now_ms) / 1000, static_cast<uint64_t>(session.count()), m_gate.Starts(),
 		     m_report_binds / frames, m_report_demoted / frames, m_report_bound / frames,
 		     m_selection.TableCount(), m_selection.EagerTables(), m_selection.Misses(),
 		     m_report_full, m_frame - m_decoded);

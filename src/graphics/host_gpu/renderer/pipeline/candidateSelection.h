@@ -20,7 +20,9 @@ namespace Libs::Graphics {
 // that does not run makes no candidate quiet. A demoted candidate is still reported when it is
 // selected: that is a miss (the access read the null descriptor), after which the table binds
 // every candidate for the rest of the session. Tables a shader writes are never demoted: a store
-// to a null descriptor is dropped (the caller passes `writes`).
+// to a null descriptor is dropped (the caller passes `writes`). Demotion applies only while device
+// memory is short (NullingGate); the selections are recorded either way, so the first frame under
+// pressure demotes the candidates that were already quiet and none that were selected recently.
 //
 // Not thread-safe: the GPU thread prepares the bindings and reads the feedback.
 class CandidateSelection {
@@ -112,6 +114,81 @@ private:
 	std::unordered_map<uint64_t, Table> m_tables;
 	size_t                              m_eager_tables = 0;
 	uint64_t                            m_misses       = 0;
+};
+
+// Whether long unselected candidates bind as null at all. A selection of a null candidate is
+// learned only frames after the access read zeros, and what a shader computes from them can last
+// (a temporally accumulated volume keeps a few frames of zeros; a demoted texture that binds
+// again is created anew), so candidates are demoted only while device memory is short, where
+// binding every candidate of tables that list thousands of past placements pushes the caches
+// past their marks and the OS pages memory over the bus.
+//
+// The gate opens once usage reaches `on_mark` and closes once usage stayed below `off_mark` for
+// ReleaseHoldMs and the gate was open for its minimum time. Closing makes every demoted candidate
+// bind again at once, which brings their memory back, so a gate that opens again within
+// RestartWindowMs of closing stays open twice as long before it may close (up to MaxActiveMs):
+// the gate cannot follow usage up and down every few frames. `off_mark` is kept below `on_mark`.
+// Without a mark (`on_mark` 0: no budget known) the gate keeps its state. O(1).
+class NullingGate {
+public:
+	static constexpr uint64_t ReleaseHoldMs   = 30'000;
+	static constexpr uint64_t MinActiveMs     = 60'000;
+	static constexpr uint64_t MaxActiveMs     = 16 * MinActiveMs;
+	static constexpr uint64_t RestartWindowMs = 10 * MinActiveMs;
+
+	// Returns true when the gate opened or closed.
+	bool Update(uint64_t usage, uint64_t on_mark, uint64_t off_mark, uint64_t now_ms) {
+		if (on_mark == 0) return false;
+		if (!m_active) {
+			if (usage < on_mark) return false;
+			const bool restart = m_starts != 0 && now_ms - m_stopped_ms < RestartWindowMs;
+			m_min_active       = restart ? std::min(m_min_active * 2, MaxActiveMs) : MinActiveMs;
+			m_active           = true;
+			m_below            = false;
+			m_since_ms         = now_ms;
+			m_starts++;
+			return true;
+		}
+		const auto off = std::min(off_mark, on_mark - on_mark / 4);
+		if (usage >= off) {
+			m_below = false;
+			return false;
+		}
+		if (!m_below) {
+			m_below          = true;
+			m_below_since_ms = now_ms;
+		}
+		if (now_ms - m_below_since_ms < ReleaseHoldMs || now_ms - m_since_ms < m_min_active) {
+			return false;
+		}
+		m_active = false;
+		m_below  = false;
+		m_active_total_ms += now_ms - m_since_ms;
+		m_stopped_ms = now_ms;
+		return true;
+	}
+
+	[[nodiscard]] bool     Active() const noexcept { return m_active; }
+	[[nodiscard]] uint64_t Starts() const noexcept { return m_starts; }
+	// How long the gate must stay open after its last opening.
+	[[nodiscard]] uint64_t MinActive() const noexcept { return m_min_active; }
+	// Time open since the last opening (0 while closed), and in total, up to `now_ms`.
+	[[nodiscard]] uint64_t CurrentMs(uint64_t now_ms) const noexcept {
+		return m_active && now_ms > m_since_ms ? now_ms - m_since_ms : 0;
+	}
+	[[nodiscard]] uint64_t TotalMs(uint64_t now_ms) const noexcept {
+		return m_active_total_ms + CurrentMs(now_ms);
+	}
+
+private:
+	uint64_t m_since_ms        = 0;
+	uint64_t m_below_since_ms  = 0;
+	uint64_t m_stopped_ms      = 0;
+	uint64_t m_active_total_ms = 0;
+	uint64_t m_min_active      = MinActiveMs;
+	uint64_t m_starts          = 0;
+	bool     m_active          = false;
+	bool     m_below           = false;
 };
 
 } // namespace Libs::Graphics
