@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 extern "C" {
@@ -81,6 +82,23 @@ inline bool AjmAt9GetCodecInfo(const uint8_t* config_data, Atrac9CodecInfo& info
 		return false;
 	}
 	info = config.info;
+	return true;
+}
+
+// Whether a decoder of this stream format is the first one initialized in the process. Games
+// initialize a decoder per sound (Saros tens of thousands a session, 10-28 % of a log when each
+// was logged), so each format is logged once; at most MaxLoggedFormats formats are remembered.
+inline bool AjmAt9FirstOfFormat(const Atrac9CodecInfo& info) {
+	constexpr size_t                       MaxLoggedFormats = 64;
+	static std::mutex                      mutex;
+	static std::vector<std::array<int, 5>> formats;
+	const std::array<int, 5> format {info.samplingRate, info.channels, info.frameSamples,
+	                                 info.superframeSize, info.framesInSuperframe};
+	std::scoped_lock         lock(mutex);
+	if (formats.size() >= MaxLoggedFormats || std::ranges::find(formats, format) != formats.end()) {
+		return false;
+	}
+	formats.push_back(format);
 	return true;
 }
 
@@ -366,10 +384,12 @@ private:
 		                        ? m_codec_info.frameSamples * AjmBytesPerSample(m_sample_encoding)
 		                        : 0);
 
-		LOGF("AJM ATRAC9 initialized: %d Hz, %d ch, frame_samples=%d, superframe=%d bytes/%d "
-		     "frames\n",
-		     m_codec_info.samplingRate, m_codec_info.channels, m_codec_info.frameSamples,
-		     m_codec_info.superframeSize, m_codec_info.framesInSuperframe);
+		if (AjmAt9FirstOfFormat(m_codec_info)) {
+			LOGF("AJM ATRAC9 initialized: %d Hz, %d ch, frame_samples=%d, superframe=%d bytes/%d "
+			     "frames (first decoder of this format; later ones are not logged)\n",
+			     m_codec_info.samplingRate, m_codec_info.channels, m_codec_info.frameSamples,
+			     m_codec_info.superframeSize, m_codec_info.framesInSuperframe);
+		}
 
 		return true;
 	}
