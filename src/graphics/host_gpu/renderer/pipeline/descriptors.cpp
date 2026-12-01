@@ -1364,9 +1364,17 @@ void RenderExecutor::ValidateBindlessSlots() {
 			continue;
 		}
 		table.WriteSlot(slot, nullptr, vk::ImageLayout::eGeneral);
-		translation.FreeSlot(slot);
+		// Commands recorded so far may still read the slot (see FreeSlot).
+		translation.FreeSlot(slot, m_context.GetCommandScheduler().CurrentTick());
 	}
 	table.FlushTranslation();
+}
+
+// Freed slots whose freeing tick the GPU finished can take other images.
+void RenderExecutor::ReleaseBindlessSlots() {
+	auto& scheduler = m_context.GetCommandScheduler();
+	m_context.GetBindlessTable().Translation().ReleaseSlots(
+	    [&scheduler](uint64_t tick) { return scheduler.IsFree(tick); });
 }
 
 // The slot of the T# a key names: the record's pointer, then the layer's T# behind it, read
@@ -1453,6 +1461,10 @@ uint32_t RenderExecutor::ResolveBindlessKey(uint32_t                            
 		const auto ones =
 		    bits_view ? BindlessBitsViewOnes(bits_view_format, binding.desc.view_info.mapping) : 0u;
 		slot = translation.AllocateSlot(binding.image_id, image.serial, handle, ones);
+		if (slot == BindlessTranslation::NoSlot && translation.HeldSlots() != 0) {
+			ReleaseBindlessSlots();
+			slot = translation.AllocateSlot(binding.image_id, image.serial, handle, ones);
+		}
 		if (slot == BindlessTranslation::NoSlot) {
 			static bool reported = false;
 			if (!std::exchange(reported, true)) {
@@ -1537,6 +1549,7 @@ void RenderExecutor::ResolveBindlessImages(CommandBuffer& buffer) {
 	constexpr uint32_t budget = 512;
 	buffer.EndRendering();
 	ResetFullBindlessTable();
+	ReleaseBindlessSlots();
 	table.MakeFeedbackVisible(buffer.Handle());
 	m_bindless_feedback.clear();
 	table.TakeFeedback(m_bindless_feedback, budget);
