@@ -7,6 +7,7 @@
 namespace {
 
 using Libs::Graphics::CandidateSelection;
+using Libs::Graphics::NullingGate;
 
 void Check(bool value, const char *text) {
   if (!value) {
@@ -135,6 +136,123 @@ void TestForget() {
         "an old candidate was kept or a recent one forgotten");
 }
 
+// The gate opens at the on mark, stays open between the marks, and closes only
+// after usage stayed below the off mark for ReleaseHoldMs and the gate was open
+// for its minimum time.
+void TestNullingGateMarks() {
+  constexpr uint64_t on = 1000, off = 600;
+  uint64_t now = 1'000'000;
+  NullingGate gate;
+  Check(!gate.Update(5000, 0, 0, now) && !gate.Active(),
+        "the gate opened without a known mark");
+  Check(!gate.Update(999, on, off, now) && !gate.Active(),
+        "the gate opened below the on mark");
+  Check(gate.Update(1000, on, off, now) && gate.Active() && gate.Starts() == 1,
+        "the gate did not open at the on mark");
+  const auto opened = now;
+  Check(!gate.Update(700, on, off, now += 1000) && gate.Active(),
+        "the gate closed between the marks");
+  Check(!gate.Update(5000, 0, 0, now) && gate.Active(),
+        "the gate closed without a known mark");
+  // Below the off mark from here; the minimum open time ends first.
+  now = opened + NullingGate::MinActiveMs;
+  Check(!gate.Update(599, on, off, now) && gate.Active(),
+        "the gate closed on the first reading below the off mark");
+  Check(!gate.Update(599, on, off, now + NullingGate::ReleaseHoldMs - 1) &&
+            gate.Active(),
+        "the gate closed before usage held below the off mark");
+  // A reading at the off mark restarts the hold.
+  Check(!gate.Update(600, on, off, now + NullingGate::ReleaseHoldMs - 1) &&
+            gate.Active(),
+        "the gate closed at the off mark");
+  now += NullingGate::ReleaseHoldMs;
+  Check(!gate.Update(599, on, off, now) && gate.Active(),
+        "a reading at the off mark did not restart the hold");
+  now += NullingGate::ReleaseHoldMs;
+  Check(gate.Update(599, on, off, now) && !gate.Active(),
+        "the gate stayed open after usage held below the off mark");
+  Check(gate.TotalMs(now) == now - opened && gate.CurrentMs(now) == 0,
+        "the open time was not recorded");
+}
+
+// A held usage below the off mark does not close a gate that opened less than
+// its minimum time ago.
+void TestNullingGateMinimumTime() {
+  constexpr uint64_t on = 1000, off = 600;
+  uint64_t now = 1'000'000;
+  NullingGate gate;
+  Check(gate.Update(1500, on, off, now), "setup: the gate did not open");
+  const auto opened = now;
+  Check(!gate.Update(10, on, off, now += 1),
+        "the gate closed at once below the off mark");
+  now = opened + NullingGate::ReleaseHoldMs + 1;
+  Check(!gate.Update(10, on, off, now) && gate.Active(),
+        "the gate closed before its minimum open time");
+  now = opened + NullingGate::MinActiveMs;
+  Check(gate.Update(10, on, off, now) && !gate.Active(),
+        "the gate stayed open after its minimum open time");
+}
+
+// Opening again soon after closing doubles the minimum open time (up to
+// MaxActiveMs); opening after RestartWindowMs starts from MinActiveMs again.
+void TestNullingGateBackOff() {
+  constexpr uint64_t on = 1000, off = 600;
+  uint64_t now = 1'000'000;
+  NullingGate gate;
+  const auto cycle = [&] {
+    Check(gate.Update(on, on, off, now) && gate.Active(),
+          "the gate did not open");
+    const auto opened = now;
+    Check(!gate.Update(0, on, off, now), "the gate closed at once");
+    now = opened + gate.MinActive();
+    Check(!gate.Update(0, on, off, now - 1),
+          "the gate closed before its minimum open time");
+    Check(gate.Update(0, on, off, now) && !gate.Active(),
+          "the gate did not close after its minimum open time");
+    now += 1000;
+  };
+  cycle();
+  Check(gate.MinActive() == NullingGate::MinActiveMs, "first minimum time");
+  uint64_t expected = NullingGate::MinActiveMs;
+  for (int i = 0; i < 8; i++) {
+    cycle();
+    expected = expected * 2 > NullingGate::MaxActiveMs
+                   ? NullingGate::MaxActiveMs
+                   : expected * 2;
+    Check(gate.MinActive() == expected,
+          "a quick reopening did not double the minimum time up to its cap");
+  }
+  Check(gate.MinActive() == NullingGate::MaxActiveMs,
+        "the minimum open time passed its cap");
+  now += NullingGate::RestartWindowMs;
+  cycle();
+  Check(gate.MinActive() == NullingGate::MinActiveMs,
+        "a late reopening kept the doubled minimum time");
+  Check(gate.Starts() == 10, "openings were not counted");
+}
+
+// An off mark at or above the on mark is moved below it, so the gate cannot
+// close and open on one reading.
+void TestNullingGateMarkOrder() {
+  uint64_t now = 1'000'000;
+  NullingGate gate;
+  Check(gate.Update(1000, 1000, 2000, now), "setup: the gate did not open");
+  now += NullingGate::MinActiveMs + NullingGate::ReleaseHoldMs;
+  // 999 is below the given off mark but above the moved one (750): held for
+  // a whole ReleaseHoldMs it must not close the gate.
+  Check(!gate.Update(999, 1000, 2000, now) && gate.Active(),
+        "a reading between the marks closed the gate");
+  now += NullingGate::ReleaseHoldMs;
+  Check(!gate.Update(999, 1000, 2000, now) && gate.Active(),
+        "a reading between the marks counted as below an off mark above the on "
+        "mark");
+  Check(!gate.Update(749, 1000, 2000, now) && gate.Active(),
+        "setup: the hold started at once");
+  Check(gate.Update(749, 1000, 2000, now + NullingGate::ReleaseHoldMs) &&
+            !gate.Active(),
+        "a reading below the moved off mark did not close the gate");
+}
+
 } // namespace
 
 int main() {
@@ -143,6 +261,10 @@ int main() {
   TestIdleTable();
   TestMissMakesTableEager();
   TestForget();
+  TestNullingGateMarks();
+  TestNullingGateMinimumTime();
+  TestNullingGateBackOff();
+  TestNullingGateMarkOrder();
   std::printf("CandidateSelectionTests: ok\n");
   return 0;
 }

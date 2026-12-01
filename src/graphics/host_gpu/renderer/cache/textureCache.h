@@ -117,6 +117,11 @@ public:
 	void MarkGpuWritten(ImageId id);
 	// Advances with every deleted image; holders of image views revalidate when it changes.
 	[[nodiscard]] uint64_t DeletionEpoch() const noexcept { return m_deletion_epoch; }
+	// The collection marks (device memory usage) above which GPU-written images are written back
+	// to be deleted (pressure) and the collectors free more per pass (critical). Updated by
+	// RunGarbageCollector; read on the GPU thread.
+	[[nodiscard]] uint64_t PressureMark() const noexcept { return m_pressure_gc_memory; }
+	[[nodiscard]] uint64_t CriticalMark() const noexcept { return m_critical_gc_memory; }
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);

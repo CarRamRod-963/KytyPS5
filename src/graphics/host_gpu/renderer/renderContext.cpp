@@ -12,6 +12,7 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <thread>
 
@@ -346,6 +347,22 @@ void RenderContext::RunGarbageCollector() {
 		m_buffer_cache.ProcessFaultBuffer();
 	}
 	m_graphics.MonitorMemoryBudget();
+	if (Config::SelectionFeedbackEnabled()) {
+		// Candidates bind as null only from the critical mark (where the collectors evict what
+		// shaders may still read) or the usage limit, whichever is lower, until usage is back
+		// below the pressure mark (SelectionFeedback::UpdateMemory).
+		if (const auto heaps = m_graphics.SampleMemoryHeaps(); heaps.device.budget != 0) {
+			const auto now_ms =
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			                              std::chrono::steady_clock::now().time_since_epoch())
+			                              .count());
+			m_selection_feedback.UpdateMemory(
+			    heaps.device.usage,
+			    std::min(m_texture_cache.CriticalMark(),
+			             MemoryBudget::UsageLimit(heaps.device.budget)),
+			    m_texture_cache.PressureMark(), now_ms);
+		}
+	}
 	m_selection_feedback.EndFrame();
 	m_image_heap.RunGarbageCollector();
 	m_texture_cache.ProcessDownloadImages();

@@ -29,7 +29,9 @@ struct GraphicContext;
 // frame's regions are copied to host memory; once the copy completed, CandidateSelection learns
 // which candidates were selected, and the stage bindings of later frames bind the long unselected
 // ones as null descriptors (CandidateSelection::Demotes). Images no binding touches any more age
-// out under the texture cache's ordinary rules.
+// out under the texture cache's ordinary rules. Candidates are demoted only while device memory is
+// short (UpdateMemory, NullingGate); otherwise the feedback is only recorded, so nothing in the
+// shaders depends on the gate.
 //
 // Used only on the GPU thread.
 class SelectionFeedback {
@@ -49,6 +51,11 @@ public:
 	// At a frame boundary: copies the frame's regions for the host and reads the feedback of
 	// every earlier frame whose copy completed.
 	void EndFrame();
+
+	// Device memory usage and the marks of the nulling gate (NullingGate::Update), once per frame.
+	// Without a call no candidate binds as null.
+	void UpdateMemory(uint64_t usage, uint64_t on_mark, uint64_t off_mark, uint64_t now_ms);
+	[[nodiscard]] bool Nulling() const noexcept { return m_gate.Active(); }
 
 	[[nodiscard]] const CandidateSelection& Selection() const noexcept { return m_selection; }
 	[[nodiscard]] uint64_t                  Frame() const noexcept { return m_frame; }
@@ -92,6 +99,7 @@ private:
 	GraphicContext&          m_graphics;
 	CommandScheduler&        m_scheduler;
 	CandidateSelection       m_selection;
+	NullingGate              m_gate;
 	std::unique_ptr<Buffer>  m_ring;
 	std::unique_ptr<Buffer>  m_readback;
 	bool                     m_failed  = false;
@@ -110,6 +118,7 @@ private:
 	uint64_t                              m_report_bound   = 0;
 	uint64_t                              m_report_full    = 0;
 	std::chrono::steady_clock::time_point m_report_time;
+	std::chrono::steady_clock::time_point m_start_time;
 };
 
 } // namespace Libs::Graphics
