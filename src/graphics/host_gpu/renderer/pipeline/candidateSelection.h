@@ -20,9 +20,12 @@ namespace Libs::Graphics {
 // that does not run makes no candidate quiet. A demoted candidate is still reported when it is
 // selected: that is a miss (the access read the null descriptor), after which the table binds
 // every candidate for the rest of the session. Tables a shader writes are never demoted: a store
-// to a null descriptor is dropped (the caller passes `writes`). Demotion applies only while device
-// memory is short (NullingGate); the selections are recorded either way, so the first frame under
-// pressure demotes the candidates that were already quiet and none that were selected recently.
+// to a null descriptor is dropped (the caller passes `writes`). A table that went QuietFrames
+// frames without any selection is demoted as a whole at any time (BindsNull): its draw does not
+// sample it. Single quiet candidates of a table in use are demoted only while device memory is
+// short (NullingGate), because a candidate selected again reads null until the miss turns the table
+// eager; the selections are recorded either way, so the first frame under pressure demotes the
+// candidates that were already quiet and none that were selected recently.
 //
 // Not thread-safe: the GPU thread prepares the bindings and reads the feedback.
 class CandidateSelection {
@@ -65,6 +68,17 @@ public:
 		return !writes && !table.eager &&
 		       (table.quiet >= QuietFrames || candidate.quiet >= QuietFrames);
 	}
+
+	// Whether a candidate binds as null: always when its whole table is quiet, a single quiet
+	// candidate of a table in use only while `nulling_candidates` (the NullingGate is open).
+	[[nodiscard]] static bool BindsNull(const Table& table, const Candidate& candidate, bool writes,
+	                                    bool nulling_candidates) {
+		return Demotes(table, candidate, writes) &&
+		       (nulling_candidates || table.quiet >= QuietFrames);
+	}
+
+	// Whether a demoted candidate was demoted with its whole table.
+	[[nodiscard]] static bool TableQuiet(const Table& table) { return table.quiet >= QuietFrames; }
 
 	// Feedback of a decoded frame: first every selection of the frame (Selected), then every
 	// candidate bound in it (Observed). `candidate` is null for the root's own ordinal and spares.

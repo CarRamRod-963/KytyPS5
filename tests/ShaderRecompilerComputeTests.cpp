@@ -18805,7 +18805,7 @@ public:
     constexpr uintptr_t base = 0x0000000204b00000ull;
     constexpr uint64_t size = 0x10000;
     constexpr auto keys = base, sampled_table = base + 0x1000,
-                   written_table = base + 0x1800;
+                   written_table = base + 0x1800, idle_table = base + 0x1c00;
     constexpr auto output = base + 0x8000;
     constexpr u32 rows = 8, groups = 4;
     const auto texture = [](bool written, u32 row) {
@@ -18843,7 +18843,10 @@ public:
     };
     const auto sampled_code = shader(false, 0x1000u);
     const auto written_code = shader(true, 0x1800u);
-    for (const auto *code : {&sampled_code, &written_code})
+    // A second sampled program over its own table of the same textures, bound
+    // in frames it never runs in: nothing of that table is ever selected.
+    const auto idle_code = shader(false, 0x1c00u);
+    for (const auto *code : {&sampled_code, &written_code, &idle_code})
       ShaderMapUserData(
           reinterpret_cast<uint64_t>(code->data()),
           {.type = Prospero::ShaderBinaryType::kCs,
@@ -18876,6 +18879,9 @@ public:
         std::memcpy(reinterpret_cast<void *>(
                         (written ? written_table : sampled_table) + row * 32u),
                     sharp.fields, sizeof(sharp.fields));
+        if (!written)
+          std::memcpy(reinterpret_cast<void *>(idle_table + row * 32u),
+                      sharp.fields, sizeof(sharp.fields));
         const u32 value = 100u + row;
         std::memcpy(reinterpret_cast<void *>(address), &value, sizeof(value));
       }
@@ -18920,10 +18926,13 @@ public:
         u32 root_row =
             rows; // The row of the table's own descriptor (ordinal 0).
       };
-      const auto frame = [&](bool written) {
+      // `idle`: the idle-table program, bound but not dispatched.
+      const auto frame = [&](bool written, bool idle = false) {
         shaders.SetCsShader(
-            {.data_addr = reinterpret_cast<uint64_t>(
-                 (written ? written_code : sampled_code).data()),
+            {.data_addr = reinterpret_cast<uint64_t>((idle      ? idle_code
+                                                      : written ? written_code
+                                                                : sampled_code)
+                                                         .data()),
              .num_thread_x = 64,
              .num_thread_y = 1,
              .num_thread_z = 1,
@@ -18963,7 +18972,8 @@ public:
                 written ? "the written table is not enumerated"
                         : "the sampled table is not enumerated");
         RenderExecutorTestAccess::ResetBindings(executor);
-        processor.DispatchDirect(groups, 1, 1, 0x41u);
+        if (!idle)
+          processor.DispatchDirect(groups, 1, 1, 0x41u);
         feedback.EndFrame();
         scheduler.Finish();
         return result;
@@ -19010,6 +19020,23 @@ public:
       // One more frame reads the feedback of the frame that selected `fresh`.
       select(1);
       last = frame(false);
+
+      // (q) A table quiet as a whole binds null with the gate closed: after
+      // QuietFrames frames without a selection only its own descriptor binds.
+      Bound idle{};
+      for (u32 i = 0; i < quiet; ++i)
+        idle = frame(false, true);
+      Require(name,
+              "a table quiet as a whole binds null without memory pressure",
+              !feedback.Nulling() && idle.root_row < rows &&
+                  idle.bound[idle.root_row] && bound_rows(idle) == 1 &&
+                  feedback.Selection().Misses() == 0,
+              "candidates of a table that selected nothing stayed bound");
+      // The used table is still fully bound with the gate closed.
+      last = frame(false);
+      Require(name, "a used table stays bound without memory pressure",
+              bound_rows(last) == rows,
+              "a quiet candidate of a used table was bound as null");
 
       // (a0) Memory turns short: the first frame demotes the candidates that
       // went QuietFrames frames unselected while the gate was closed, but not

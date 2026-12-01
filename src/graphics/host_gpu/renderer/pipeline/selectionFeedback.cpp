@@ -128,7 +128,7 @@ void SelectionFeedback::PrepareStage(const IR::CompiledShaderInfo& program,
 			auto& candidate = CandidateSelection::FindCandidate(
 			    table, XXH3_64bits(value.data(), sizeof(value)), m_frame);
 			const bool demote =
-			    m_gate.Active() && CandidateSelection::Demotes(table, candidate, writes);
+			    CandidateSelection::BindsNull(table, candidate, writes, m_gate.Active());
 			m_scratch[k]      = {&candidate, demote};
 			content = Mix(content, reinterpret_cast<uint64_t>(&candidate) | uint64_t {demote});
 		}
@@ -160,6 +160,7 @@ void SelectionFeedback::PrepareStage(const IR::CompiledShaderInfo& program,
 			if (m_scratch[k].demoted) {
 				demoted[resource.indirect_resources[k]] = 1;
 				m_report_demoted++;
+				if (CandidateSelection::TableQuiet(table)) m_report_demoted_tables++;
 			}
 		}
 	}
@@ -229,13 +230,14 @@ void SelectionFeedback::UpdateMemory(uint64_t usage, uint64_t on_mark, uint64_t 
 	constexpr uint64_t MiB = 1024ull * 1024;
 	if (m_gate.Active()) {
 		LOGF("Selection feedback: device memory %" PRIu64 " MiB reached %" PRIu64
-		     " MiB; candidates unselected for %u frames bind as null for at least %" PRIu64
-		     " s (start %" PRIu64 ")\n",
+		     " MiB; candidates of used tables unselected for %u frames bind as null for at least "
+		     "%" PRIu64 " s (start %" PRIu64 ")\n",
 		     usage / MiB, on_mark / MiB, CandidateSelection::QuietFrames, m_gate.MinActive() / 1000,
 		     m_gate.Starts());
 	} else {
 		LOGF("Selection feedback: device memory %" PRIu64 " MiB stayed below %" PRIu64
-		     " MiB; every candidate binds again (null binding was on for %" PRIu64 " s in total)\n",
+		     " MiB; candidates of used tables bind again (null binding was on for %" PRIu64
+		     " s in total)\n",
 		     usage / MiB, off_mark / MiB, m_gate.TotalMs(now_ms) / 1000);
 	}
 }
@@ -272,8 +274,9 @@ void SelectionFeedback::Decode(PendingFrame& frame) {
 	m_decoded = std::max(m_decoded, frame.frame);
 }
 
-// One line every 30 s once programs with enumerated tables ran: whether null binding is on (how
-// long since it started, how long in total this session), then what the bindings did.
+// One line every 30 s once programs with enumerated tables ran: whether null binding of single
+// candidates in used tables is on (how long since it started, how long in total this session), then
+// what the bindings did (candidates bound null, of them those of tables quiet as a whole).
 void SelectionFeedback::Report() {
 	const auto now = std::chrono::steady_clock::now();
 	if (now - m_report_time < std::chrono::seconds(30)) return;
@@ -283,16 +286,17 @@ void SelectionFeedback::Report() {
 		const auto session = std::chrono::duration_cast<std::chrono::seconds>(now - m_start_time);
 		LOGF("Selection feedback: null binding %s (%" PRIu64 " s now, %" PRIu64 " of %" PRIu64
 		     " s this session, %" PRIu64 " starts), %.0f table bindings/frame, %.0f of %.0f "
-		     "candidates/frame bound null, %zu tables (%zu eager), %" PRIu64 " misses, %" PRIu64
-		     " bindings without feedback, frame lag %" PRIu64 "\n",
+		     "candidates/frame bound null (%.0f of quiet tables), %zu tables (%zu eager), %" PRIu64
+		     " misses, %" PRIu64 " bindings without feedback, frame lag %" PRIu64 "\n",
 		     m_gate.Active() ? "on" : "off", m_gate.CurrentMs(now_ms) / 1000,
 		     m_gate.TotalMs(now_ms) / 1000, static_cast<uint64_t>(session.count()), m_gate.Starts(),
 		     m_report_binds / frames, m_report_demoted / frames, m_report_bound / frames,
-		     m_selection.TableCount(), m_selection.EagerTables(), m_selection.Misses(),
-		     m_report_full, m_frame - m_decoded);
+		     m_report_demoted_tables / frames, m_selection.TableCount(), m_selection.EagerTables(),
+		     m_selection.Misses(), m_report_full, m_frame - m_decoded);
 	}
 	m_report_time   = now;
-	m_report_frames = m_report_binds = m_report_demoted = m_report_bound = m_report_full = 0;
+	m_report_frames = m_report_binds = m_report_demoted = m_report_demoted_tables = 0;
+	m_report_bound = m_report_full = 0;
 }
 
 } // namespace Libs::Graphics

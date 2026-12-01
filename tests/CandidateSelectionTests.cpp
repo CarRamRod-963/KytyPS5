@@ -103,6 +103,41 @@ void TestIdleTable() {
         "a table selecting its root ordinal counts as idle");
 }
 
+// A table quiet as a whole binds null with the gate closed; a single quiet
+// candidate of a table in use only with the gate open.
+void TestBindsNullGateSplit() {
+  Fixture f;
+  auto &used = f.selection.FindTable(6, f.frame);
+  auto &a = CandidateSelection::FindCandidate(used, 10, f.frame);
+  auto &b = CandidateSelection::FindCandidate(used, 11, f.frame);
+  auto &idle = f.selection.FindTable(7, f.frame);
+  auto &c = CandidateSelection::FindCandidate(idle, 10, f.frame);
+  auto &d = CandidateSelection::FindCandidate(idle, 11, f.frame);
+  for (uint32_t i = 0; i < Quiet; i++) {
+    f.Frame(used, a, b, 1u);
+    --f.frame;
+    f.Frame(idle, c, d, 0u);
+  }
+  Check(CandidateSelection::TableQuiet(idle) &&
+            !CandidateSelection::TableQuiet(used),
+        "setup: table quiet states");
+  Check(CandidateSelection::BindsNull(idle, c, false, false) &&
+            CandidateSelection::BindsNull(idle, d, false, false),
+        "a table quiet as a whole is bound with the gate closed");
+  Check(!CandidateSelection::BindsNull(used, b, false, false),
+        "a quiet candidate of a used table binds null with the gate closed");
+  Check(CandidateSelection::BindsNull(used, b, false, true),
+        "a quiet candidate of a used table is bound with the gate open");
+  Check(!CandidateSelection::BindsNull(used, a, false, true),
+        "the selected candidate binds null with the gate open");
+  Check(!CandidateSelection::BindsNull(idle, c, true, false) &&
+            !CandidateSelection::BindsNull(idle, c, true, true),
+        "a written quiet table binds null");
+  Check(f.selection.Missed(idle) &&
+            !CandidateSelection::BindsNull(idle, c, false, false),
+        "an eager quiet table binds null");
+}
+
 void TestMissMakesTableEager() {
   Fixture f;
   auto &table = f.selection.FindTable(4, f.frame);
@@ -259,6 +294,7 @@ int main() {
   TestQuietCandidate();
   TestUnobservedFramesDoNotCount();
   TestIdleTable();
+  TestBindsNullGateSplit();
   TestMissMakesTableEager();
   TestForget();
   TestNullingGateMarks();
