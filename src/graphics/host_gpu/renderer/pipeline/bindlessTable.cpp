@@ -109,6 +109,26 @@ void BindlessTable::Create() {
 	}
 	m_graphics.device.updateDescriptorSets(static_cast<uint32_t>(writes.size()), writes.data(),
 	                                       0, nullptr);
+	WriteNullSlots();
+}
+
+// Every slot starts as a native null descriptor (nullDescriptor). A slot of a partially bound
+// binding that was never written holds undefined descriptor memory, and a dispatch can reach a
+// slot before the GPU sees its first write: the translation entries are written in place in
+// memory the GPU reads, so work already submitted reads an entry the renderer translated after
+// the submission, while update-after-bind makes a descriptor write visible only to work submitted
+// after it. Such a dispatch then reads what the slot held before, which is now a null descriptor.
+void BindlessTable::WriteNullSlots() {
+	const std::vector<vk::DescriptorImageInfo> images(
+	    IR::BindlessImageSlots, {nullptr, nullptr, vk::ImageLayout::eGeneral});
+	vk::WriteDescriptorSet write {};
+	write.dstSet          = m_set;
+	write.dstBinding      = IR::BindlessImagesBinding;
+	write.dstArrayElement = 0;
+	write.descriptorCount = IR::BindlessImageSlots;
+	write.descriptorType  = vk::DescriptorType::eSampledImage;
+	write.pImageInfo      = images.data();
+	m_graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
 }
 
 vk::DescriptorSet BindlessTable::Set() {
