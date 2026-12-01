@@ -720,6 +720,60 @@ void TestQueueDrainsAtExactGrainRate() {
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
 
+// Each advance takes the PCM the ports have, so a push of several advanced grains sends every one
+// of them in order, and PCM set after the last advance waits for the next grain. A port destroyed
+// after an advance plays nothing.
+void TestPushSendsEveryAdvancedGrain() {
+	constexpr auto bytes   = 512 * 2 * sizeof(float);
+	const auto     context = CreateContext(4);
+	const auto     port    = CreatePort(context, MakeParam());
+	const auto     gone    = CreatePort(context, MakeParam());
+	std::vector<float> first(512 * 2, 0.25f), second(512 * 2, -0.5f), third(512 * 2, 0.75f);
+	SetPcm(port, first.data());
+	SetPcm(gone, first.data());
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "first advance failed");
+	AudioOut2::AudioOut2PortDestroy(gone);
+	SetPcm(port, second.data());
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "second advance failed");
+	SetPcm(port, third.data());
+	CaptureOutputPcm(bytes);
+	Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "push of two grains failed");
+	auto output = OutputPcm();
+	Check(output.size() == 2, "a push did not send every advanced grain, or sent a destroyed port");
+	CheckSamples(output[0], {0.25f}, "the first grain lost its PCM to a later one");
+	CheckSamples(output[1], {-0.5f}, "the second grain did not keep the PCM of its advance");
+	CaptureOutputPcm(bytes);
+	Check(AdvanceAndPush(context, 0) == OK, "push of the waiting PCM failed");
+	output = OutputPcm();
+	Check(output.size() == 1, "PCM set after the last advance was lost or sent twice");
+	CheckSamples(output[0], {0.75f}, "PCM set after the last advance did not reach the next grain");
+	CaptureOutputPcm(0);
+	AudioOut2::AudioOut2PortDestroy(port);
+	AudioOut2::AudioOut2ContextDestroy(context);
+}
+
+// The object renderer gets every advanced grain too, each with its own PCM.
+void TestPushRendersEveryAdvancedObjectGrain() {
+	constexpr auto bytes   = 512 * 2 * sizeof(float);
+	const auto     context = CreateContext(4, 1);
+	auto           param   = MakeParam(0x100);
+	param.port_type        = 0x100;
+	const auto object      = CreatePort(context, param);
+	std::vector<float> loud(512, 0.5f), silent(512, 0.0f);
+	SetPcm(object, loud.data());
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "first object advance failed");
+	SetPcm(object, silent.data());
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "second object advance failed");
+	CaptureOutputPcm(bytes);
+	Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "push of two object grains failed");
+	const auto output = OutputPcm();
+	Check(output.size() == 2, "a push did not render every advanced object grain");
+	Check(LastSample(output[0], 2, 0) > 0.1f, "the first object grain lost its PCM to a later one");
+	Check(std::abs(LastSample(output[1], 2, 0)) < 0.1f, "the second object grain replayed the first");
+	CaptureOutputPcm(0);
+	AudioOut2::AudioOut2ContextDestroy(context);
+}
+
 // The query rejects two null outputs and an unknown context, leaving the outputs alone, and
 // writes both levels, reserved grains included, before it reports NOT_READY for a queue with no
 // free entry; an advance then fails the same way. A push to an unknown context or with a blocking
@@ -898,15 +952,14 @@ void TestObjectGainAndAmbisonics() {
 		SetPcm(object, pcm);
 		Check(std::abs(LastSample(PushPcm(context, output_bytes).at(0), 2, 0)) < 1e-6f,
 		      "zero gain did not mute object");
-		// A refused advance keeps the attributes the PCM locked.
+		// A refused advance keeps the attributes the PCM locked; the next advance takes them.
 		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
 		SetPcm(object, pcm);
 		AudioOut2::AudioOut2ContextAdvance(context);
 		SetAttribute(object, 1, 1.0f);
-		CaptureOutputPcm(output_bytes);
 		Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "object push failed");
-		CheckSamples(OutputPcm().at(0), {0.0f}, "object gain did not persist through a refused advance");
-		CaptureOutputPcm(0);
+		CheckSamples(PushPcm(context, output_bytes).at(0), {0.0f},
+		             "object gain did not persist through a refused advance");
 		AudioOut2::AudioOut2ContextDestroy(context);
 		Check(LiveDeviceCount() == 0, "object context leaked its output device");
 	}
@@ -1372,11 +1425,13 @@ int main() {
 	TestHandleWithoutPcmDoesNotBypassQueue();
 	TestPushConsumesPcm();
 	TestQueueDrainsAtExactGrainRate();
+	TestPushSendsEveryAdvancedGrain();
 	TestQueueLevelResults();
 	TestPcmCopiedBeforeScratchBufferReuse();
 	TestPortGainAndValidation();
 	SetAudioOutput(Config::AudioOutput::TV);
 	TestObjectGainAndAmbisonics();
+	TestPushRendersEveryAdvancedObjectGrain();
 	TestObjectBusRouting();
 	TestBlockedPushOnlyHoldsItsContext();
 	TestSpatialLayouts();
