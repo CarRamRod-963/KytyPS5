@@ -55,6 +55,7 @@ public:
 
 private:
 	void Create();
+	void        WriteNullSlots();
 	static void ReportLostDevice(const void* object, std::span<const CommandLog::Checkpoint>);
 
 	GraphicContext&                    m_graphics;
