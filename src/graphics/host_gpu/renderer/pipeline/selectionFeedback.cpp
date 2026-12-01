@@ -54,6 +54,7 @@ bool SelectionFeedback::Create() {
 	                                      bytes);
 	m_readback = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
 	                                      vk::BufferUsageFlagBits::eTransferDst, bytes);
+	m_ring->SetFaultLabel("selection feedback ring");
 	if (m_readback->Mapped().empty()) {
 		m_ring.reset();
 		m_readback.reset();

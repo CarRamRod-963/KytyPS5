@@ -234,6 +234,12 @@ static void WriteDeviceFaultRecord(const GraphicContext& graphics) {
 	                         .vendor_count  = vendor_count,
 	                         .addresses = std::span(address_infos).first(counts.addressInfoCount),
 	                         .vendors   = std::span(vendor_infos).first(counts.vendorInfoCount)}));
+	// What our own buffers say about each invalid-access address (no lock taken).
+	const auto objects = graphics.device_addresses.DescribeFaults(
+	    std::span(address_infos).first(counts.addressInfoCount));
+	if (!objects.empty()) {
+		Log::WriteToConsoleAndLog(objects);
+	}
 }
 
 void GraphicContext::RegisterLostWorkReport(LostWorkReport report, const void* object) const {

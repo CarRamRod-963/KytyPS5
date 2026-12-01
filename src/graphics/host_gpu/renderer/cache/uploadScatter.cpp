@@ -17,6 +17,7 @@ static_assert(UploadScatter::PieceBytes % 16 == 0 && UploadScatter::PieceBytes /
 UploadScatter::UploadScatter(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_graphics(graphics), m_ring(graphics, scheduler, MemoryUsage::Stream, RingSize) {
 	SetVulkanObjectNameF(m_graphics.device, m_ring.Handle(), "Kyty.UploadScatterRing");
+	m_ring.SetFaultLabel("upload scatter table ring");
 
 	vk::PipelineLayoutCreateInfo layout_info {};
 	RequireVulkanSuccess(m_graphics.device.createPipelineLayout(&layout_info, nullptr, &m_layout),

@@ -73,6 +73,9 @@ public:
 	void ReadMapped(uint64_t offset, uint64_t size, void* destination) const;
 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
 	[[nodiscard]] uint64_t           CpuAddress() const noexcept { return m_cpu_address; }
+	// What a lost-device report calls the buffer when a fault address lies in it
+	// (GraphicContext::device_addresses); a string with static storage.
+	void                             SetFaultLabel(const char* label);
 	[[nodiscard]] vk::DeviceAddress  BufferDeviceAddress() const noexcept {
 		EXIT_IF(m_device_address == 0);
 		return m_device_address;
@@ -137,6 +140,7 @@ private:
 	VmaAllocation                 m_allocation = nullptr;
 	MemoryPriority::Object*       m_memory         = nullptr;
 	uint64_t                      m_size;
+	uint32_t                      m_directory_handle = UINT32_MAX;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;
 };
