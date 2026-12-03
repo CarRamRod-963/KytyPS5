@@ -25568,14 +25568,22 @@ public:
       mipped_storage_resource.mip_mode =
           ShaderRecompiler::IR::ImageMipMode::Dynamic;
       mipped_storage_resource.mip_count = 3;
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-      ExpectFatal("MipViewPhysicalLayoutChange", [&] {
+      {
+        // A dynamic-mip view whose LAST_LEVEL lies past the stored chain sees
+        // the stored levels only instead of failing the draw.
         auto linear_view = overwide_mipped_storage_descriptor;
         linear_view.dwords[3] &= ~(0x1fu << 20u);
-        (void)RenderExecutorTestAccess::ResolveTexture(executor, mipped_storage_resource,
-                                                       linear_view);
-      });
-#endif
+        const auto binding = RenderExecutorTestAccess::ResolveTexture(
+            executor, mipped_storage_resource, linear_view);
+        Require(
+            name, "dynamic mip view ends at the stored chain",
+            binding.desc.view_info.base_level +
+                        binding.desc.view_info.level_count <=
+                    binding.desc.info.resources.levels &&
+                texture_cache.FindTexture(binding.image_id, binding.desc) !=
+                    nullptr,
+            "a dynamic-mip view past the stored chain was not clamped to it");
+      }
       auto sampled_overwide_resource = storage_resource;
       sampled_overwide_resource.resource_class =
           ShaderRecompiler::IR::ImageResourceClass::Sampled;
@@ -25653,13 +25661,22 @@ public:
                     store.desc.info.data.size == 0x20000 &&
                     store.desc.view_info.base_level == 0,
                 "a view past MAX_MIP did not rebase to its own 128x128 chain");
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-        ExpectFatal("TailMipViewPastMaxMip", [&] {
+        {
+          // BASE_LEVEL past the stored chain samples the chain's last level.
           auto tail = descriptor;
           tail.dwords[3] = 0xd054402cu;
-          (void)RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, tail);
-        });
-#endif
+          const auto tail_store = RenderExecutorTestAccess::ResolveTexture(
+              executor, storage_resource, tail);
+          Require(name, "tail mip view past MAX_MIP",
+                  tail_store.desc.view_info.level_count >= 1 &&
+                      tail_store.desc.view_info.base_level +
+                              tail_store.desc.view_info.level_count <=
+                          tail_store.desc.info.resources.levels &&
+                      texture_cache.FindTexture(tail_store.image_id,
+                                                tail_store.desc) != nullptr,
+                  "a BASE_LEVEL past the stored chain did not sample its last "
+                  "stored level");
+        }
       }
       {
         // PPSA28180 samples a 512x32 R32 Standard256B chain, which ends at 1x1
