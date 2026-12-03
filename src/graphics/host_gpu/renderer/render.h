@@ -185,6 +185,9 @@ public:
 	void GuestFlush() const;
 	// Orders pending guest dispatches before everything recorded next.
 	void OrderDispatches() const;
+	// The same before an image layout transition, which leaves later indirect-argument reads
+	// unordered (BarrierTracker::BeforeImageBarrier).
+	void OrderDispatchesBeforeImageBarrier() const;
 	// Before a draw that reads its arguments on the GPU: makes every earlier write visible to
 	// indirect-argument reads (barriers to all commands leave them out, see LaterAccess). Within
 	// the render pass instances that follow such a barrier back to back only draws ran, so it

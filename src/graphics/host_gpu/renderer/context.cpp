@@ -112,6 +112,12 @@ void CommandBuffer::OrderDispatches() const {
 	RecordBarrier(m_barriers.BeforeBarrier());
 }
 
+void CommandBuffer::OrderDispatchesBeforeImageBarrier() const {
+	EXIT_IF(IsInvalid());
+	FinishCopies();
+	RecordBarrier(m_barriers.BeforeImageBarrier());
+}
+
 void CommandBuffer::OrderIndirectDispatchReads() const {
 	EXIT_IF(IsInvalid() || m_rendering);
 	if (!m_barriers.BeforeIndirectDispatch()) {

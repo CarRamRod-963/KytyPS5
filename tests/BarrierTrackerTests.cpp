@@ -424,6 +424,19 @@ void TestIndirectDispatchReads() {
   (void)tracker.BeforeDispatch(false);
   Check(tracker.BeforeIndirectDispatch(),
         "so are those before a barrier recorded by other code");
+  (void)tracker.BeforeDispatch(true);
+  Check(tracker.BeforeImageBarrier() == BarrierTracker::Barrier::ComputeToAll,
+        "an image transition orders the pending dispatches first");
+  (void)tracker.BeforeDispatch(false);
+  Check(!tracker.BeforeIndirectDispatch(),
+        "an image transition writes no argument buffer: the next argument read "
+        "needs no barrier for it");
+  (void)tracker.Flush();
+  (void)tracker.BeforeImageBarrier();
+  (void)tracker.BeforeDispatch(false);
+  Check(tracker.BeforeIndirectDispatch(),
+        "an image transition keeps a guest flush's order before the next "
+        "argument read");
   tracker.BeginBuffer();
   (void)tracker.BeforeDispatch(false);
   Check(tracker.BeforeIndirectDispatch(),

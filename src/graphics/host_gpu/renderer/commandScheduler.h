@@ -46,6 +46,9 @@ public:
 	void           EndRendering() { m_command.EndRendering(); }
 	// Orders pending guest dispatches before a barrier recorded through a saved handle.
 	void OrderDispatches();
+	// The same before an image layout transition
+	// (CommandBuffer::OrderDispatchesBeforeImageBarrier).
+	void OrderDispatchesBeforeImageBarrier();
 	// Submits the current command buffer and begins the next one. A buffer that holds no
 	// commands (barriers at most) and no operation waits for is kept open instead.
 	void           Flush();

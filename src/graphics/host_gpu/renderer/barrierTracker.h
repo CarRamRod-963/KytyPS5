@@ -96,6 +96,12 @@ public:
 		return OrderDispatches();
 	}
 
+	// An image layout transition: pending dispatches are ordered first, as before any barrier.
+	// It changes image memory only, never a buffer an indirect dispatch reads its arguments from,
+	// so the argument reads keep the order they had (Saros transitions storage images between
+	// most of its ~400 indirect dispatches a frame, and each one paid an all-commands barrier).
+	[[nodiscard]] Barrier BeforeImageBarrier() noexcept { return OrderDispatches(); }
+
 	// A command buffer begins: commands of earlier submissions are ordered before its indirect
 	// argument reads only by a barrier in it.
 	void BeginBuffer() noexcept { m_indirect_reads_pending = true; }

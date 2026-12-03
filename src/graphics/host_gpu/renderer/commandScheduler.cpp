@@ -184,6 +184,12 @@ void CommandScheduler::OrderDispatches() {
 	}
 }
 
+void CommandScheduler::OrderDispatchesBeforeImageBarrier() {
+	if (Active() && !m_command.IsInvalid()) {
+		Current().OrderDispatchesBeforeImageBarrier();
+	}
+}
+
 void CommandScheduler::Flush() {
 	if (!m_command.IsInvalid() && !m_command.HasCommands()) {
 		std::unique_lock lock(m_operation_mutex);
