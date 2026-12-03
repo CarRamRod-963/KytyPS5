@@ -3,15 +3,18 @@
 
 #include "common/emulatorConfig.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 // Whether a readback of GPU-written bytes reads a host-readable buffer's mapping (in place) or
 // copies the bytes on the GPU into host memory first. Reads of device-local memory through the
 // mapping (resizable BAR) run at ~1.5 GB/s on some hosts and at tens of MB/s on others, while a
 // GPU copy costs a submission and a wait whatever the host: which one is cheaper depends on the
 // host and on the size. A probe at startup times both at a few sizes (BufferCache::
-// ProbeInPlaceReadbacks); this decides from those times, without Vulkan.
+// ProbeInPlaceReadbacks) and once more a while later; this combines and decides from those times,
+// without Vulkan.
 namespace Libs::Graphics::InPlaceReadbacks {
 
 // The best of a few repetitions of each path for one size.
@@ -64,6 +67,28 @@ struct Decision {
 		}
 	}
 	return {limit, "auto, faster than a GPU copy"};
+}
+
+// Combines two probes made at different times: per size the faster of each path. A slow window
+// (other threads, bus traffic, a busy driver) only ever makes a read or a copy slower, and one
+// that lasts a few milliseconds can slow every repetition of a size within one probe; a second
+// probe seconds later is unlikely to meet it at the same size. Probes of different sizes (one
+// without samples) are not combined: the one with samples is kept.
+[[nodiscard]] inline std::vector<Sample> Combine(std::span<const Sample> first,
+                                                 std::span<const Sample> second) {
+	if (first.empty() || second.empty() || first.size() != second.size()) {
+		return {first.empty() ? second.begin() : first.begin(),
+		        first.empty() ? second.end() : first.end()};
+	}
+	std::vector<Sample> combined(first.begin(), first.end());
+	for (size_t i = 0; i < combined.size(); i++) {
+		if (second[i].bytes != combined[i].bytes) {
+			return {first.begin(), first.end()};
+		}
+		combined[i].in_place_ns = std::min(combined[i].in_place_ns, second[i].in_place_ns);
+		combined[i].copy_ns     = std::min(combined[i].copy_ns, second[i].copy_ns);
+	}
+	return combined;
 }
 
 } // namespace Libs::Graphics::InPlaceReadbacks

@@ -21,6 +21,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -221,6 +222,15 @@ public:
 	static constexpr uint32_t InPlaceProbeSpacing    = 256;
 	uint32_t                  m_in_place_probes_left = InPlaceProbeAttempts;
 	uint32_t                  m_in_place_probe_wait  = 0;
+
+	// Once a probe measured, the first readback InPlaceConfirmDelay later probes a second time
+	// and decides the limit again from both (InPlaceReadbacks::Combine): a slow window that met
+	// one probe no longer sets the limit for the session. m_in_place_first holds the first
+	// probe's samples while the second one is due; it is empty otherwise.
+	void                                  ConfirmInPlaceReadbacks();
+	static constexpr std::chrono::seconds InPlaceConfirmDelay {60};
+	std::vector<InPlaceReadbacks::Sample> m_in_place_first;
+	std::chrono::steady_clock::time_point m_in_place_confirm_at;
 	// Called before every submission on the GPU thread: records downloads of the hot read-back
 	// pages the GPU wrote since the last submission, published into guest memory when the
 	// submission completes, so the guest finds them clean instead of faulting into a
