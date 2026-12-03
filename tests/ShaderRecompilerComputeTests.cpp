@@ -9326,7 +9326,14 @@ public:
       std::this_thread::yield();
     }
     std::binary_semaphore later_command{0};
-    context.GetGpu().SendCommand([&] { later_command.release(); });
+    // With KYTY_TEST_RECORDING_THREAD=gpu the GPU thread records the flush
+    // through its recording thread into the scheduler's current command buffer;
+    // the test thread records into the same buffer below, so the GPU thread's
+    // queued calls must be made first.
+    context.GetGpu().SendCommand([&] {
+      Libs::Graphics::VulkanRecording::Drain();
+      later_command.release();
+    });
     Require(name, "flush queue order",
             !later_command.try_acquire_for(std::chrono::milliseconds(100)),
             "a GPU command ran before the write-fault flush queued its page");
