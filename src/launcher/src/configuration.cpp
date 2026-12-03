@@ -89,7 +89,10 @@ QVariantMap Configuration::GameSettings() const {
 
 template <class Settings>
 void Configuration::ReadGameSettingsValues(const Settings& s) {
-#define KYTY_CFG_GET(n) n = s.value(QStringLiteral(#n)).template value<decltype(n)>()
+	// A key missing from the settings keeps the member's current value (the default for a new
+	// configuration), so a section written by an older launcher reads its missing keys as defaults.
+#define KYTY_CFG_GET(n)                                                                            \
+	n = s.value(QStringLiteral(#n), QVariant::fromValue(n)).template value<decltype(n)>()
 	const auto resolution = NormalizeResolution(s.value("screen_resolution").toString());
 	screen_resolution     = resolution.isEmpty() ? QStringLiteral("1280x720") : resolution;
 	user_name          = s.value("user_name", user_name).toString();

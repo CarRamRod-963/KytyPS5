@@ -1,0 +1,126 @@
+// Reading launcher settings: keys a section does not hold take their defaults.
+#include "configuration.h"
+
+#include <QDir>
+#include <QSettings>
+#include <QTemporaryDir>
+
+#include <gtest/gtest.h>
+
+#include <memory>
+
+namespace {
+
+constexpr char GROUP[] = "GlobalConfiguration";
+
+class LauncherConfigurationTests : public ::testing::Test {
+protected:
+  void SetUp() override { ASSERT_TRUE(m_dir.isValid()); }
+
+  // Opens the ini file of this test; each call sees what earlier calls wrote.
+  std::unique_ptr<QSettings> Settings() {
+    return std::make_unique<QSettings>(
+        m_dir.filePath(QStringLiteral("Kyty.ini")), QSettings::IniFormat);
+  }
+
+  // Writes the given keys into the section, then reads the section into a new
+  // configuration.
+  QVariantMap ReadSection(const QVariantMap &keys) {
+    {
+      auto s = Settings();
+      s->beginGroup(GROUP);
+      for (auto it = keys.constBegin(); it != keys.constEnd(); ++it) {
+        s->setValue(it.key(), it.value());
+      }
+      s->endGroup();
+    }
+    auto s = Settings();
+    s->beginGroup(GROUP);
+    Configuration read;
+    read.ReadSettings(s.get());
+    s->endGroup();
+    return read.GameSettings();
+  }
+
+  QTemporaryDir m_dir;
+};
+
+} // namespace
+
+TEST_F(LauncherConfigurationTests, KeysMissingFromASectionTakeTheirDefaults) {
+  const Configuration defaults;
+  const auto expected = defaults.GameSettings();
+
+  const auto read =
+      ReadSection({{QStringLiteral("name"), QStringLiteral("Global")}});
+
+  ASSERT_EQ(read.size(), expected.size());
+  for (auto it = expected.constBegin(); it != expected.constEnd(); ++it) {
+    EXPECT_EQ(read.value(it.key()).toString(), it.value().toString())
+        << it.key().toStdString();
+  }
+}
+
+TEST_F(LauncherConfigurationTests,
+       APartialSectionKeepsItsKeysAndDefaultsTheRest) {
+  const auto read =
+      ReadSection({{QStringLiteral("printf_direction"), QStringLiteral("File")},
+                   {QStringLiteral("vblank_frequency"), 120},
+                   {QStringLiteral("flush_draws"), 8}});
+
+  EXPECT_EQ(read.value("printf_direction").toString(), QStringLiteral("File"));
+  EXPECT_EQ(read.value("vblank_frequency").toString(), QStringLiteral("120"));
+  EXPECT_EQ(read.value("flush_draws").toString(), QStringLiteral("8"));
+  EXPECT_EQ(read.value("printf_output_file").toString(),
+            QStringLiteral("_kyty.txt"));
+  EXPECT_EQ(read.value("shader_log_folder").toString(),
+            QStringLiteral("_Shaders"));
+  EXPECT_EQ(read.value("command_buffer_dump_folder").toString(),
+            QStringLiteral("_Buffers"));
+  EXPECT_EQ(read.value("present_mode").toString(), QStringLiteral("Mailbox"));
+  EXPECT_EQ(read.value("pssr_upscaler").toString(), QStringLiteral("Linear"));
+  EXPECT_EQ(read.value("audio_output").toString(), QStringLiteral("TV"));
+  EXPECT_EQ(read.value("trophy_duration_seconds").toString(),
+            QStringLiteral("6"));
+  EXPECT_EQ(read.value("trophy_enabled").toString(), QStringLiteral("true"));
+  EXPECT_EQ(read.value("occlusion_queries").toString(), QStringLiteral("true"));
+}
+
+TEST_F(LauncherConfigurationTests, StoredValuesReadBackUnchanged) {
+  Configuration written;
+  written.present_mode = Configuration::PresentMode::Immediate;
+  written.printf_direction = Configuration::LogDirection::File;
+  written.printf_output_file = QStringLiteral("game.log");
+  written.shader_log_folder = QStringLiteral("shaders");
+  written.pssr_upscaler = Configuration::PssrUpscaler::FSR;
+  written.in_place_readbacks = Configuration::InPlaceReadbacks::Off;
+  written.maximal_reconvergence = Configuration::MaximalReconvergence::On;
+  written.flush_draws = 16;
+  written.trophy_duration_seconds = 9;
+  written.occlusion_queries = false;
+  written.recording_thread = false;
+  written.fullscreen_enabled = true;
+  written.command_buffer_dump_folder = QString();
+  {
+    auto s = Settings();
+    s->beginGroup(GROUP);
+    written.WriteSettings(s.get());
+    s->endGroup();
+  }
+  auto s = Settings();
+  s->beginGroup(GROUP);
+  Configuration read;
+  read.ReadSettings(s.get());
+
+  const auto expected = written.GameSettings();
+  const auto actual = read.GameSettings();
+  for (auto it = expected.constBegin(); it != expected.constEnd(); ++it) {
+    EXPECT_EQ(actual.value(it.key()).toString(), it.value().toString())
+        << it.key().toStdString();
+  }
+}
+
+int main(int argc, char **argv) {
+  testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}
