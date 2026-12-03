@@ -576,6 +576,27 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	LOGF("GPU: lazy BDA synchronization: %s\n", m_bda_lazy ? "on" : "off");
 }
 
+namespace {
+
+std::string InPlaceReadbackSamples(std::span<const InPlaceReadbacks::Sample> samples) {
+	std::string text;
+	for (const auto& sample: samples) {
+		const auto mbps = [&](int64_t ns) {
+			return ns > 0 ? static_cast<double>(sample.bytes) * 1e3 / static_cast<double>(ns) : 0.0;
+		};
+		text += fmt::format(" {} KiB {:.0f} MB/s in place, {:.0f} us copy ({:.0f} MB/s);",
+		                    sample.bytes >> 10u, mbps(sample.in_place_ns),
+		                    static_cast<double>(sample.copy_ns) / 1e3, mbps(sample.copy_ns));
+	}
+	return text;
+}
+
+std::string InPlaceReadbackLimit(uint64_t max_bytes) {
+	return max_bytes == 0 ? std::string("off") : fmt::format("on up to {} KiB", max_bytes >> 10u);
+}
+
+} // namespace
+
 void BufferCache::ProbeInPlaceReadbacks() {
 	const auto                            mode = Config::GetInPlaceReadbacks();
 	std::vector<InPlaceReadbacks::Sample> samples;
@@ -591,23 +612,35 @@ void BufferCache::ProbeInPlaceReadbacks() {
 	} else if (m_in_place_probes_left + 1 != InPlaceProbeAttempts && m_in_place_probes_left != 0) {
 		return; // Logged by the first attempt; the last one logs the final state.
 	}
-	std::string line    = "In-place readbacks:";
-	for (const auto& sample: samples) {
-		const auto mbps = [&](int64_t ns) {
-			return ns > 0 ? static_cast<double>(sample.bytes) * 1e3 / static_cast<double>(ns) : 0.0;
-		};
-		line += fmt::format(" {} KiB {:.0f} MB/s in place, {:.0f} us copy ({:.0f} MB/s);",
-		                    sample.bytes >> 10u, mbps(sample.in_place_ns),
-		                    static_cast<double>(sample.copy_ns) / 1e3, mbps(sample.copy_ns));
+	const bool confirm = !samples.empty();
+	if (confirm) {
+		m_in_place_first      = samples;
+		m_in_place_confirm_at = std::chrono::steady_clock::now() + InPlaceConfirmDelay;
 	}
-	if (decision.max_bytes == 0) {
-		line += fmt::format(" -> off ({}{})\n", decision.reason,
-		                    m_in_place_probes_left != 0 ? "; probing again later" : "");
-	} else {
-		line +=
-		    fmt::format(" -> on up to {} KiB ({})\n", decision.max_bytes >> 10u, decision.reason);
-	}
-	Log::WriteToConsoleAndLog(line);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "In-place readbacks:{}{} -> {} ({}{})\n", confirm ? " probe 1 of 2:" : "",
+	    InPlaceReadbackSamples(samples), InPlaceReadbackLimit(decision.max_bytes), decision.reason,
+	    decision.max_bytes == 0 && m_in_place_probes_left != 0 ? "; probing again later" : ""));
+}
+
+void BufferCache::ConfirmInPlaceReadbacks() {
+	const auto first = std::move(m_in_place_first);
+	m_in_place_first.clear();
+	const auto second   = MeasureReadbacks();
+	const auto combined = InPlaceReadbacks::Combine(first, second);
+	const auto decision =
+	    InPlaceReadbacks::Decide(Config::InPlaceReadbacks::Auto, combined, MaxInPlaceReadback);
+	const auto first_limit = m_in_place_limit;
+	const auto second_limit =
+	    InPlaceReadbacks::Decide(Config::InPlaceReadbacks::Auto, second, MaxInPlaceReadback)
+	        .max_bytes;
+	m_in_place_limit = decision.max_bytes;
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "In-place readbacks: probes 1 and 2, {} s apart, per size the faster of each:{} -> {} ({}; "
+	    "probe 1 alone {}, probe 2 alone {})\n",
+	    InPlaceConfirmDelay.count(), InPlaceReadbackSamples(combined),
+	    InPlaceReadbackLimit(decision.max_bytes), decision.reason,
+	    InPlaceReadbackLimit(first_limit), InPlaceReadbackLimit(second_limit)));
 }
 
 std::vector<InPlaceReadbacks::Sample> BufferCache::MeasureReadbacks() {
@@ -793,6 +826,9 @@ void BufferCache::QueueGuestReadback(const GuestReadback&        request,
 void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 	if (m_in_place_probes_left != 0 && m_in_place_probe_wait-- == 0) {
 		ProbeInPlaceReadbacks();
+	} else if (!m_in_place_first.empty() &&
+	           std::chrono::steady_clock::now() >= m_in_place_confirm_at) {
+		ConfirmInPlaceReadbacks();
 	}
 	struct Served {
 		uint64_t base   = 0;
