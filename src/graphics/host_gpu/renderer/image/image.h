@@ -63,6 +63,20 @@ public:
 	                                   std::optional<ImageSubresourceRange> range);
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
 	             std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer);
+	// The barriers a shader access of a guest dispatch needs: those of GetBarriers for a
+	// compute-shader access, less the ones between two such accesses that keep the layout. The
+	// guest orders its dispatches itself with flushes, and BarrierTracker turns those into
+	// memory barriers that cover images as well; without a flush the guest's GPU does not order
+	// two dispatches either. Saros binds a storage image to most of its ~1,000 dispatches a frame,
+	// and each bind used to stop the GPU behind the previous dispatch.
+	[[nodiscard]] Barriers GetGuestDispatchBarriers(vk::ImageLayout  destination_layout,
+	                                                vk::AccessFlags2 destination_access,
+	                                                std::optional<ImageSubresourceRange> range);
+	// Transit for a shader access of a guest dispatch (GetGuestDispatchBarriers).
+	void TransitForGuestDispatch(vk::ImageLayout                      destination_layout,
+	                             vk::AccessFlags2                     destination_access,
+	                             std::optional<ImageSubresourceRange> range,
+	                             vk::CommandBuffer                    command_buffer);
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
 	            uint64_t size);
 	void Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
@@ -270,6 +284,9 @@ public:
 
 private:
 	friend struct ImageTestAccess;
+
+	// Records the barriers of a transition, after the pending guest dispatches are ordered.
+	void RecordTransition(const Barriers& barriers, vk::CommandBuffer command_buffer);
 
 	[[nodiscard]] static uint32_t             CopyRows(uint64_t row_size, uint32_t rows,
 	                                                   uint64_t capacity) noexcept;

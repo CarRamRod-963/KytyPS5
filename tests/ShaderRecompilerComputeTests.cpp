@@ -63247,6 +63247,53 @@ void CheckImageTransitionState(RenderContext &renderer) {
                       buffered_expected.size()) == 0,
           "real buffered image copy lost a row across its scratch boundary");
 
+  // Shader accesses of guest dispatches: the guest's flushes order two of them,
+  // so a barrier between them that keeps the layout is left out; a layout
+  // change, or an access of another command before or after, keeps its barrier.
+  {
+    constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+    const auto read_write =
+        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+    Image guest(context, scheduler, MakeInfo(vk::Format::eR8Unorm, 1, 1));
+    auto guest_barriers = guest.GetGuestDispatchBarriers(
+        vk::ImageLayout::eGeneral, read_write, {});
+    Require(name, "guest dispatch first access",
+            guest_barriers.size() == 1 &&
+                guest_barriers[0].dstStageMask == compute &&
+                guest.backing.state.pl_stage == compute,
+            "the first access of a guest dispatch was not a compute access");
+    Require(
+        name, "guest dispatch after guest dispatch",
+        guest
+            .GetGuestDispatchBarriers(vk::ImageLayout::eGeneral, read_write, {})
+            .empty(),
+        "a same-layout barrier between two guest dispatches was kept");
+    guest_barriers =
+        guest.GetGuestDispatchBarriers(vk::ImageLayout::eShaderReadOnlyOptimal,
+                                       vk::AccessFlagBits2::eShaderRead, {});
+    Require(name, "guest dispatch layout change",
+            guest_barriers.size() == 1 &&
+                guest_barriers[0].oldLayout == vk::ImageLayout::eGeneral &&
+                guest_barriers[0].newLayout ==
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+            "a layout change between guest dispatches was dropped");
+    (void)guest.GetBarriers(vk::ImageLayout::eGeneral, read_write,
+                            graphics_stage, {});
+    guest_barriers = guest.GetGuestDispatchBarriers(vk::ImageLayout::eGeneral,
+                                                    read_write, {});
+    Require(name, "guest dispatch after a draw",
+            guest_barriers.size() == 1 &&
+                guest_barriers[0].srcStageMask == graphics_stage,
+            "a guest dispatch after another command's write lost its barrier");
+    guest_barriers =
+        guest.GetBarriers(vk::ImageLayout::eGeneral,
+                          vk::AccessFlagBits2::eShaderRead, graphics_stage, {});
+    Require(name, "draw after a guest dispatch",
+            guest_barriers.size() == 1 &&
+                guest_barriers[0].srcStageMask == compute,
+            "a draw after a guest dispatch's write lost its barrier");
+  }
+
   std::printf("[host]    %-32s ok\n", name);
 }
 

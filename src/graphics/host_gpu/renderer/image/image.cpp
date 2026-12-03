@@ -261,8 +261,30 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 		destination_stage |=
 		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
 	}
-	const auto barriers =
-	    GetBarriers(destination_layout, destination_access, destination_stage, range);
+	RecordTransition(GetBarriers(destination_layout, destination_access, destination_stage, range),
+	                 command_buffer);
+}
+
+Image::Barriers Image::GetGuestDispatchBarriers(vk::ImageLayout  destination_layout,
+                                                vk::AccessFlags2 destination_access,
+                                                std::optional<ImageSubresourceRange> range) {
+	constexpr auto Compute  = vk::PipelineStageFlagBits2::eComputeShader;
+	auto           barriers = GetBarriers(destination_layout, destination_access, Compute, range);
+	std::erase_if(barriers, [](const vk::ImageMemoryBarrier2& barrier) {
+		return barrier.oldLayout == barrier.newLayout && barrier.srcStageMask == Compute;
+	});
+	return barriers;
+}
+
+void Image::TransitForGuestDispatch(vk::ImageLayout                      destination_layout,
+                                    vk::AccessFlags2                     destination_access,
+                                    std::optional<ImageSubresourceRange> range,
+                                    vk::CommandBuffer                    command_buffer) {
+	RecordTransition(GetGuestDispatchBarriers(destination_layout, destination_access, range),
+	                 command_buffer);
+}
+
+void Image::RecordTransition(const Barriers& barriers, vk::CommandBuffer command_buffer) {
 	if (barriers.empty()) {
 		return;
 	}

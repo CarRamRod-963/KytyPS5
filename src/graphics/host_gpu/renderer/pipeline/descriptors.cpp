@@ -1845,6 +1845,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	bool                                    bindless = false;
 	bool                                    stencil_plane_writes = false;
 	bool                                    block_layer_writes   = false;
+	// Compute bindings belong to guest dispatches, whose shader accesses the guest orders itself.
+	const bool guest_dispatch = pipeline_bind_point == vk::PipelineBindPoint::eCompute;
 
 	for (auto* prepared: prepared_bindings) {
 		const auto& program     = *prepared->runtime->program;
@@ -1930,10 +1932,18 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				binding.layout       = vk::ImageLayout::eGeneral;
 				stencil_plane_writes = true;
 				continue;
+			} else if (storage && guest_dispatch) {
+				image.TransitForGuestDispatch(vk::ImageLayout::eGeneral,
+				                              vk::AccessFlagBits2::eShaderRead |
+				                                  vk::AccessFlagBits2::eShaderWrite,
+				                              range, vk_buffer);
 			} else if (storage) {
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
 				              range, vk_buffer);
+			} else if (guest_dispatch) {
+				image.TransitForGuestDispatch(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+				                              range, vk_buffer);
 			} else {
 				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}
