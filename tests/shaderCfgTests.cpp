@@ -6734,14 +6734,42 @@ void TestBoundedMaterialBufferStores(bool scalar_key) {
   Check(!materialize(), "material selection accepted a non-buffer descriptor type");
   batch_root[11] &= ~(1u << 30u);
   Check(materialize(), "restored material batch failed to materialize");
+  Check(!translated.program.has_address_writes,
+        "material selection with a proven bound stored through a runtime V#");
   auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization);
   CheckSpirvBinaryValidates(result.spirv);
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  // Without a proven bound the selection is not planned; the store reads its V#
+  // from the table at run time, checks it against the V#'s record count and
+  // writes through the device-address table, as the hardware does. The loop
+  // bound itself never bounds a planned candidate set.
   auto unbounded = code;
   unbounded[0x3cu / 4u] = EncodeSopc(0x0bu, 14u, 13u); // s_cmp_le_u32 admits wraparound.
-  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(unbounded, options); },
-              "material selection accepted an inclusive induction bound");
-#endif
+  auto translated_unbounded =
+      ShaderRecompiler::TranslateProgram(unbounded, options);
+  const auto runtime_stores = std::ranges::count_if(
+      translated_unbounded.program.memory_info, [](const auto &memory) {
+        return memory.kind ==
+               ShaderRecompiler::IR::ResourceKind::IndirectBuffer;
+      });
+  Check(translated_unbounded.program.has_address_writes && runtime_stores == 1,
+        "material selection planned an inclusive induction bound");
+  auto unbounded_plan =
+      ShaderRecompiler::IR::ExtractResourcePlan(translated_unbounded.program);
+  ShaderRecompiler::IR::ResourceSnapshot unbounded_snapshot;
+  ShaderRecompiler::IR::ResourceSpecialization unbounded_specialization;
+  Check(ShaderRecompiler::IR::MaterializeResources(unbounded_plan, runtime,
+                                                   unbounded_snapshot,
+                                                   unbounded_specialization) &&
+            std::ranges::none_of(
+                unbounded_specialization.buffers,
+                [](const auto &resource) {
+                  return resource.indirect_root !=
+                         ShaderRecompiler::IR::BufferResource::NoIndirectBuffer;
+                }),
+        "runtime V# store kept a planned material candidate");
+  auto unbounded_result = ShaderRecompiler::CompileProgram(
+      std::move(translated_unbounded), options, unbounded_specialization);
+  CheckSpirvBinaryValidates(unbounded_result.spirv);
 }
 
 void TestNativeDescriptorProvenanceKeepsGpuSelection() {
