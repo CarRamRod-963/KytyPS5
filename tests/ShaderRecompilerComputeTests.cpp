@@ -20269,6 +20269,90 @@ public:
                     inner.data(),
                 "the scan did not stop at the called buffer's wait");
       }
+      // The scan passes a call into a buffer no recorded work writes yet and
+      // reads its old commands. When recorded GPU work writes the buffer before
+      // the stream calls it, the stream plans again once inside: Saros writes
+      // its dispatch lists with compute shaders, and none of their dispatches
+      // had a planned walk.
+      {
+        constexpr const char *case_name =
+            "lookahead plans generated buffers again";
+        Require(name, case_name, context.GetPipelineCache().LookaheadEnabled(),
+                "the fixture runs without the resource lookahead");
+        constexpr auto generated = base + 0xee000;
+        constexpr auto label_address = base + 0xfc400;
+        constexpr u32 command_dwords = 7;
+        const u32 zero = 0;
+        // The old commands: single-DWORD NOPs.
+        std::array<u32, command_dwords> old_commands{};
+        old_commands.fill(0x80000000u);
+        Require(name, case_name,
+                LibKernel::Memory::TryWriteBacking(label_address, &zero,
+                                                   sizeof(zero)) &&
+                    LibKernel::Memory::TryWriteBacking(
+                        generated, old_commands.data(), sizeof(old_commands)),
+                "the label or the old commands could not be written");
+        const std::array<u32, 4> call{KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0),
+                                      static_cast<u32>(generated),
+                                      static_cast<u32>(generated >> 32u),
+                                      0x0f200000u | command_dwords};
+        const Pm4Execution idle;
+        processor.PlanLookahead(idle, call);
+        Require(name, case_name,
+                CommandProcessorTestAccess::LookaheadStop(processor) == nullptr,
+                "the scan stopped in the old commands");
+        // The new commands: WAIT_REG_MEM, memory space, function 3 (equal) on
+        // 7, which the label does not satisfy yet.
+        const std::array<u32, command_dwords> wait{
+            KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0),
+            0x13u,
+            static_cast<u32>(label_address),
+            static_cast<u32>(label_address >> 32u),
+            7u,
+            0xffffffffu,
+            4u};
+        std::vector<u32> writer;
+        for (u32 i = 0; i < command_dwords; i++) {
+          writer.push_back(EncodeVop1(0x01u, 1, 4u + i));
+          writer.push_back(EncodeMubuf0(0x1cu, i * 4u, false, false));
+          writer.push_back(EncodeMubuf1(1, 0, 0));
+        }
+        AppendEnd(&writer);
+        ShaderMapUserData(
+            reinterpret_cast<uint64_t>(writer.data()),
+            {.type = Prospero::ShaderBinaryType::kCs,
+             .code_size_bytes = static_cast<u32>(writer.size() * sizeof(u32))});
+        shaders.SetCsShader(
+            {.data_addr = reinterpret_cast<uint64_t>(writer.data()),
+             .num_thread_x = 1,
+             .num_thread_y = 1,
+             .num_thread_z = 1,
+             .wave_size = 64,
+             .user_sgpr = 4u + command_dwords});
+        set_buffer(0, generated, command_dwords * sizeof(u32));
+        for (u32 i = 0; i < command_dwords; i++) {
+          shaders.SetCsUserSgpr(4u + i, wait[i]);
+        }
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        Require(name, case_name,
+                cache.HasGpuDirtyBytes(generated, sizeof(wait)),
+                "the new commands were not pending in the buffer");
+        Pm4Execution execution;
+        Require(name, case_name,
+                processor.Process(execution, call) == Pm4ProcessResult::Blocked,
+                "the stream did not wait in the generated buffer");
+        Require(name, case_name,
+                CommandProcessorTestAccess::LookaheadStop(processor) ==
+                    reinterpret_cast<const u32 *>(generated),
+                "the stream did not plan again inside the generated buffer");
+        const u32 seven = 7;
+        Require(name, case_name,
+                LibKernel::Memory::TryWriteBacking(label_address, &seven,
+                                                   sizeof(seven)) &&
+                    processor.Process(execution, call) ==
+                        Pm4ProcessResult::Complete,
+                "the stream did not finish once the label was stored");
+      }
       // A scan that reaches the end of the running submission continues into
       // the ones queued behind it on the same queue, whose first commands run
       // right after it, and plans each program recently used at a shader

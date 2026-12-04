@@ -36,6 +36,7 @@
 #include <optional>
 #include <semaphore>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -1006,6 +1007,10 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands,
 	EXIT_IF(!g_current_execution->m_next_buffer.empty());
 	// Recorded GPU work may have written the commands: games generate command buffers with
 	// compute shaders and call them after that work.
+	// A scan that passed this call earlier read other commands: the stream plans again inside.
+	m_lookahead_settled = m_lookahead_active && !commands.empty() &&
+	                      LibKernel::Memory::HasGpuDirtyBytes(
+	                          reinterpret_cast<uint64_t>(commands.data()), commands.size_bytes());
 	SettleMemoryRead(commands.data(), commands.size_bytes());
 	g_current_execution->m_next_buffer = commands;
 	g_current_execution->m_chain       = chain;
@@ -1027,7 +1032,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
+			// A scan stop inside the finished buffer was never run (running it plans again):
+			// nothing after the buffer would be planned until the submission ended.
+			const bool lost = LookaheadStoppedIn(cursor.commands);
 			execution.m_buffer_stack.pop_back();
+			if (lost) {
+				PlanLookahead(execution, {});
+			}
 			continue;
 		}
 
@@ -1084,7 +1095,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		if (lookahead_command) m_renderer.GetPipelineCache().SetLookaheadCommand(nullptr, nullptr);
-		const bool replan = packet == m_lookahead_stop;
+		bool replan = packet == m_lookahead_stop;
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
 			return;
@@ -1094,11 +1105,19 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (!execution.m_next_buffer.empty()) {
 			// Chains and taken branches reuse the fetcher; only calls retain a return cursor.
 			if (execution.m_chain) {
+				// The packets left behind are not run: a scan that stopped among them is over.
+				if (!replan && LookaheadStoppedIn(cursor.commands)) {
+					replan = true;
+				}
 				cursor = {execution.m_next_buffer};
 			} else {
 				execution.m_buffer_stack.push_back({execution.m_next_buffer});
 			}
 			execution.m_next_buffer = {};
+			// The buffer entered held GPU writes when it was called (see ProcessIndirectBuffer).
+			if (std::exchange(m_lookahead_settled, false)) {
+				replan = true;
+			}
 		}
 		if (replan) PlanLookahead(execution, {});
 	}
