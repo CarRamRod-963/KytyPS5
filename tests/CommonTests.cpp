@@ -335,6 +335,23 @@ TEST(Log, FileGetsPlainTextAndTheConsoleGetsEachLineOnce) {
 	    testing::ExitedWithCode(0), "");
 }
 
+TEST(EmulatorConfig, NarrowReadbacksFollowGuestThreadCopiesUnlessChosen) {
+	Config::ConfigOptions options;
+	EXPECT_TRUE(options.guest_thread_readbacks);
+	EXPECT_FALSE(options.narrow_readbacks.has_value());
+	EXPECT_TRUE(Config::NarrowReadbacks(options));
+
+	// Narrow readbacks alone multiply the GPU thread's readbacks: they go with the copies.
+	options.guest_thread_readbacks = false;
+	EXPECT_FALSE(Config::NarrowReadbacks(options));
+	options.narrow_readbacks = true;
+	EXPECT_TRUE(Config::NarrowReadbacks(options));
+
+	options.guest_thread_readbacks = true;
+	options.narrow_readbacks       = false;
+	EXPECT_FALSE(Config::NarrowReadbacks(options));
+}
+
 TEST(StringUtils, PathRoundTripsUtf8) {
 	constexpr std::string_view Utf8 = "dir/\xc3\xa9-\xe6\x97\xa5.bin";
 	EXPECT_EQ(Common::PathToString(Common::PathFromUtf8(Utf8)), Utf8);

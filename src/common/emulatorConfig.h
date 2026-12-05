@@ -132,12 +132,14 @@ struct ConfigOptions {
 	// (--no-lazy-bda-sync: into every buffer, as before).
 	bool                   lazy_bda_sync                   = true;
 	// Readbacks for stores and resource walks take only the tracker pages they ask for
-	// (--narrow-readbacks; off: the 512 KiB window guest read faults take).
-	bool narrow_readbacks = false;
+	// (--no-narrow-readbacks: the 512 KiB window guest read faults take). The many small
+	// readbacks pay off only when guest threads copy them, so without a choice of its own
+	// (--narrow-readbacks, --no-narrow-readbacks) this follows guest_thread_readbacks.
+	std::optional<bool> narrow_readbacks;
 	// A guest thread waiting for a readback copies the bytes from the buffer's mapping itself
-	// when the GPU thread has nothing to record for it (--guest-thread-readbacks; off: the GPU
+	// when the GPU thread has nothing to record for it (--no-guest-thread-readbacks: the GPU
 	// thread serves every request).
-	bool guest_thread_readbacks = false;
+	bool guest_thread_readbacks = true;
 	// The GPU thread's Vulkan recording calls are made by a thread of their own
 	// (graphics/host_gpu/vulkanRecording.h; --no-vulkan-recording-thread: by the GPU thread).
 	bool vulkan_recording_thread = true;
@@ -246,6 +248,13 @@ bool                  PowerThrottlingOptOutEnabled();
 bool     SelectionFeedbackEnabled();
 bool     GpuCheckpointsEnabled();
 bool     LazyBdaSyncEnabled();
+// The narrow readbacks these options give: the choice made for them, otherwise as the
+// guest-thread copies.
+inline bool NarrowReadbacks(const ConfigOptions& options) {
+	return options.narrow_readbacks.value_or(options.guest_thread_readbacks);
+}
+// Whether narrow readbacks were chosen on their own.
+bool                  NarrowReadbacksChosen();
 bool                  NarrowReadbacksEnabled();
 bool                  GuestThreadReadbacksEnabled();
 bool                  VulkanRecordingThreadEnabled();

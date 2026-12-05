@@ -226,6 +226,16 @@ static void PrintUsage() {
 	    "                                       take them when they are bound). Default: only\n"
 	    "                                       those (--lazy-bda-sync).\n");
 	::printf(
+	    "  --no-guest-thread-readbacks          Let the GPU thread serve every readback of\n"
+	    "                                       GPU-written memory. Default: a game thread that\n"
+	    "                                       waits for one copies the bytes itself when the\n"
+	    "                                       GPU thread has nothing to record for it\n"
+	    "                                       (--guest-thread-readbacks).\n"
+	    "  --no-narrow-readbacks                Read back the 512 KiB window around a store or\n"
+	    "                                       a resource walk. Default: only the pages asked\n"
+	    "                                       for (--narrow-readbacks) while game threads\n"
+	    "                                       copy readbacks, the window otherwise.\n");
+	::printf(
 	    "  --no-vulkan-recording-thread         Make the GPU thread's Vulkan command recording\n"
 	    "                                       calls on the GPU thread itself. Default: on a\n"
 	    "                                       thread of their own (--vulkan-recording-thread).\n");
@@ -386,8 +396,6 @@ static constexpr Flag FLAGS[] = {
     {"--no-gpu-checkpoints", &ConfigOptions::gpu_checkpoints, false},
     {"--lazy-bda-sync", &ConfigOptions::lazy_bda_sync},
     {"--no-lazy-bda-sync", &ConfigOptions::lazy_bda_sync, false},
-    {"--narrow-readbacks", &ConfigOptions::narrow_readbacks},
-    {"--no-narrow-readbacks", &ConfigOptions::narrow_readbacks, false},
     {"--guest-thread-readbacks", &ConfigOptions::guest_thread_readbacks},
     {"--no-guest-thread-readbacks", &ConfigOptions::guest_thread_readbacks, false},
     {"--vulkan-recording-thread", &ConfigOptions::vulkan_recording_thread},
@@ -426,6 +434,11 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 
 		if (arg == "--no-in-place-readbacks") {
 			options.config.in_place_readbacks = Config::InPlaceReadbacks::Off;
+			continue;
+		}
+
+		if (arg == "--narrow-readbacks" || arg == "--no-narrow-readbacks") {
+			options.config.narrow_readbacks = arg == "--narrow-readbacks";
 			continue;
 		}
 

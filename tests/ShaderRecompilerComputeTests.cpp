@@ -1426,12 +1426,21 @@ bool TestLazyBdaSync() {
   return lazy_bda_sync != nullptr && std::strcmp(lazy_bda_sync, "1") == 0;
 }
 
-// KYTY_TEST_GUEST_COPIES=1 runs the suite with guest-thread readbacks
-// (--guest-thread-readbacks); without it the GPU thread serves every readback,
-// which the cases' counts expect. SubmittedDownloadReadback checks both.
+// The cases' counts expect the GPU thread to serve every readback, with the
+// window around a store or a walk; the emulator lets guest threads copy
+// readbacks and narrows them by default. KYTY_TEST_GUEST_COPIES=1 runs the
+// suite with guest-thread readbacks (--guest-thread-readbacks),
+// KYTY_TEST_DEFAULT_READBACKS=1 with the emulator's defaults (guest-thread and
+// narrow readbacks). SubmittedDownloadReadback checks each mode itself.
+bool TestDefaultReadbacks() {
+  const char *readbacks = std::getenv("KYTY_TEST_DEFAULT_READBACKS");
+  return readbacks != nullptr && std::strcmp(readbacks, "1") == 0;
+}
+
 bool TestGuestCopies() {
   const char *guest_copies = std::getenv("KYTY_TEST_GUEST_COPIES");
-  return guest_copies != nullptr && std::strcmp(guest_copies, "1") == 0;
+  return TestDefaultReadbacks() ||
+         (guest_copies != nullptr && std::strcmp(guest_copies, "1") == 0);
 }
 
 // KYTY_TEST_RECORDING_THREAD=1: the test thread records through a Vulkan
@@ -1453,8 +1462,12 @@ TestRecording TestRecordingMode() {
 
 void LoadTestConfig(Config::ConfigOptions options) {
   options.lazy_bda_sync = TestLazyBdaSync();
-  options.guest_thread_readbacks =
-      options.guest_thread_readbacks || TestGuestCopies();
+  // No case asks for guest-thread copies through here; a case's own choice of
+  // narrow readbacks stays.
+  options.guest_thread_readbacks = TestGuestCopies();
+  if (!options.narrow_readbacks.has_value()) {
+    options.narrow_readbacks = TestDefaultReadbacks();
+  }
   // No startup probe of the readback paths: a test's ticks start at its own
   // commands (CheckSubmittedDownloadReadback runs the probe itself).
   options.in_place_readbacks = Config::InPlaceReadbacks::On;
@@ -21619,6 +21632,7 @@ public:
         guest_options.lazy_bda_sync = TestLazyBdaSync();
         guest_options.in_place_readbacks = Config::InPlaceReadbacks::On;
         guest_options.guest_thread_readbacks = true;
+        guest_options.narrow_readbacks = TestDefaultReadbacks();
         Config::Load(guest_options);
         for (const bool store : {false, true}) {
           const uint32_t value = store ? 0x88888888u : 0x87878787u;

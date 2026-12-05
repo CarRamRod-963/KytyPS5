@@ -297,8 +297,12 @@ bool LazyBdaSyncEnabled() {
 	return g_config->lazy_bda_sync;
 }
 
+bool NarrowReadbacksChosen() {
+	return g_config->narrow_readbacks.has_value();
+}
+
 bool NarrowReadbacksEnabled() {
-	return g_config->narrow_readbacks;
+	return NarrowReadbacks(*g_config);
 }
 
 bool GuestThreadReadbacksEnabled() {

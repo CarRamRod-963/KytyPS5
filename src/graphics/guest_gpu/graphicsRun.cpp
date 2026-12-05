@@ -488,8 +488,9 @@ void GuestGpu::ThreadRun(void* data) {
 	} else {
 		LOGF("Host: power throttling opt-out: off\n");
 	}
-	LOGF("Readbacks: narrow %s, guest-thread copies %s; GPU thread priority %s\n",
+	LOGF("Readbacks: narrow %s%s, guest-thread copies %s; GPU thread priority %s\n",
 	     Config::NarrowReadbacksEnabled() ? "on" : "off",
+	     Config::NarrowReadbacksChosen() ? "" : " (as the guest-thread copies)",
 	     Config::GuestThreadReadbacksEnabled() ? "on" : "off",
 	     Config::GpuThreadPriorityEnabled() ? "raised" : "normal");
 	// With --vulkan-recording-thread the thread's Vulkan recording calls are made by a thread of
