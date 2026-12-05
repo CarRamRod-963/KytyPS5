@@ -130,18 +130,6 @@
              </widget>
             </item>
             <item>
-             <widget class="QCheckBox" name="checkBox_narrow_readbacks">
-              <property name="toolTip"><string>Read back from the GPU only the memory pages the game asks for instead of a larger block around them. Fewer bytes, but many more small reads, which is slower on its own on some PCs; use it together with the next box.</string></property>
-              <property name="text"><string>Read back only what the game touches (use together with the next box)</string></property>
-             </widget>
-            </item>
-            <item>
-             <widget class="QCheckBox" name="checkBox_guest_thread_readbacks">
-              <property name="toolTip"><string>Let a game thread that waits for GPU results copy them itself, which takes this work off the emulator's graphics thread. Experimental: one startup crash in testing is not explained yet.</string></property>
-              <property name="text"><string>Let game threads copy GPU results themselves (experimental)</string></property>
-             </widget>
-            </item>
-            <item>
              <widget class="QCheckBox" name="checkBox_gpu_thread_priority">
               <property name="toolTip"><string>Run the emulator's graphics thread above normal priority. Helps on CPUs with slow and fast cores, where Windows may move it to a slow core.</string></property>
               <property name="text"><string>Run the GPU thread at higher priority</string></property>
@@ -314,6 +302,12 @@
             <item row="19" column="1">
              <widget class="QComboBox" name="comboBox_in_place_readbacks">
               <property name="toolTip"><string>How the emulator reads data the GPU wrote: straight from the GPU's memory (On) or through a copy the GPU makes into system memory (Off). Some PCs read GPU memory very slowly. Auto measures both at start and picks the faster one; On and Off override Auto.</string></property>
+             </widget>
+            </item>
+            <item row="20" column="1">
+             <widget class="QCheckBox" name="checkBox_game_thread_readbacks">
+              <property name="toolTip"><string>Let a game thread that waits for results from the GPU copy them itself, and fetch only the memory the game asks for instead of a larger block around it. Takes this work off the emulator's graphics thread. Untick it if the game crashes or misbehaves with it; the graphics thread then fetches every result, as before.</string></property>
+              <property name="text"><string>Let game threads fetch GPU results themselves (faster)</string></property>
              </widget>
             </item>
            </layout>

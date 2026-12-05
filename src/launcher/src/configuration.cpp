@@ -3,6 +3,15 @@
 #include <QRegularExpression>
 
 static constexpr QLatin1StringView LEGACY_OCCLUSION_QUERIES_KEY("occlusion_queries_enabled");
+static constexpr QLatin1StringView LEGACY_NARROW_READBACKS_KEY("narrow_readbacks");
+static constexpr QLatin1StringView LEGACY_GUEST_THREAD_READBACKS_KEY("guest_thread_readbacks");
+
+// Keys of settings whose default changed under a new key: exports that hold them still load, and
+// their values are not used (ReadGameSettingsValues says why).
+static bool IsLegacyKey(const QString& key) {
+	return key == LEGACY_OCCLUSION_QUERIES_KEY || key == LEGACY_NARROW_READBACKS_KEY ||
+	       key == LEGACY_GUEST_THREAD_READBACKS_KEY;
+}
 
 QString Configuration::NormalizeResolution(const QString& text) {
 	// Older settings stored the enum key, e.g. "R1920X1080".
@@ -51,8 +60,7 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(no_shader_simplification);
 	KYTY_CFG_SET(no_selection_feedback);
 	KYTY_CFG_SET(lazy_bda_sync);
-	KYTY_CFG_SET(narrow_readbacks);
-	KYTY_CFG_SET(guest_thread_readbacks);
+	KYTY_CFG_SET(game_thread_readbacks);
 	KYTY_CFG_SET(gpu_thread_priority);
 	KYTY_CFG_SET(recording_thread);
 	KYTY_CFG_SET(trophy_enabled);
@@ -141,8 +149,11 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(no_shader_simplification);
 	KYTY_CFG_GET(no_selection_feedback);
 	lazy_bda_sync    = s.value(QStringLiteral("lazy_bda_sync"), true).toBool();
-	KYTY_CFG_GET(narrow_readbacks);
-	KYTY_CFG_GET(guest_thread_readbacks);
+	// Guest-thread copies of narrow readbacks became the default, under one box. The two boxes
+	// that launchers before that stored as narrow_readbacks and guest_thread_readbacks held the
+	// old default (off) for everyone who never touched them, so those keys are not read; only a
+	// choice stored under the new key turns the readbacks off.
+	KYTY_CFG_GET(game_thread_readbacks);
 	KYTY_CFG_GET(gpu_thread_priority);
 	// The recording thread became the default. The box that launchers before that stored as
 	// vulkan_recording_thread held the old default (off) for everyone who never touched it, so
@@ -219,8 +230,8 @@ bool Configuration::SetGameSettings(const QJsonObject& settings, QString& error)
 	};
 	auto values = GameSettings();
 	for (auto it = settings.constBegin(); it != settings.constEnd(); ++it) {
-		if (it.key() == LEGACY_OCCLUSION_QUERIES_KEY) {
-			continue; // Exported before occlusion queries became the default; see above.
+		if (IsLegacyKey(it.key())) {
+			continue; // Exported before the setting's default changed; see above.
 		}
 		if (!values.contains(it.key())) {
 			return fail(tr("Unknown game setting: %1").arg(it.key()));
@@ -236,8 +247,7 @@ bool Configuration::SetGameSettings(const QJsonObject& settings, QString& error)
 	ReadGameSettingsValues(values);
 	const auto canonical = GameSettings();
 	for (auto it = settings.constBegin(); it != settings.constEnd(); ++it) {
-		if (it.key() != LEGACY_OCCLUSION_QUERIES_KEY &&
-		    canonical.value(it.key()) != values.value(it.key())) {
+		if (!IsLegacyKey(it.key()) && canonical.value(it.key()) != values.value(it.key())) {
 			return fail(tr("Invalid value for game setting: %1").arg(it.key()));
 		}
 	}

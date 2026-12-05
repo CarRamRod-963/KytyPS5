@@ -2,6 +2,7 @@
 #include "configuration.h"
 
 #include <QDir>
+#include <QJsonObject>
 #include <QSettings>
 #include <QTemporaryDir>
 
@@ -84,6 +85,52 @@ TEST_F(LauncherConfigurationTests,
             QStringLiteral("6"));
   EXPECT_EQ(read.value("trophy_enabled").toString(), QStringLiteral("true"));
   EXPECT_EQ(read.value("occlusion_queries").toString(), QStringLiteral("true"));
+  EXPECT_EQ(read.value("game_thread_readbacks").toString(),
+            QStringLiteral("true"));
+}
+
+// Launchers before guest-thread copies of narrow readbacks became the default
+// stored two boxes, off unless ticked; their keys neither turn the readbacks
+// off nor on, and are not written back.
+TEST_F(LauncherConfigurationTests, EarlierReadbackKeysAreNotRead) {
+  for (const bool stored : {false, true}) {
+    const auto read =
+        ReadSection({{QStringLiteral("narrow_readbacks"), stored},
+                     {QStringLiteral("guest_thread_readbacks"), stored}});
+    EXPECT_EQ(read.value("game_thread_readbacks").toString(),
+              QStringLiteral("true"));
+    EXPECT_FALSE(read.contains("narrow_readbacks"));
+    EXPECT_FALSE(read.contains("guest_thread_readbacks"));
+  }
+
+  const auto off =
+      ReadSection({{QStringLiteral("narrow_readbacks"), true},
+                   {QStringLiteral("guest_thread_readbacks"), true},
+                   {QStringLiteral("game_thread_readbacks"), false}});
+  EXPECT_EQ(off.value("game_thread_readbacks").toString(),
+            QStringLiteral("false"));
+}
+
+// Settings exported with the earlier keys still load.
+TEST_F(LauncherConfigurationTests, ExportsWithEarlierReadbackKeysLoad) {
+  Configuration configuration;
+  QString error;
+  EXPECT_TRUE(configuration.SetGameSettings(
+      QJsonObject{
+          {QStringLiteral("narrow_readbacks"), QStringLiteral("false")},
+          {QStringLiteral("guest_thread_readbacks"), QStringLiteral("false")},
+          {QStringLiteral("flush_draws"), QStringLiteral("8")}},
+      error))
+      << error.toStdString();
+  EXPECT_TRUE(configuration.game_thread_readbacks);
+  EXPECT_EQ(configuration.flush_draws, 8);
+
+  EXPECT_TRUE(configuration.SetGameSettings(
+      QJsonObject{
+          {QStringLiteral("game_thread_readbacks"), QStringLiteral("false")}},
+      error))
+      << error.toStdString();
+  EXPECT_FALSE(configuration.game_thread_readbacks);
 }
 
 TEST_F(LauncherConfigurationTests, StoredValuesReadBackUnchanged) {
@@ -99,6 +146,7 @@ TEST_F(LauncherConfigurationTests, StoredValuesReadBackUnchanged) {
   written.trophy_duration_seconds = 9;
   written.occlusion_queries = false;
   written.recording_thread = false;
+  written.game_thread_readbacks = false;
   written.fullscreen_enabled = true;
   written.command_buffer_dump_folder = QString();
   {

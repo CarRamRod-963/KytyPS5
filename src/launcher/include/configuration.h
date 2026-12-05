@@ -149,8 +149,7 @@ public:
 	bool                   no_shader_simplification    = false;
 	bool                   no_selection_feedback       = false;
 	bool                   lazy_bda_sync               = true;
-	bool                   narrow_readbacks            = false;
-	bool                   guest_thread_readbacks      = false;
+	bool                   game_thread_readbacks       = true;
 	bool                   gpu_thread_priority         = false;
 	bool                   recording_thread            = true;
 	bool                   trophy_enabled              = true;
@@ -213,8 +212,7 @@ public:
 		no_shader_simplification    = other.no_shader_simplification;
 		no_selection_feedback       = other.no_selection_feedback;
 		lazy_bda_sync               = other.lazy_bda_sync;
-		narrow_readbacks            = other.narrow_readbacks;
-		guest_thread_readbacks      = other.guest_thread_readbacks;
+		game_thread_readbacks       = other.game_thread_readbacks;
 		gpu_thread_priority         = other.gpu_thread_priority;
 		recording_thread            = other.recording_thread;
 		trophy_enabled              = other.trophy_enabled;
