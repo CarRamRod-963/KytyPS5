@@ -6717,6 +6717,9 @@ public:
               "readback did not publish after the older overlapping callback "
               "or mishandled its download window boundary");
       cache.ReadMemory(base + page_outside_offset, sizeof(page_value));
+      // A reader that copied the page itself leaves its GPU-dirty range to
+      // the GPU thread's next step.
+      BufferCacheTestAccess::DrainPublished(cache);
       Libs::LibKernel::Memory::TryReadBacking(base + page_outside_offset,
           &page_outside_backing, sizeof(page_outside_backing));
       Require(name, "next page publication",
