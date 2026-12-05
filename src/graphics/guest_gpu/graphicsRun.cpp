@@ -491,7 +491,7 @@ void GuestGpu::ThreadRun(void* data) {
 	LOGF("Readbacks: narrow %s, guest-thread copies %s; GPU thread priority %s\n",
 	     Config::NarrowReadbacksEnabled() ? "on" : "off",
 	     Config::GuestThreadReadbacksEnabled() ? "on" : "off",
-	     Config::GpuThreadPriorityEnabled() ? "above normal" : "normal");
+	     Config::GpuThreadPriorityEnabled() ? "raised" : "normal");
 	// With --vulkan-recording-thread the thread's Vulkan recording calls are made by a thread of
 	// their own (VulkanRecording::Install).
 	const VulkanRecording::ProducerScope recording(Config::VulkanRecordingThreadEnabled());
