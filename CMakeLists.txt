@@ -1290,6 +1290,12 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	set_tests_properties(shader_recompiler_compute_recording_thread
 		PROPERTIES ENVIRONMENT "KYTY_TEST_RECORDING_THREAD=1")
+	# Every GPU case with the emulator's readback defaults (guest threads copy narrow
+	# readbacks); the plain run has the GPU thread serve every readback.
+	add_test(NAME shader_recompiler_compute_default_readbacks
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
+	set_tests_properties(shader_recompiler_compute_default_readbacks
+		PROPERTIES ENVIRONMENT "KYTY_TEST_DEFAULT_READBACKS=1")
 	# Cases that drive a guest GPU thread, with that thread recording through its own
 	# recording thread (the other cases record on the test thread, which is not one then).
 	foreach(case native-indirect label-delivery gpu-command-lane flip pm4-wait pm4-draw-multi
