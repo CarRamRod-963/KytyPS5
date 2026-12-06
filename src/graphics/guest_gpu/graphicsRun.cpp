@@ -833,10 +833,13 @@ bool CommandProcessor::ScanLookahead(std::span<const uint32_t> commands, uint32_
 				}
 				const auto tag = packet[2] & 0xff000000u;
 				if (tag == Pm4::USERDATA_TAG_RESET_QUEUE) return Stop(packet);
-				const auto block = tag == Pm4::USERDATA_TAG_FLIP ? Pm4::FLIP_PACKET_DW
-				                   : tag == Pm4::USERDATA_TAG_WAIT_FLIP_DONE
-				                       ? Pm4::WAIT_FLIP_DONE_PACKET_DW
-				                       : 0u;
+				// A workload block only updates the driver's workload masks.
+				const auto block =
+				    tag == Pm4::USERDATA_TAG_FLIP                ? Pm4::FLIP_PACKET_DW
+				    : tag == Pm4::USERDATA_TAG_WAIT_FLIP_DONE    ? Pm4::WAIT_FLIP_DONE_PACKET_DW
+				    : tag == Pm4::USERDATA_TAG_WORKLOAD_ACTIVE   ? Pm4::WORKLOAD_ACTIVE_PACKET_DW
+				    : tag == Pm4::USERDATA_TAG_WORKLOAD_COMPLETE ? Pm4::WORKLOAD_COMPLETE_PACKET_DW
+				                                                 : 0u;
 				if (block == 0u) break;
 				if (block > remaining) return Stop(packet);
 				offset += block;

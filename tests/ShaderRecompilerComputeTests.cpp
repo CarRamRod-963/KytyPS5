@@ -20179,6 +20179,40 @@ public:
                 commands.data(),
             "the scan passed a flip block cut off by the end of the commands");
 
+        // A workload block (AgcDcbSetWorkloadsActive, AgcDcbSetWorkloadComplete)
+        // is one unit for the parser too: user data, a register WRITE_DATA and
+        // an ATOMIC_MEM on the driver's stream slot.
+        for (const auto [workload_tag, workload_dw] :
+             {std::pair{Pm4::USERDATA_TAG_WORKLOAD_ACTIVE,
+                        Pm4::WORKLOAD_ACTIVE_PACKET_DW},
+              std::pair{Pm4::USERDATA_TAG_WORKLOAD_COMPLETE,
+                        Pm4::WORKLOAD_COMPLETE_PACKET_DW}}) {
+          std::vector<u32> workload(workload_dw + 2u);
+          const bool active = workload_dw == Pm4::WORKLOAD_ACTIVE_PACKET_DW;
+          workload[0] = KYTY_PM4(active ? 4u : 3u, Pm4::IT_SET_UCONFIG_REG, 1u);
+          workload[1] = Pm4::SQ_THREAD_TRACE_USERDATA_2;
+          workload[2] = workload_tag | 1u;
+          if (active) {
+            workload[4] = KYTY_PM4(5, Pm4::IT_WRITE_DATA, 1u);
+            workload[5] = 0x06010000u;
+            workload[6] = 0xc343u;
+          }
+          workload[workload_dw - 9u] = KYTY_PM4(9, Pm4::IT_ATOMIC_MEM, 0u);
+          workload[workload_dw] = KYTY_PM4(2, Pm4::IT_NOP, 0u);
+          processor.PlanLookahead(idle, workload);
+          Require(name, case_name,
+                  CommandProcessorTestAccess::LookaheadStop(processor) ==
+                      nullptr,
+                  "the scan stopped in a workload block");
+          processor.PlanLookahead(
+              idle, std::span<const u32>(workload).first(workload_dw - 1u));
+          Require(name, case_name,
+                  CommandProcessorTestAccess::LookaheadStop(processor) ==
+                      workload.data(),
+                  "the scan passed a workload block cut off by the end of the "
+                  "commands");
+        }
+
         // On a compute queue driver user data has R = 0 (AgcAcb*), as for the
         // parser: the scan passes such a wait block there, but not on the
         // graphics queue, where R = 0 user data is a register write.
