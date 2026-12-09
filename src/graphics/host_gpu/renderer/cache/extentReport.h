@@ -1,0 +1,125 @@
+#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_EXTENTREPORT_H_
+#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_EXTENTREPORT_H_
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+// Which image requests the texture cache served with an image of another extent are worth a log
+// line. A view of a wider image shows the shader the wider extent (size queries, normalized
+// coordinates, edge clamping), so such a request can read texels the title never wrote for it
+// (Saros' bloom chain bound at 800x456 and served by an 808x456 image tinted the picture for a
+// whole session). Each distinct case is reported once, up to a fixed number of lines; without
+// Vulkan.
+namespace Libs::Graphics::ExtentReport {
+
+struct Extent {
+	uint32_t width  = 0;
+	uint32_t height = 0;
+	uint32_t depth  = 0;
+
+	bool operator==(const Extent& other) const = default;
+};
+
+// One served request: where, what it asked for, what served it.
+struct Key {
+	uint64_t address = 0;
+	Extent   requested;
+	Extent   served;
+
+	bool operator==(const Key& other) const = default;
+};
+
+// Whether a request of `requested` texels is served by an image of `served` texels viewed from
+// `mip`. A view of a block-compressed image in an uncompressed format of the block size (or the
+// reverse) addresses one texel per 4x4 block, so the two compare in blocks.
+[[nodiscard]] constexpr bool Differs(Extent requested, bool requested_block, Extent served,
+                                     bool served_block, bool served_volume, uint32_t mip) noexcept {
+	const auto level = [mip](uint32_t size) {
+		const auto shifted = size >> mip;
+		return shifted == 0 ? 1u : shifted;
+	};
+	const auto blocks = [](uint32_t size) { return (size + 3u) / 4u; };
+	Extent     view {level(served.width), level(served.height),
+	                 served_volume ? level(served.depth) : served.depth};
+	if (served_block && !requested_block) {
+		view.width  = blocks(view.width);
+		view.height = blocks(view.height);
+	} else if (requested_block && !served_block) {
+		requested.width  = blocks(requested.width);
+		requested.height = blocks(requested.height);
+	}
+	return requested != view;
+}
+
+enum class Decision : uint8_t {
+	Report,  // A new case: write its line.
+	Repeat,  // Reported before.
+	Closing, // The first new case past the limit: write the closing line instead.
+	Silent,  // A new case after the closing line.
+};
+
+// Not thread-safe: the texture cache notes cases under its lock.
+class Reporter {
+public:
+	static constexpr size_t Limit = 32;
+
+	// Called only for requests served by an image of another extent (rare): at most Limit
+	// comparisons.
+	[[nodiscard]] Decision Note(const Key& key) noexcept {
+		for (size_t i = 0; i < m_count; i++) {
+			if (m_keys[i] == key) {
+				return Decision::Repeat;
+			}
+		}
+		if (m_count < Limit) {
+			m_keys[m_count++] = key;
+			return Decision::Report;
+		}
+		if (!m_closed) {
+			m_closed = true;
+			return Decision::Closing;
+		}
+		return Decision::Silent;
+	}
+
+	[[nodiscard]] size_t Reported() const noexcept { return m_count; }
+
+private:
+	std::array<Key, Limit> m_keys {};
+	size_t                 m_count  = 0;
+	bool                   m_closed = false;
+};
+
+// Session counts for the periodic GpuTiming line: lookups served by an image of another extent,
+// and smaller requests of a shared layout given their own image (copied from the larger one, or
+// replaced through guest memory when buffer writes left newer bytes there).
+enum class Count : uint8_t { OtherExtent, OwnImageCopied, OwnImageReplaced, Total };
+
+struct Counts {
+	uint64_t other_extent       = 0;
+	uint64_t own_image_copied   = 0;
+	uint64_t own_image_replaced = 0;
+};
+
+[[nodiscard]] inline std::array<std::atomic<uint64_t>, static_cast<size_t>(Count::Total)>&
+CountSlots() noexcept {
+	static std::array<std::atomic<uint64_t>, static_cast<size_t>(Count::Total)> slots {};
+	return slots;
+}
+
+inline void Add(Count count) noexcept {
+	CountSlots()[static_cast<size_t>(count)].fetch_add(1, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline Counts Totals() noexcept {
+	const auto& slots = CountSlots();
+	return {slots[static_cast<size_t>(Count::OtherExtent)].load(std::memory_order_relaxed),
+	        slots[static_cast<size_t>(Count::OwnImageCopied)].load(std::memory_order_relaxed),
+	        slots[static_cast<size_t>(Count::OwnImageReplaced)].load(std::memory_order_relaxed)};
+}
+
+} // namespace Libs::Graphics::ExtentReport
+
+#endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_EXTENTREPORT_H_ */

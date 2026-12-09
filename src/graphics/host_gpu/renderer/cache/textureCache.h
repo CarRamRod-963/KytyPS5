@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/memoryBudget.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/layoutChangeLog.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
@@ -173,10 +174,18 @@ private:
 	};
 
 	struct OverlapResult {
+		// How an existing image served the request (None: a new image, or no answer).
+		enum class Served : uint8_t { None, Reuse, MipView, Depth };
+
 		ImageId image;
-		int32_t mip   = -1;
-		int32_t layer = -1;
+		int32_t mip    = -1;
+		int32_t layer  = -1;
+		Served  served = Served::None;
 	};
+
+	// Logs (once per case, see ExtentReport) a request an existing image of another extent served.
+	void NoteServedExtent(const ImageDesc& desc, const Image& image, int32_t view_mip,
+	                      OverlapResult::Served served, size_t candidates);
 
 	// A recorded image download whose guest pages stay inaccessible until it lands.
 	struct WriteBack {
@@ -435,6 +444,7 @@ private:
 	// MaxReplaceReports are logged.
 	static constexpr uint32_t MaxReplaceReports = 16;
 	uint32_t                  m_replace_losses  = 0;
+	ExtentReport::Reporter    m_extent_reporter;
 	// GPU-written images deleted over the limit are written back to guest memory first (a GPU copy
 	// each, landing when it completes); at most this many bytes per collection.
 	uint64_t m_over_limit_write_back_bytes = 256ull << 20u;

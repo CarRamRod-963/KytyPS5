@@ -18379,7 +18379,17 @@ public:
               "a narrower plane in the padded pitch changed the layout");
       const auto wide_plane_id = bind_volume(wide_plane);
       paint_slices(wide_plane_id, 0, 1);
+      const auto extents_before_narrow = ExtentReport::Totals();
       const auto narrow_plane_id = bind_volume(narrow_plane);
+      const auto extents_after_narrow = ExtentReport::Totals();
+      Require(name, "narrower plane's own image is counted",
+              extents_after_narrow.own_image_copied ==
+                      extents_before_narrow.own_image_copied + 1 &&
+                  extents_after_narrow.own_image_replaced ==
+                      extents_before_narrow.own_image_replaced &&
+                  extents_after_narrow.other_extent ==
+                      extents_before_narrow.other_extent,
+              "the take-over of a narrower request was not counted once");
       Require(
           name, "narrower plane takes the image over",
           narrow_plane_id != wide_plane_id &&
@@ -18400,6 +18410,28 @@ public:
                       vk::Extent3D{32, 32, 1} &&
                   texel(wide_again_id, 0) == painted_texel,
               "a wider request did not take the narrower image's contents");
+      // A narrower request in another view format keeps reusing the wider
+      // image (only the cached format's layout is taken over); it is
+      // counted as a lookup served by an image of another extent.
+      auto other_format = plane(30);
+      other_format.info.pixel_format = vk::Format::eR32Uint;
+      other_format.view_info.format = vk::Format::eR32Uint;
+      const auto extents_before_other = ExtentReport::Totals();
+      const auto other_format_id = texture_cache.FindImage(other_format);
+      const auto extents_after_other = ExtentReport::Totals();
+      Require(name, "narrower view of another format is counted",
+              other_format_id == wide_again_id &&
+                  extents_after_other.other_extent ==
+                      extents_before_other.other_extent + 1 &&
+                  extents_after_other.own_image_copied ==
+                      extents_before_other.own_image_copied,
+              "a request served by a wider image was not counted once");
+      const auto extents_before_again = ExtentReport::Totals();
+      Require(name, "same-extent lookup is not counted",
+              texture_cache.FindImage(wide_again) == wide_again_id &&
+                  ExtentReport::Totals().other_extent ==
+                      extents_before_again.other_extent,
+              "a lookup of the image's own extent was counted");
 
       RenderExecutorTestAccess::ResetBindings(executor);
       resources.UnmapMemory(base, allocation_size);

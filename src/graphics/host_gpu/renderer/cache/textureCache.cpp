@@ -972,7 +972,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	if (requested.data.address == cached.info.data.address &&
 	    requested.BlockExtent() == cached.info.BlockExtent() && requested_block == cached_block) {
 		if (const auto depth_id = ResolveDepthOverlap(requested, binding, cached_id)) {
-			return {depth_id};
+			return {depth_id, -1, -1, OverlapResult::Served::Depth};
 		}
 		// Compare the levels both layouts store. A new texture at a recycled address can
 		// have the same extent and pitch but place mip zero after a different mip tail.
@@ -1062,8 +1062,10 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			// Bytes buffer writes produced since the cached image's last native write are newer
 			// than the image there: they reach the request through guest memory.
 			if (cached.BufferWrittenRange().size != 0) {
+				ExtentReport::Add(ExtentReport::Count::OwnImageReplaced);
 				return {ReplaceOverlappedImage(cached_id, merged_id)};
 			}
+			ExtentReport::Add(ExtentReport::Count::OwnImageCopied);
 			return {ExpandImage(requested, cached_id)};
 		}
 		if (requested.type != cached.info.type) {
@@ -1075,7 +1077,8 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			return {ImageViewOps::FormatsCompatible(m_slot_images[result_id].info.pixel_format,
 			                                        requested.pixel_format)
 			            ? result_id
-			            : ImageId {}};
+			            : ImageId {},
+			        -1, -1, OverlapResult::Served::Reuse};
 		}
 		// A larger volume over a smaller one it does not contain: Saros reuses the slots of its
 		// volume pool for volumes of another width and a larger depth without unmapping them.
@@ -1094,7 +1097,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	}
 
 	if (const auto view = requested.SubresourceOf(cached.info); view.mip >= 0) {
-		return {cached_id, view.mip, view.layer};
+		return {cached_id, view.mip, view.layer, OverlapResult::Served::MipView};
 	}
 
 	if (const auto view = cached.info.SubresourceOf(requested); view.mip >= 0) {
@@ -1128,6 +1131,55 @@ uint64_t TextureCache::FramesUnused(const Image& image) const noexcept {
 	                            ? image.tick_accessed_last
 	                            : std::max(image.tick_accessed_last, image.touched_tick);
 	return m_gc_tick - std::min(m_gc_tick, last_frame);
+}
+
+void TextureCache::NoteServedExtent(const ImageDesc& desc, const Image& image, int32_t view_mip,
+                                    OverlapResult::Served served, size_t candidates) {
+	ExtentReport::Add(ExtentReport::Count::OtherExtent);
+	const auto& requested = desc.info;
+	const auto& cached    = image.info;
+	const auto  decision  = m_extent_reporter.Note(
+	    {requested.data.address,
+	     {requested.extent.width, requested.extent.height, requested.extent.depth},
+	     {cached.extent.width, cached.extent.height, cached.extent.depth}});
+	if (decision == ExtentReport::Decision::Closing) {
+		LOGF("TextureCache: further requests served by an image of another extent are not "
+		     "reported (%zu shown; the GpuTiming line counts them)\n",
+		     ExtentReport::Reporter::Limit);
+	}
+	if (decision != ExtentReport::Decision::Report) {
+		return;
+	}
+	const char* binding = "texture";
+	switch (desc.type) {
+		case BindingType::Texture: binding = "texture"; break;
+		case BindingType::Storage: binding = "storage"; break;
+		case BindingType::RenderTarget: binding = "render target"; break;
+		case BindingType::DepthTarget: binding = "depth target"; break;
+		case BindingType::VideoOut: binding = "video out"; break;
+	}
+	const char* via = "an earlier overlap";
+	switch (served) {
+		case OverlapResult::Served::None: break;
+		case OverlapResult::Served::Reuse:
+			via = "overlap reuse (other format or not larger)";
+			break;
+		case OverlapResult::Served::MipView: via = "mip view"; break;
+		case OverlapResult::Served::Depth: via = "depth overlap"; break;
+	}
+	LOGF("TextureCache: %s request at 0x%016" PRIx64
+	     " served by an image of another extent: requested %ux%ux%u, image %ux%ux%u (view mip %d), "
+	     "pitch %u/%u, format %s/%s (guest %u/%u), levels %u/%u, layers %u/%u, size 0x%" PRIx64
+	     "/0x%" PRIx64 ", type %u/%u, tile %u/%u, via %s, %zu overlapping image(s)\n",
+	     binding, requested.data.address, requested.extent.width, requested.extent.height,
+	     requested.extent.depth, cached.extent.width, cached.extent.height, cached.extent.depth,
+	     view_mip, requested.pitch, cached.pitch, vk::to_string(requested.pixel_format).c_str(),
+	     vk::to_string(cached.pixel_format).c_str(), static_cast<uint32_t>(requested.guest_format),
+	     static_cast<uint32_t>(cached.guest_format), requested.resources.levels,
+	     cached.resources.levels, requested.resources.layers, cached.resources.layers,
+	     requested.data.size, cached.data.size, static_cast<uint32_t>(requested.type),
+	     static_cast<uint32_t>(cached.type), static_cast<uint32_t>(requested.tile_mode),
+	     static_cast<uint32_t>(cached.tile_mode), via, candidates);
 }
 
 void TextureCache::MarkDisplaced(ImageId id) {
@@ -1836,6 +1888,8 @@ ImageId TextureCache::LookupImage(ImageDesc& desc, bool exact_format, bool* sole
 
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
+		bool    inserted   = false;
+		auto    served     = OverlapResult::Served::None;
 		if (!result) {
 			// Later candidates resolve against a view's container and keep its layout, so
 			// only a new view replaces the view's mip and layer.
@@ -1844,6 +1898,9 @@ ImageId TextureCache::LookupImage(ImageDesc& desc, bool exact_format, bool* sole
 				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
 				if (overlap.image) {
 					result = overlap.image;
+					if (overlap.served != OverlapResult::Served::None) {
+						served = overlap.served;
+					}
 				}
 				if (overlap.mip >= 0) {
 					view_mip   = overlap.mip;
@@ -1892,13 +1949,27 @@ ImageId TextureCache::LookupImage(ImageDesc& desc, bool exact_format, bool* sole
 			result         = InsertImage(desc.info, desc.type == BindingType::Texture
 			                                            ? MemoryPriority::Class::Cache
 			                                            : MemoryPriority::Class::Target);
-			auto& inserted = m_slot_images[result];
-			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
-			                                    inserted.info.data.size)) {
-				inserted.MarkBufferModified();
+			auto& inserted_image = m_slot_images[result];
+			if (m_buffer_cache.HasGpuDirtyBytes(inserted_image.info.data.address,
+			                                    inserted_image.info.data.size)) {
+				inserted_image.MarkBufferModified();
 			}
+			inserted = true;
 		}
 		auto& image = m_slot_images[result];
+		if (!inserted) {
+			// A few compares per lookup; the rare mismatch is logged once per case.
+			const auto& requested_extent = desc.info.extent;
+			const auto& served_extent    = image.info.extent;
+			if (ExtentReport::Differs(
+			        {requested_extent.width, requested_extent.height, requested_extent.depth},
+			        desc.info.IsBlock(),
+			        {served_extent.width, served_extent.height, served_extent.depth},
+			        image.info.IsBlock(), image.info.IsVolume(),
+			        static_cast<uint32_t>(std::max(view_mip, 0)))) {
+				NoteServedExtent(desc, image, view_mip, served, candidates.size());
+			}
+		}
 		if (view_mip >= 0) {
 			desc.view_info.base_level = static_cast<uint32_t>(view_mip);
 		}

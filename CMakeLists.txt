@@ -948,6 +948,11 @@ add_executable(in_place_readbacks_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(in_place_readbacks_tests PRIVATE ${inc_headers})
 
+add_executable(extent_report_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ExtentReportTests.cpp"
+)
+target_include_directories(extent_report_tests PRIVATE ${inc_headers})
+
 add_executable(device_fault_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DeviceFaultTests.cpp"
 )
@@ -1190,6 +1195,7 @@ if(BUILD_TESTING)
 	add_test(NAME memory_priority COMMAND $<TARGET_FILE:memory_priority_tests>)
 	add_test(NAME subgroup_plan COMMAND $<TARGET_FILE:subgroup_plan_tests>)
 	add_test(NAME in_place_readbacks COMMAND $<TARGET_FILE:in_place_readbacks_tests>)
+	add_test(NAME extent_report COMMAND $<TARGET_FILE:extent_report_tests>)
 	add_test(NAME device_fault COMMAND $<TARGET_FILE:device_fault_tests>)
 	add_test(NAME command_log COMMAND $<TARGET_FILE:command_log_tests>)
 	add_test(NAME recording_stream COMMAND $<TARGET_FILE:recording_stream_tests>)
@@ -1375,6 +1381,7 @@ if(BUILD_TESTING)
 		memory_priority_tests
 		subgroup_plan_tests
 		in_place_readbacks_tests
+		extent_report_tests
 		device_fault_tests
 		command_log_tests
 		recording_stream_tests
