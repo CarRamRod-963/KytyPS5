@@ -334,14 +334,16 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			line += watchers;
 			// Session counts; the texture cache logs the first cases of the former.
 			const auto extents = ExtentReport::Totals();
-			char       extent_counts[192];
+			char       extent_counts[256];
 			std::snprintf(extent_counts, sizeof(extent_counts),
 			              ", texture lookups served by another extent %" PRIu64
 			              ", smaller requests given their own image %" PRIu64 " (%" PRIu64
-			              " through memory, %" PRIu64 " shallower volumes)",
+			              " through memory, %" PRIu64 " shallower volumes), larger requests in "
+			              "another format given their own image %" PRIu64,
 			              extents.other_extent,
 			              extents.own_image_copied + extents.own_image_replaced,
-			              extents.own_image_replaced, extents.own_image_shallower);
+			              extents.own_image_replaced, extents.own_image_shallower,
+			              extents.larger_other_format);
 			line += extent_counts;
 		}
 		LOGF("%s\n", line.c_str());

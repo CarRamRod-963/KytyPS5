@@ -1079,6 +1079,17 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (requested.type != cached.info.type) {
 			return {merged_id};
 		}
+		// A texture or storage request in another format whose data reaches past the cached
+		// image's: a view of the cached image misses the rest of the request (Saros binds a
+		// 40x64x64 A2B10G10R10 volume over a 64x64x44 R16G16 one of its volume pool; the view
+		// lacked 20 slices). As for a larger volume of the same format below, the request gets an
+		// image of its own, which takes the cached image's GPU contents through guest memory.
+		if ((binding == BindingType::Texture || binding == BindingType::Storage) &&
+		    requested.pixel_format != cached.info.pixel_format &&
+		    requested.data.size > cached.info.data.size) {
+			ExtentReport::Add(ExtentReport::Count::LargerOtherFormat);
+			return {ReplaceOverlappedImage(cached_id, merged_id)};
+		}
 		if (requested.pixel_format != cached.info.pixel_format ||
 		    requested.data.size <= cached.info.data.size) {
 			const auto result_id = merged_id ? merged_id : cached_id;

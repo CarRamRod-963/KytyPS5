@@ -18516,6 +18516,52 @@ public:
               "a shallower volume was served by the deeper one or lost its "
               "contents");
 
+      // (h) A request in another format whose data reaches past the cached
+      // image's (narrower and deeper, as Saros binds its volume pool) is not
+      // served by the smaller image: it gets an image of its own, which takes
+      // the cached image's GPU contents through guest memory. The smaller
+      // request of the other format then reuses it, so the two do not
+      // alternate.
+      constexpr uintptr_t pool_base = base + 113 * slice_size;
+      const auto pool_volume = [&](uint32_t width, uint32_t depth,
+                                   vk::Format format) {
+        auto desc = storage_desc;
+        desc.info.data = {pool_base, depth * slice_size};
+        desc.info.extent = {width, 32, depth};
+        desc.info.pixel_format = format;
+        desc.view_info.format = format;
+        desc.info.UpdateSize();
+        return desc;
+      };
+      auto small_other = pool_volume(32, 6, vk::Format::eR32Uint);
+      const auto small_other_id = bind_volume(small_other);
+      paint_slices(small_other_id, 5, 1);
+      const auto small_other_bits = texel(small_other_id, 5);
+      auto large_request = pool_volume(30, 10, storage_desc.info.pixel_format);
+      const auto extents_before_large = ExtentReport::Totals();
+      const auto large_id = bind_volume(large_request);
+      const auto extents_after_large = ExtentReport::Totals();
+      Require(name, "larger request of another format gets its own image",
+              small_other_bits != guest_texel &&
+                  extents_after_large.larger_other_format ==
+                      extents_before_large.larger_other_format + 1 &&
+                  large_id != small_other_id &&
+                  !TextureCacheTestAccess::Contains(texture_cache,
+                                                    small_other_id) &&
+                  texture_cache.GetImage(large_id).backing.extent ==
+                      vk::Extent3D{30, 32, 10} &&
+                  texel(large_id, 5) == small_other_bits &&
+                  texel(large_id, 9) == guest_texel,
+              "a larger request of another format was served by the smaller "
+              "image or lost its GPU contents");
+      auto small_again = pool_volume(32, 6, vk::Format::eR32Uint);
+      const auto extents_before_small = ExtentReport::Totals();
+      Require(name, "smaller request of the other format reuses the image",
+              texture_cache.FindImage(small_again) == large_id &&
+                  ExtentReport::Totals().larger_other_format ==
+                      extents_before_small.larger_other_format,
+              "the smaller request of the other format replaced the image");
+
       RenderExecutorTestAccess::ResetBindings(executor);
       resources.UnmapMemory(base, allocation_size);
       scheduler.Finish();
