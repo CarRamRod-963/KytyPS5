@@ -1050,10 +1050,15 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		// 800x456; read through the 808-wide image the bloom held Inf and the picture turned green
 		// and red for the whole session. The request takes the image over. (A render target only
 		// renders into an area of its backing, so a smaller one keeps reusing the larger image.)
+		// A shallower volume of the same layout is the deeper volume's first slices, and its data
+		// their bytes: a view of the deeper volume would stretch normalized depth coordinates over
+		// slices the request does not have (Saros binds a BC7 volume slot at depths 36, 44 and 52).
+		const bool shallower_volume =
+		    requested.IsVolume() && requested.data.size < cached.info.data.size;
 		if (!merged_id && (binding == BindingType::Texture || binding == BindingType::Storage) &&
 		    requested.type == cached.info.type &&
 		    requested.pixel_format == cached.info.pixel_format &&
-		    requested.data.size == cached.info.data.size &&
+		    (requested.data.size == cached.info.data.size || shallower_volume) &&
 		    requested.resources == cached.info.resources &&
 		    requested.extent != cached.info.extent &&
 		    requested.extent.width <= cached.info.extent.width &&
@@ -1061,6 +1066,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		    requested.extent.depth <= cached.info.extent.depth) {
 			// Bytes buffer writes produced since the cached image's last native write are newer
 			// than the image there: they reach the request through guest memory.
+			if (shallower_volume) {
+				ExtentReport::Add(ExtentReport::Count::OwnImageShallower);
+			}
 			if (cached.BufferWrittenRange().size != 0) {
 				ExtentReport::Add(ExtentReport::Count::OwnImageReplaced);
 				return {ReplaceOverlappedImage(cached_id, merged_id)};

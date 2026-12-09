@@ -94,13 +94,21 @@ private:
 
 // Session counts for the periodic GpuTiming line: lookups served by an image of another extent,
 // and smaller requests of a shared layout given their own image (copied from the larger one, or
-// replaced through guest memory when buffer writes left newer bytes there).
-enum class Count : uint8_t { OtherExtent, OwnImageCopied, OwnImageReplaced, Total };
+// replaced through guest memory when buffer writes left newer bytes there; shallower volumes are
+// counted in either and once more on their own).
+enum class Count : uint8_t {
+	OtherExtent,
+	OwnImageCopied,
+	OwnImageReplaced,
+	OwnImageShallower,
+	Total
+};
 
 struct Counts {
-	uint64_t other_extent       = 0;
-	uint64_t own_image_copied   = 0;
-	uint64_t own_image_replaced = 0;
+	uint64_t other_extent        = 0;
+	uint64_t own_image_copied    = 0;
+	uint64_t own_image_replaced  = 0;
+	uint64_t own_image_shallower = 0;
 };
 
 [[nodiscard]] inline std::array<std::atomic<uint64_t>, static_cast<size_t>(Count::Total)>&
@@ -117,7 +125,8 @@ inline void Add(Count count) noexcept {
 	const auto& slots = CountSlots();
 	return {slots[static_cast<size_t>(Count::OtherExtent)].load(std::memory_order_relaxed),
 	        slots[static_cast<size_t>(Count::OwnImageCopied)].load(std::memory_order_relaxed),
-	        slots[static_cast<size_t>(Count::OwnImageReplaced)].load(std::memory_order_relaxed)};
+	        slots[static_cast<size_t>(Count::OwnImageReplaced)].load(std::memory_order_relaxed),
+	        slots[static_cast<size_t>(Count::OwnImageShallower)].load(std::memory_order_relaxed)};
 }
 
 } // namespace Libs::Graphics::ExtentReport

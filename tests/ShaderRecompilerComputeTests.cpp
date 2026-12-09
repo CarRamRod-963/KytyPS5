@@ -18446,6 +18446,76 @@ public:
                       extents_before_again.other_extent,
               "a lookup of the image's own extent was counted");
 
+      // (f) Bytes a buffer write produced since the wider image's last native
+      // write are newer than the image there: the narrower request does not
+      // copy the image but replaces it through guest memory, which keeps both
+      // the published contents and the later buffer bytes.
+      paint_slices(wide_again_id, 0, 1);
+      constexpr uint64_t plane_written_size = 256;
+      texture_cache.PrepareGpuBufferWrite(
+          plane_base, plane_written_size,
+          TextureCache::BufferWriteExtent::Exact);
+      auto [plane_buffer, plane_offset] =
+          resources.GetBufferCache().ObtainBuffer(plane_base,
+                                                  plane_written_size, true);
+      plane_buffer->Fill(plane_offset, plane_written_size, 0x11111111u);
+      Require(name, "plane buffer write after the native write",
+              texture_cache.GetImage(wide_again_id).BufferWrittenRange().size ==
+                  plane_written_size,
+              "the partial buffer write was not recorded on the plane");
+      const auto plane_texel = [&](ImageId id, int32_t x, int32_t y) {
+        const auto value = ReadCachedTexel(name, context, id, {x, y, 0});
+        return value.empty() ? 0u : value[0];
+      };
+      auto narrow_written = plane(30);
+      const auto extents_before_written = ExtentReport::Totals();
+      const auto narrow_written_id = bind_volume(narrow_written);
+      const auto extents_after_written = ExtentReport::Totals();
+      Require(
+          name, "narrower plane over buffer bytes is replaced",
+          extents_after_written.own_image_replaced ==
+                  extents_before_written.own_image_replaced + 1 &&
+              extents_after_written.own_image_copied ==
+                  extents_before_written.own_image_copied &&
+              narrow_written_id != wide_again_id &&
+              !TextureCacheTestAccess::Contains(texture_cache, wide_again_id) &&
+              texture_cache.GetImage(narrow_written_id).backing.extent ==
+                  vk::Extent3D{30, 32, 1},
+          "a narrower request over newer buffer bytes was not given its "
+          "own image through guest memory");
+      Require(name, "replaced plane keeps buffer bytes and GPU contents",
+              plane_texel(narrow_written_id, 0, 0) == 0x11111111u &&
+                  plane_texel(narrow_written_id, 29, 31) == painted_texel,
+              "the plane replacement lost the later buffer bytes or the "
+              "published contents");
+
+      // (g) A shallower volume with the cached volume's layout holds the
+      // deeper volume's first slices: it takes the volume over by a copy. A
+      // view of the deeper volume would show the shader the larger depth.
+      paint_slices(displaced_over_id, 0, 48);
+      auto shallow = slot_volume(30, 40);
+      const auto extents_before_shallow = ExtentReport::Totals();
+      const auto shallow_id = bind_volume(shallow);
+      const auto extents_after_shallow = ExtentReport::Totals();
+      Require(name, "shallower volume's own image is counted",
+              extents_after_shallow.own_image_copied ==
+                      extents_before_shallow.own_image_copied + 1 &&
+                  extents_after_shallow.own_image_shallower ==
+                      extents_before_shallow.own_image_shallower + 1 &&
+                  extents_after_shallow.other_extent ==
+                      extents_before_shallow.other_extent,
+              "the take-over of a shallower volume was not counted once");
+      Require(name, "shallower volume takes the volume over",
+              shallow_id != displaced_over_id &&
+                  !TextureCacheTestAccess::Contains(texture_cache,
+                                                    displaced_over_id) &&
+                  texture_cache.GetImage(shallow_id).backing.extent ==
+                      vk::Extent3D{30, 32, 40} &&
+                  texture_cache.GetImage(shallow_id).IsGpuModified() &&
+                  texel(shallow_id, 39) == painted_texel,
+              "a shallower volume was served by the deeper one or lost its "
+              "contents");
+
       RenderExecutorTestAccess::ResetBindings(executor);
       resources.UnmapMemory(base, allocation_size);
       scheduler.Finish();
