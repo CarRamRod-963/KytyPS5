@@ -328,6 +328,10 @@ private:
 	[[nodiscard]] static bool HoldsGpuContents(const Image& image);
 	// Frames (collector ticks) since the image was last looked up or bound.
 	[[nodiscard]] uint64_t FramesUnused(const Image& image) const noexcept;
+	// Whether requests that keep alternating between two extents of the image's memory made it
+	// be re-created ExtentReport::ResizeChainLimit times in a row, ExtentReport::ResizeHoldFrames
+	// ago at most: a larger request is then served by the image instead of re-creating it again.
+	[[nodiscard]] bool ResizesHeldBack(const Image& image) const noexcept;
 	// Under memory pressure, frees displaced images oldest first until the pressure mark.
 	void                             ReleaseDisplaced(bool pressured);
 	// Derives the collection marks from the current device memory budget.

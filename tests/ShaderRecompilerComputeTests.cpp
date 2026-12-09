@@ -18562,6 +18562,37 @@ public:
                       extents_before_small.larger_other_format,
               "the smaller request of the other format replaced the image");
 
+      // (i) Requests that alternate between two depths of one volume re-create
+      // it every time; once a chain of ResizeChainLimit re-creations formed,
+      // the deeper request is served by the shallower volume instead (it holds
+      // no slices the deeper request did not write).
+      const auto extents_before_chain = ExtentReport::Totals();
+      ImageId chain_id = shallow_id;
+      bool held = false;
+      for (uint32_t round = 0;
+           round < 2 * ExtentReport::ResizeChainLimit && !held; round++) {
+        auto deep = slot_volume(30, 48);
+        const auto deep_id = bind_volume(deep);
+        held = deep_id == chain_id;
+        if (!held) {
+          auto shallow_again = slot_volume(30, 40);
+          chain_id = bind_volume(shallow_again);
+        }
+      }
+      const auto extents_after_chain = ExtentReport::Totals();
+      Require(name, "alternating depths stop re-creating the volume",
+              held &&
+                  texture_cache.GetImage(chain_id).backing.extent ==
+                      vk::Extent3D{30, 32, 40} &&
+                  extents_after_chain.resize_held_back ==
+                      extents_before_chain.resize_held_back + 1 &&
+                  extents_after_chain.recreated_again -
+                          extents_before_chain.recreated_again ==
+                      ExtentReport::ResizeChainLimit &&
+                  texel(chain_id, 39) == painted_texel,
+              "requests alternating between two depths kept re-creating the "
+              "volume or lost its contents");
+
       RenderExecutorTestAccess::ResetBindings(executor);
       resources.UnmapMemory(base, allocation_size);
       scheduler.Finish();

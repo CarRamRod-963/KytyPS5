@@ -1001,6 +1001,22 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (requested.IsBlock() && !cached.info.IsBlock()) {
 			return {ExpandImage(requested, cached_id)};
 		}
+		// Requests that alternate between a smaller and a larger extent of one layout re-create the
+		// image each time (a smaller request takes it over below, a larger one takes it back). Once
+		// that went on for a chain of re-creations, the smaller image serves the larger request: it
+		// holds no texels the larger request did not write, while serving a smaller request from
+		// the larger image would show it texels past its edge (Saros' bloom chain alternates
+		// between 808 and 800 texels wide for a while; read at 808 it held Inf).
+		if (!merged_id && requested.type == cached.info.type &&
+		    requested.pixel_format == cached.info.pixel_format &&
+		    requested.resources == cached.info.resources &&
+		    requested.extent != cached.info.extent &&
+		    requested.extent.width >= cached.info.extent.width &&
+		    requested.extent.height >= cached.info.extent.height &&
+		    requested.extent.depth >= cached.info.extent.depth && ResizesHeldBack(cached)) {
+			ExtentReport::Add(ExtentReport::Count::ResizeHeldBack);
+			return {cached_id, -1, -1, OverlapResult::Served::Reuse};
+		}
 		// Volume depth is not an array-layer count. A larger depth can retain the
 		// same block-slice layout while requiring a larger native image. Equal resources mean an
 		// equal per-slice layout here, so a request at least as wide and deep contains every texel
@@ -1144,6 +1160,12 @@ bool TextureCache::HoldsGpuContents(const Image& image) {
 	return image.IsGpuModified() && image.SafeToDownload();
 }
 
+bool TextureCache::ResizesHeldBack(const Image& image) const noexcept {
+	return image.resize_chain >= ExtentReport::ResizeChainLimit &&
+	       image.resize_gc_tick != UINT64_MAX &&
+	       m_gc_tick - std::min(m_gc_tick, image.resize_gc_tick) <= ExtentReport::ResizeHoldFrames;
+}
+
 uint64_t TextureCache::FramesUnused(const Image& image) const noexcept {
 	// A lookup (tick_accessed_last) or any bind, render targets included (TouchImage).
 	const auto last_frame = image.touched_tick == UINT64_MAX
@@ -1243,6 +1265,17 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	auto&      source      = m_slot_images[source_id];
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
+	}
+	// Re-creations of the memory within ExtentReport::ResizeChainFrames of the last one continue
+	// its chain.
+	auto&      expanded = m_slot_images[expanded_id];
+	const bool chained =
+	    source.resize_gc_tick != UINT64_MAX &&
+	    m_gc_tick - std::min(m_gc_tick, source.resize_gc_tick) <= ExtentReport::ResizeChainFrames;
+	expanded.resize_chain   = chained ? source.resize_chain + 1 : 1;
+	expanded.resize_gc_tick = m_gc_tick;
+	if (chained) {
+		ExtentReport::Add(ExtentReport::Count::RecreatedAgain);
 	}
 	InitializeImage(expanded_id);
 	if (const auto view = source.info.SubresourceOf(info); view.mip >= 0) {

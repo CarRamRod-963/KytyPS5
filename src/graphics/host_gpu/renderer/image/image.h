@@ -263,6 +263,11 @@ public:
 	bool displaced = false;
 	// In TextureCache::m_displaced_images.
 	bool displaced_listed = false;
+	// TextureCache::ExpandImage: the collector tick (frame) of the last re-creation of this
+	// memory in a chain of re-creations at most ExtentReport::ResizeChainFrames apart, and the
+	// chain's length.
+	uint64_t resize_gc_tick = UINT64_MAX;
+	uint32_t resize_chain   = 0;
 	// TextureCache event sequence numbers: the last native GPU write to the image and the last
 	// time its guest color metadata was read for a clear code. Native rendering leaves the guest
 	// metadata untouched, so a code read before a later native write describes an older surface.
