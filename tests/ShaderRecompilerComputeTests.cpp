@@ -18355,6 +18355,51 @@ public:
                   texel(displaced_over_id, 0) == painted_texel &&
                   texel(displaced_over_id, 47) == guest_texel,
               "a displaced volume's superseded contents were published");
+      // (e) A narrower 2D request with the cached image's layout (its width
+      // lies inside the padded pitch) takes the image over: a view of the
+      // wider image would show the shader the wider extent. A wider request
+      // takes it back. Native contents move by copies both ways.
+      constexpr uintptr_t plane_base = base + 112 * slice_size;
+      const auto plane = [&](uint32_t width) {
+        auto desc = storage_desc;
+        desc.info.type = Prospero::ImageType::kColor2D;
+        desc.info.data = {plane_base, 0};
+        desc.info.extent = {width, 32, 1};
+        desc.info.UpdateSize();
+        desc.view_info.type = vk::ImageViewType::e2D;
+        return desc;
+      };
+      auto wide_plane = plane(32);
+      auto narrow_plane = plane(30);
+      Require(name, "plane layout",
+              wide_plane.info.pitch == narrow_plane.info.pitch &&
+                  wide_plane.info.data.size == narrow_plane.info.data.size &&
+                  wide_plane.info.mip_layout[0].size ==
+                      narrow_plane.info.mip_layout[0].size,
+              "a narrower plane in the padded pitch changed the layout");
+      const auto wide_plane_id = bind_volume(wide_plane);
+      paint_slices(wide_plane_id, 0, 1);
+      const auto narrow_plane_id = bind_volume(narrow_plane);
+      Require(
+          name, "narrower plane takes the image over",
+          narrow_plane_id != wide_plane_id &&
+              !TextureCacheTestAccess::Contains(texture_cache, wide_plane_id) &&
+              texture_cache.GetImage(narrow_plane_id).backing.extent ==
+                  vk::Extent3D{30, 32, 1} &&
+              texture_cache.GetImage(narrow_plane_id).IsGpuModified() &&
+              texel(narrow_plane_id, 0) == painted_texel,
+          "a narrower request was served by the wider image or lost its "
+          "contents");
+      auto wide_again = plane(32);
+      const auto wide_again_id = bind_volume(wide_again);
+      Require(name, "wider plane takes the image back",
+              wide_again_id != narrow_plane_id &&
+                  !TextureCacheTestAccess::Contains(texture_cache,
+                                                    narrow_plane_id) &&
+                  texture_cache.GetImage(wide_again_id).backing.extent ==
+                      vk::Extent3D{32, 32, 1} &&
+                  texel(wide_again_id, 0) == painted_texel,
+              "a wider request did not take the narrower image's contents");
 
       RenderExecutorTestAccess::ResetBindings(executor);
       resources.UnmapMemory(base, allocation_size);

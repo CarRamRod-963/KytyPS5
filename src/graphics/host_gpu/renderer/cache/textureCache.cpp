@@ -1042,6 +1042,30 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		      requested.resources.layers == cached.info.resources.layers))) {
 			return {ExpandImage(requested, cached_id)};
 		}
+		// A smaller texture or storage request with the cached image's layout (its width or height
+		// lies inside the padded pitch): a view of the larger image would give the shader the
+		// larger extent for size queries, normalized coordinates and edge clamping, so texels past
+		// the request's edge, which the title does not write for it, leak in. Saros' first
+		// gameplay frame can bind its bloom chain at 808x456 where every later frame binds it at
+		// 800x456; read through the 808-wide image the bloom held Inf and the picture turned green
+		// and red for the whole session. The request takes the image over. (A render target only
+		// renders into an area of its backing, so a smaller one keeps reusing the larger image.)
+		if (!merged_id && (binding == BindingType::Texture || binding == BindingType::Storage) &&
+		    requested.type == cached.info.type &&
+		    requested.pixel_format == cached.info.pixel_format &&
+		    requested.data.size == cached.info.data.size &&
+		    requested.resources == cached.info.resources &&
+		    requested.extent != cached.info.extent &&
+		    requested.extent.width <= cached.info.extent.width &&
+		    requested.extent.height <= cached.info.extent.height &&
+		    requested.extent.depth <= cached.info.extent.depth) {
+			// Bytes buffer writes produced since the cached image's last native write are newer
+			// than the image there: they reach the request through guest memory.
+			if (cached.BufferWrittenRange().size != 0) {
+				return {ReplaceOverlappedImage(cached_id, merged_id)};
+			}
+			return {ExpandImage(requested, cached_id)};
+		}
 		if (requested.type != cached.info.type) {
 			return {merged_id};
 		}
