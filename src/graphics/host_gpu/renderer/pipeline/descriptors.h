@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DESCRIPTORS_H_
 
 #include "common/assert.h"
+#include "graphics/host_gpu/commandLog.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -101,6 +102,9 @@ struct PreparedBindings {
 	// become stale and need resolving again when bindings are rebound.
 	std::vector<BufferSource>             buffer_sources;
 	std::vector<vk::DescriptorBufferInfo> buffers;
+	// The device address each bound buffer range starts at (0 for a null binding), for the
+	// command log.
+	std::vector<uint64_t>                 buffer_devices;
 	TextureBindings                       images;
 	std::vector<vk::Sampler>              samplers;
 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
@@ -131,6 +135,11 @@ template <typename T>
 
 [[nodiscard]] bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor,
                                                    bool r128 = false);
+// The buffer ranges a stage binds, in resource order (the first CommandLog::ShownRanges kept),
+// for the command log; null bindings are left out.
+[[nodiscard]] CommandLog::CommandRanges
+BoundBufferRanges(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                  const PreparedBindings&                         bindings);
 void ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,
                             const ShaderTextureResource& descriptor, uint64_t size);
 

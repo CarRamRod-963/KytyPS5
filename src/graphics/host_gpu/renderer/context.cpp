@@ -25,9 +25,10 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
 	m_barriers.SetSerializeDispatches(Config::SerializeDispatchesEnabled());
 }
 
-void CommandBuffer::Note(vk::CommandBuffer handle, const CommandLog::Command& command) const {
+void CommandBuffer::Note(vk::CommandBuffer handle, const CommandLog::Command& command,
+                         const CommandLog::CommandRanges* ranges) const {
 	// The buffer is submitted with the tick the scheduler hands out next.
-	const uint64_t sequence = m_command_log.Note(m_master.CurrentTick(), command);
+	const uint64_t sequence = m_command_log.Note(m_master.CurrentTick(), command, ranges);
 	if (m_checkpoints) {
 		handle.setCheckpointNV(reinterpret_cast<const void*>(
 		    static_cast<uintptr_t>(CommandLog::MakeMarker(m_command_log.LogId(), sequence))));
@@ -154,7 +155,8 @@ void CommandBuffer::OrderIndirectReads() const {
 void CommandBuffer::CopyToBuffer(vk::Buffer source, vk::Buffer destination,
                                  std::span<const vk::BufferCopy> regions,
                                  vk::DeviceAddress               source_address,
-                                 vk::DeviceAddress               destination_address) const {
+                                 vk::DeviceAddress               destination_address,
+                                 uint64_t                        destination_guest) const {
 	EXIT_IF(IsInvalid());
 	if (regions.empty()) {
 		return;
@@ -204,6 +206,8 @@ void CommandBuffer::CopyToBuffer(vk::Buffer source, vk::Buffer destination,
 	}
 	m_direct_regions.clear();
 	const auto pieces = m_scatter_pieces.size();
+	uint64_t   low    = UINT64_MAX;
+	uint64_t   high   = 0;
 	for (const auto& region: regions) {
 		constexpr auto Alignment = UploadScatter::Alignment;
 		const auto     body      = region.size / Alignment * Alignment;
@@ -219,19 +223,23 @@ void CommandBuffer::CopyToBuffer(vk::Buffer source, vk::Buffer destination,
 		    std::min(m_scatter_first_offset, static_cast<uint32_t>(region.srcOffset));
 		m_scatter_end_offset =
 		    std::max(m_scatter_end_offset, static_cast<uint32_t>(region.srcOffset + body));
+		m_scatter_bytes += body;
+		low  = std::min<uint64_t>(low, region.dstOffset);
+		high = std::max<uint64_t>(high, region.dstOffset + body);
 		if (body != region.size) {
 			m_direct_regions.emplace_back(region.srcOffset + body, region.dstOffset + body,
 			                              region.size - body);
 		}
 	}
 	if (m_scatter_pieces.size() != pieces) {
-		if (!m_scatter_destinations.empty() &&
-		    m_scatter_destinations.back().buffer == destination) {
-			m_scatter_destinations.back().end = m_scatter_pieces.size();
-		} else {
+		if (m_scatter_destinations.empty() || m_scatter_destinations.back().buffer != destination) {
 			m_scatter_destinations.push_back(
-			    {destination, destination_address, m_scatter_pieces.size()});
+			    {destination, destination_address, m_scatter_pieces.size(), destination_guest});
 		}
+		auto& last = m_scatter_destinations.back();
+		last.end   = m_scatter_pieces.size();
+		last.low   = std::min(last.low, low);
+		last.high  = std::max(last.high, high);
 	}
 	if (!m_direct_regions.empty()) {
 		m_buffer.copyBuffer(source, destination, static_cast<uint32_t>(m_direct_regions.size()),
@@ -250,15 +258,40 @@ void CommandBuffer::RecordScatter() const {
 	}
 	auto&      scatter = m_context.GetUploadScatter();
 	const auto tables  = scatter.Reserve(m_scatter_pieces.size());
-	Note(m_buffer, {.kind    = tables.mapped != nullptr ? CommandLog::Kind::Scatter
-	                                                    : CommandLog::Kind::UploadCopies,
-	                .x       = m_scatter_first_offset,
-	                .y       = m_scatter_end_offset,
-	                .z       = static_cast<uint32_t>(m_scatter_pieces.size()),
-	                .address = m_scatter_source_address,
-	                .table   = tables.address});
+	// The buffers the pieces write (the first ones kept) and the guest span of all of them.
+	CommandLog::CommandRanges destinations;
+	uint64_t                  guest_low  = UINT64_MAX;
+	uint64_t                  guest_high = 0;
+	for (const auto& destination: m_scatter_destinations) {
+		if (destination.low >= destination.high) {
+			continue;
+		}
+		const uint64_t size = destination.high - destination.low;
+		destinations.Add({.guest = destination.guest != 0 ? destination.guest + destination.low : 0,
+		                  .device  = destination.address + destination.low,
+		                  .size    = size,
+		                  .written = true});
+		if (destination.guest != 0) {
+			guest_low  = std::min(guest_low, destination.guest + destination.low);
+			guest_high = std::max(guest_high, destination.guest + destination.high);
+		}
+	}
+	const auto pieces = static_cast<uint32_t>(m_scatter_pieces.size());
+	Note(m_buffer,
+	     {.kind =
+	          tables.mapped != nullptr ? CommandLog::Kind::Scatter : CommandLog::Kind::UploadCopies,
+	      .shader0 = guest_high != 0 ? guest_low : 0,
+	      .shader1 = guest_high,
+	      .x       = m_scatter_first_offset,
+	      .y       = m_scatter_end_offset,
+	      .z       = pieces,
+	      .address = m_scatter_source_address,
+	      .table   = tables.address},
+	     &destinations);
+	CommandLog::UploadScatters().Note(pieces, m_scatter_bytes);
 	m_scatter_first_offset = UINT32_MAX;
 	m_scatter_end_offset   = 0;
+	m_scatter_bytes        = 0;
 	if (tables.mapped != nullptr) {
 		scatter.Record(m_buffer, m_scatter_source_address, m_scatter_pieces, tables);
 		if (m_compute_pipeline) {

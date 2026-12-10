@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "graphics/host_gpu/commandLog.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
@@ -347,6 +348,8 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			    extents.larger_other_format, ExtentReport::ResizeChainFrames,
 			    extents.recreated_again, extents.resize_held_back);
 			line += extent_counts;
+			// Every scheduler's upload scatters since the last line, and the largest one.
+			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());
 		}
 		LOGF("%s\n", line.c_str());
 		m_log_window = {};

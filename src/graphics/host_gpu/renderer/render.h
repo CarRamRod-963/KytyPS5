@@ -175,7 +175,8 @@ public:
 	// returned) in the scheduler's command log, which names the work of a submission the GPU did
 	// not finish when the device is lost. With diagnostic checkpoints, also records a checkpoint
 	// marker before it. O(1): a few stores.
-	void Note(vk::CommandBuffer handle, const CommandLog::Command& command) const;
+	void Note(vk::CommandBuffer handle, const CommandLog::Command& command,
+	          const CommandLog::CommandRanges* ranges = nullptr) const;
 	// Notes an emulator pass recorded next; `name` must have static storage duration.
 	void NoteInternal(vk::CommandBuffer handle, const char* name) const {
 		Note(handle, {.kind = CommandLog::Kind::Internal, .name = name});
@@ -203,9 +204,12 @@ public:
 	// be memory no recorded command writes, such as a staging buffer. With the device addresses
 	// of both buffers, the copies of a run from one source are recorded together as an
 	// UploadScatter dispatch when the run ends, instead of one copy command each.
+	// `destination_guest` (0 when unknown) is the guest address of the destination buffer's
+	// first byte, for the command log.
 	void CopyToBuffer(vk::Buffer source, vk::Buffer destination,
 	                  std::span<const vk::BufferCopy> regions, vk::DeviceAddress source_address = 0,
-	                  vk::DeviceAddress destination_address = 0) const;
+	                  vk::DeviceAddress destination_address = 0,
+	                  uint64_t          destination_guest   = 0) const;
 	// Batches the copies CopyToBuffer records until the guard is destroyed. The barrier after the
 	// copies is deferred to the next command recorded through Handle(), DispatchHandle(),
 	// BarrierHandle() and the like, or to the end of the batch: code inside a batch must not
@@ -279,11 +283,15 @@ private:
 	mutable uint32_t                           m_copy_batches = 0;
 	// Copies of the current run from m_scatter_source, recorded by RecordScatter(): their pieces,
 	// and the destination buffers in order with the end of their pieces (for copy commands when
-	// the pieces do not fit in the ring).
+	// the pieces do not fit in the ring) and, for the command log, the guest address of the
+	// buffer and the offsets its pieces write.
 	struct ScatterDestination {
 		vk::Buffer        buffer;
 		vk::DeviceAddress address = 0;
 		size_t            end     = 0;
+		uint64_t          guest   = 0;
+		uint64_t          low     = UINT64_MAX;
+		uint64_t          high    = 0;
 	};
 	mutable std::vector<UploadScatter::Piece> m_scatter_pieces;
 	mutable std::vector<ScatterDestination>   m_scatter_destinations;
@@ -292,6 +300,7 @@ private:
 	// The source offsets those pieces copy, for the command log.
 	mutable uint32_t m_scatter_first_offset = UINT32_MAX;
 	mutable uint32_t m_scatter_end_offset   = 0;
+	mutable uint64_t m_scatter_bytes        = 0;
 	// Regions of a CopyToBuffer call recorded as a copy command.
 	mutable std::vector<vk::BufferCopy> m_direct_regions;
 	HW::Context*        m_registers   = nullptr;

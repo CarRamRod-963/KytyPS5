@@ -111,8 +111,10 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
-                    const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
-	buffer_offset = 0;
+                    const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
+                    uint64_t& device_address) {
+	buffer_offset  = 0;
+	device_address = 0;
 
 	const auto& [address, size, id] = source;
 	if (address == 0 || size == 0) {
@@ -133,12 +135,33 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	if (adjustment >= 256 || size > max_range - adjustment) {
 		EXIT("storage buffer offset adjustment is unsupported\n");
 	}
-	buffer_offset = static_cast<uint32_t>(adjustment);
+	buffer_offset  = static_cast<uint32_t>(adjustment);
+	device_address = buffer->BufferDeviceAddress() + offset;
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
 	if (resource.written) {
 		context.GetTextureCache().InvalidateMemoryFromGPU(address, size);
 	}
 	return result;
+}
+
+CommandLog::CommandRanges BoundBufferRanges(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                            const PreparedBindings& bindings) {
+	CommandLog::CommandRanges ranges;
+	for (const auto& resource: program.info.buffers) {
+		const auto index = resource.descriptor_index;
+		if (index >= bindings.buffer_sources.size() || index >= bindings.buffer_devices.size()) {
+			continue;
+		}
+		const auto& source = bindings.buffer_sources[index];
+		if (source.address == 0 || source.size == 0) {
+			continue;
+		}
+		ranges.Add({.guest   = source.address,
+		            .device  = bindings.buffer_devices[index],
+		            .size    = source.size,
+		            .written = resource.written || resource.atomic});
+	}
+	return ranges;
 }
 
 // Reserved and unsupported T# fields must be zero; perf_mod only scales sampler state and the
@@ -1185,6 +1208,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& layout   = program.bindings;
 
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
+	prepared.buffer_devices.resize(prepared.buffers.size());
 	// The uploads of the stage's buffers share their barriers.
 	const auto batch = m_context.GetCommandScheduler().Current().BatchCopies();
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
@@ -1198,8 +1222,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
 		uint32_t buffer_offset = 0;
-		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              resource, buffer_offset);
+		prepared.buffers[index] =
+		    NativeStorageBuffer(m_context, prepared.buffer_sources[index], resource, buffer_offset,
+		                        prepared.buffer_devices[index]);
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =

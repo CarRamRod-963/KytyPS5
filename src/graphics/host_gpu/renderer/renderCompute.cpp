@@ -590,7 +590,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	                           .y       = thread_group_y,
 	                           .z       = thread_group_z};
 	NoteBindless(noted);
-	buffer.Note(vk_buffer, noted);
+	const auto bound = BoundBufferRanges(program, bindings);
+	buffer.Note(vk_buffer, noted, &bound);
 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
@@ -684,7 +685,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	                           .y       = static_cast<uint32_t>(args_addr >> 32u),
 	                           .address = args_buffer->BufferDeviceAddress() + args_offset};
 	NoteBindless(noted);
-	buffer.Note(vk_buffer, noted);
+	const auto bound = BoundBufferRanges(program, bindings);
+	buffer.Note(vk_buffer, noted, &bound);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	// The guest clears color metadata with compute; the texture cache reads the clear code

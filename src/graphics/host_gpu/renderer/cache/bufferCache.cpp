@@ -1600,7 +1600,7 @@ void BufferCache::RecordUpload(Buffer& buffer, vk::Buffer source,
 	if (source == m_staging_buffer.Handle()) {
 		m_scheduler.Current().CopyToBuffer(source, buffer.Handle(), copies,
 		                                   m_staging_buffer.BufferDeviceAddress(),
-		                                   buffer.BufferDeviceAddress());
+		                                   buffer.BufferDeviceAddress(), buffer.CpuAddress());
 	} else {
 		m_scheduler.Current().CopyToBuffer(source, buffer.Handle(), copies);
 	}

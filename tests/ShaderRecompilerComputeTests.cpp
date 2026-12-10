@@ -8085,6 +8085,8 @@ public:
     GpuBuffer destination(context.GetGraphics(), scheduler,
                           MemoryUsage::DeviceLocal, 0, flags, 64 * 1024);
     const uint64_t scatter_before = log.Count();
+    constexpr uint64_t destination_guest = 0x7000000000ull;
+    (void)CmdLog::UploadScatters().Take();
     {
       auto &command = scheduler.Current();
       const auto batch = command.BatchCopies();
@@ -8093,7 +8095,17 @@ public:
           vk::BufferCopy{0x1000, 0x8000, 0x1004}};
       command.CopyToBuffer(source.Handle(), destination.Handle(), regions,
                            source.BufferDeviceAddress(),
-                           destination.BufferDeviceAddress());
+                           destination.BufferDeviceAddress(),
+                           destination_guest);
+      // A later copy into the same buffer past the first ones (not
+      // overlapping them, so the run goes on) widens its destination range
+      // upwards and keeps its lower start.
+      const std::array<vk::BufferCopy, 1> past{
+          vk::BufferCopy{0x5000, 0x9100, 0x40}};
+      command.CopyToBuffer(source.Handle(), destination.Handle(), past,
+                           source.BufferDeviceAddress(),
+                           destination.BufferDeviceAddress(),
+                           destination_guest);
     }
     CmdLog::Entry scatter{};
     Require(name, "scatter noted",
@@ -8103,15 +8115,70 @@ public:
     Require(name, "scatter facts",
             scatter.command.kind == CmdLog::Kind::Scatter &&
                 scatter.command.address == source.BufferDeviceAddress() &&
-                scatter.command.x == 0x1000 && scatter.command.y == 0x5000 &&
-                scatter.command.z == 4 && scatter.command.table != 0 &&
+                scatter.command.x == 0x1000 && scatter.command.y == 0x5040 &&
+                scatter.command.z == 5 && scatter.command.table != 0 &&
                 scatter.command.table % 256 == 0,
             "the scatter's source, offsets, pieces or table differ");
     Require(name, "scatter report",
             CmdLog::Describe(scatter.command)
-                    .find(" offsets 0x1000-0x5000 pieces 4 table 0x") !=
+                    .find(" offsets 0x1000-0x5040 pieces 5 table 0x") !=
                 std::string::npos,
             "the report does not describe the scatter");
+    // The buffers it writes, with guest and device addresses, for comparing
+    // them with the buffers of the lost submission's dispatches.
+    CmdLog::CommandRanges written{};
+    Require(name, "scatter destinations",
+            log.ReadRanges(scatter_before + 1, written) && written.total == 1 &&
+                written.count == 1 &&
+                written.ranges[0].guest == destination_guest + 0x100 &&
+                written.ranges[0].device ==
+                    destination.BufferDeviceAddress() + 0x100 &&
+                written.ranges[0].size == 0x9140 - 0x100 &&
+                written.ranges[0].written &&
+                scatter.command.shader0 == destination_guest + 0x100 &&
+                scatter.command.shader1 == destination_guest + 0x9140,
+            "the scatter's destination buffer range differs");
+    // The renderer's periodic line reports the largest scatter.
+    const auto uploads = CmdLog::UploadScatters().Take();
+    Require(name, "largest scatter",
+            uploads.scatters == 1 && uploads.pieces == 5 &&
+                uploads.bytes == 0x3044 && uploads.largest_pieces == 5 &&
+                uploads.largest_bytes == 13 * 1024,
+            "the upload scatter statistics differ");
+    // A dispatch notes the buffers it binds: null bindings and resources
+    // without a descriptor are left out, writes and atomics are marked.
+    {
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      PreparedBindings bindings;
+      const auto add = [&](uint32_t index, bool written, bool atomic) {
+        ShaderRecompiler::IR::BufferResource resource{};
+        resource.descriptor_index = index;
+        resource.written = written;
+        resource.atomic = atomic;
+        program.info.buffers.push_back(resource);
+      };
+      add(0, false, false);
+      add(UINT32_MAX, true, false);
+      add(1, false, false); // null binding
+      add(2, true, false);
+      add(3, false, true);
+      bindings.buffer_sources = {{0x1000, 0x40, {}},
+                                 {0, 0, {}},
+                                 {0x3000, 0x80, {}},
+                                 {0x4000, 0x10, {}}};
+      bindings.buffer_devices = {0x91000, 0, 0x93000, 0x94000};
+      const auto bound = ::Libs::Graphics::BoundBufferRanges(program, bindings);
+      Require(name, "bound buffer ranges",
+              bound.total == 3 && bound.count == 3 &&
+                  bound.ranges[0].guest == 0x1000 &&
+                  bound.ranges[0].device == 0x91000 &&
+                  bound.ranges[0].size == 0x40 && !bound.ranges[0].written &&
+                  bound.ranges[1].guest == 0x3000 &&
+                  bound.ranges[1].device == 0x93000 &&
+                  bound.ranges[1].written && bound.ranges[2].guest == 0x4000 &&
+                  bound.ranges[2].written,
+              "the dispatch's bound buffer ranges differ");
+    }
     scheduler.Finish();
 
     // The bindless table counts its slot writes for the loss report.

@@ -117,11 +117,108 @@ private:
 	std::bitset<BindlessSlotBound> m_written;
 };
 
+// A buffer range of a command: one a dispatch binds, or one an upload writes. Guest and device
+// address of its first byte; the size is kept up to UINT32_MAX.
+struct BufferRange {
+	uint64_t guest   = 0;
+	uint64_t device  = 0;
+	uint64_t size    = 0;
+	bool     written = false;
+};
+
+// At most this many ranges are kept per command; `total` counts all of them.
+inline constexpr size_t ShownRanges = 5;
+static_assert(ShownRanges <= 8); // a byte of written flags
+
+struct CommandRanges {
+	uint32_t                             total = 0;
+	uint32_t                             count = 0; // held in `ranges`: the first ones
+	std::array<BufferRange, ShownRanges> ranges {};
+
+	void Add(const BufferRange& range) noexcept {
+		if (count < ShownRanges) {
+			ranges[count++] = range;
+		}
+		total++;
+	}
+};
+
+// Whether [a, a + a_size) and [b, b + b_size) share a byte; empty ranges share none.
+inline bool Overlaps(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) {
+	return a_size != 0 && b_size != 0 && a < b + b_size && b < a + a_size;
+}
+
+inline bool Overlaps(const BufferRange& a, const BufferRange& b) {
+	return (a.guest != 0 && b.guest != 0 && Overlaps(a.guest, a.size, b.guest, b.size)) ||
+	       (a.device != 0 && b.device != 0 && Overlaps(a.device, a.size, b.device, b.size));
+}
+
+// Upload scatters recorded by every scheduler since the last Take(): how many, their pieces and
+// bytes, and the largest one by pieces. Any thread may note; O(1) per scatter.
+class UploadScatterStats {
+public:
+	struct Window {
+		uint64_t scatters       = 0;
+		uint64_t pieces         = 0;
+		uint64_t bytes          = 0;
+		uint32_t largest_pieces = 0;
+		uint64_t largest_bytes  = 0; // kept in KiB, rounded up
+	};
+
+	void Note(uint32_t pieces, uint64_t bytes) noexcept {
+		m_scatters.fetch_add(1, std::memory_order_relaxed);
+		m_pieces.fetch_add(pieces, std::memory_order_relaxed);
+		m_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		const uint64_t kib  = std::min<uint64_t>((bytes + 1023u) / 1024u, UINT32_MAX);
+		const uint64_t word = (uint64_t {pieces} << 32u) | kib;
+		uint64_t       seen = m_largest.load(std::memory_order_relaxed);
+		while (word > seen &&
+		       !m_largest.compare_exchange_weak(seen, word, std::memory_order_relaxed)) {
+		}
+	}
+
+	// The counts since the previous call; starts the next window.
+	Window Take() noexcept {
+		Window     window;
+		const auto largest    = m_largest.exchange(0, std::memory_order_relaxed);
+		window.scatters       = m_scatters.exchange(0, std::memory_order_relaxed);
+		window.pieces         = m_pieces.exchange(0, std::memory_order_relaxed);
+		window.bytes          = m_bytes.exchange(0, std::memory_order_relaxed);
+		window.largest_pieces = static_cast<uint32_t>(largest >> 32u);
+		window.largest_bytes  = (largest & UINT32_MAX) * 1024u;
+		return window;
+	}
+
+private:
+	std::atomic<uint64_t> m_scatters {0};
+	std::atomic<uint64_t> m_pieces {0};
+	std::atomic<uint64_t> m_bytes {0};
+	std::atomic<uint64_t> m_largest {0}; // pieces << 32 | KiB
+};
+
+// ", upload scatters 12 (3,456 pieces, 1.2 MiB), largest 900 pieces (0.4 MiB)" for a log line.
+inline std::string FormatUploadScatters(const UploadScatterStats::Window& window) {
+	char line[160];
+	std::snprintf(line, sizeof(line),
+	              ", upload scatters %" PRIu64 " (%" PRIu64 " pieces, %.1f MiB), largest %u "
+	              "pieces (%.1f MiB)",
+	              window.scatters, window.pieces, static_cast<double>(window.bytes) / 1048576.0,
+	              window.largest_pieces, static_cast<double>(window.largest_bytes) / 1048576.0);
+	return line;
+}
+
+// The process-wide upload scatter counts (the renderer's GpuTiming line takes them).
+inline UploadScatterStats& UploadScatters() noexcept {
+	static UploadScatterStats stats;
+	return stats;
+}
+
 struct Command {
 	Kind    kind  = Kind::None;
 	uint8_t flags = 0;
 	// Shader hashes: the compute shader, or the last vertex-pipeline stage (VS, ES/GS or mesh)
-	// and the pixel shader; 0 for none.
+	// and the pixel shader; 0 for none. Kind::Scatter, Kind::UploadCopies: the lowest guest
+	// address the pieces write and the end of the highest (0 when unknown).
 	uint64_t shader0 = 0;
 	uint64_t shader1 = 0;
 	// Kind::Scatter, Kind::UploadCopies: x, y = the first and the end source offset copied;
@@ -169,17 +266,23 @@ public:
 	// `capacity` is rounded up to a power of two.
 	explicit Ring(uint32_t log_id, uint32_t capacity)
 	    : m_log_id(log_id), m_mask(std::bit_ceil(std::max(capacity, 2u)) - 1u),
-	      m_slots(std::make_unique<Slot[]>(size_t {m_mask} + 1u)) {}
+	      m_slots(std::make_unique<Slot[]>(size_t {m_mask} + 1u)),
+	      m_range_slots(std::make_unique<RangeSlot[]>(size_t {m_mask} + 1u)) {}
 
 	[[nodiscard]] uint32_t LogId() const noexcept { return m_log_id; }
 	[[nodiscard]] uint32_t Capacity() const noexcept { return m_mask + 1u; }
 	// Commands noted so far: the sequence number of the newest one.
 	[[nodiscard]] uint64_t Count() const noexcept { return m_next.load(std::memory_order_acquire); }
 
-	// Notes a command recorded into submission `tick`; returns its sequence number. Commands of
-	// one writer are noted in recording order, so their ticks never decrease.
-	uint64_t Note(uint64_t tick, const Command& command) noexcept {
+	// Notes a command recorded into submission `tick`, with the buffer ranges it binds or writes
+	// when given; returns its sequence number. Commands of one writer are noted in recording
+	// order, so their ticks never decrease.
+	uint64_t Note(uint64_t tick, const Command& command,
+	              const CommandRanges* ranges = nullptr) noexcept {
 		const uint64_t sequence = m_next.fetch_add(1, std::memory_order_relaxed) + 1u;
+		if (ranges != nullptr) {
+			NoteRanges(sequence, *ranges);
+		}
 		Slot&          slot     = m_slots[sequence & m_mask];
 		slot.sequence.store(0, std::memory_order_relaxed);
 		std::atomic_thread_fence(std::memory_order_release);
@@ -231,7 +334,76 @@ public:
 		return true;
 	}
 
+	// The buffer ranges noted with the command of this sequence number, or false when it had none
+	// or they were overwritten or are being rewritten.
+	bool ReadRanges(uint64_t sequence, CommandRanges& out) const noexcept {
+		if (sequence == 0) {
+			return false;
+		}
+		// A later command without ranges leaves the range slot as it was: the command slot tells
+		// whether the command is still held.
+		const RangeSlot& slot    = m_range_slots[sequence & m_mask];
+		const Slot&      command = m_slots[sequence & m_mask];
+		if (slot.sequence.load(std::memory_order_acquire) != sequence ||
+		    command.sequence.load(std::memory_order_acquire) != sequence) {
+			return false;
+		}
+		CommandRanges                        ranges;
+		const uint64_t                       meta = slot.meta.load(std::memory_order_relaxed);
+		std::array<uint64_t, ShownRanges>    guest {};
+		std::array<uint64_t, ShownRanges>    device {};
+		std::array<uint64_t, RangeSizeWords> sizes {};
+		for (size_t i = 0; i < ShownRanges; i++) {
+			guest[i]  = slot.guest[i].load(std::memory_order_relaxed);
+			device[i] = slot.device[i].load(std::memory_order_relaxed);
+		}
+		for (size_t i = 0; i < RangeSizeWords; i++) {
+			sizes[i] = slot.sizes[i].load(std::memory_order_relaxed);
+		}
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (slot.sequence.load(std::memory_order_relaxed) != sequence ||
+		    command.sequence.load(std::memory_order_relaxed) != sequence) {
+			return false;
+		}
+		ranges.total = static_cast<uint32_t>(meta);
+		ranges.count =
+		    std::min<uint32_t>(static_cast<uint32_t>((meta >> 32u) & 0xffu), ShownRanges);
+		for (uint32_t i = 0; i < ranges.count; i++) {
+			auto& range   = ranges.ranges[i];
+			range.guest   = guest[i];
+			range.device  = device[i];
+			range.size    = static_cast<uint32_t>(sizes[i / 2u] >> (32u * (i % 2u)));
+			range.written = ((meta >> (40u + i)) & 1u) != 0;
+		}
+		out = ranges;
+		return true;
+	}
+
 private:
+	static constexpr size_t RangeSizeWords = (ShownRanges + 1u) / 2u;
+
+	void NoteRanges(uint64_t sequence, const CommandRanges& ranges) noexcept {
+		RangeSlot& slot = m_range_slots[sequence & m_mask];
+		slot.sequence.store(0, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		const uint32_t                       count = std::min<uint32_t>(ranges.count, ShownRanges);
+		uint64_t                             written = 0;
+		std::array<uint64_t, RangeSizeWords> sizes {};
+		for (uint32_t i = 0; i < count; i++) {
+			const auto& range = ranges.ranges[i];
+			slot.guest[i].store(range.guest, std::memory_order_relaxed);
+			slot.device[i].store(range.device, std::memory_order_relaxed);
+			sizes[i / 2u] |= std::min<uint64_t>(range.size, UINT32_MAX) << (32u * (i % 2u));
+			written |= uint64_t {range.written ? 1u : 0u} << i;
+		}
+		for (size_t i = 0; i < RangeSizeWords; i++) {
+			slot.sizes[i].store(sizes[i], std::memory_order_relaxed);
+		}
+		slot.meta.store(uint64_t {ranges.total} | (uint64_t {count} << 32u) | (written << 40u),
+		                std::memory_order_relaxed);
+		slot.sequence.store(sequence, std::memory_order_release);
+	}
+
 	// One slot word holds the field that matters for the kind: a pass name, a scatter's table
 	// address or the bindless slot counters. That keeps a slot in one cache line.
 	static uint64_t PackWord(const Command& command) noexcept {
@@ -271,10 +443,21 @@ private:
 	};
 	static_assert(sizeof(Slot) == 64);
 
+	// The buffer ranges of a command, at the command's index; valid while `sequence` matches it.
+	struct alignas(64) RangeSlot {
+		std::atomic<uint64_t>                             sequence {0};
+		std::atomic<uint64_t>                             meta {0}; // total, count, written
+		std::array<std::atomic<uint64_t>, ShownRanges>    guest {};
+		std::array<std::atomic<uint64_t>, ShownRanges>    device {};
+		std::array<std::atomic<uint64_t>, RangeSizeWords> sizes {};
+	};
+	static_assert(sizeof(RangeSlot) == 128);
+
 	uint32_t                m_log_id;
 	uint32_t                m_mask;
-	std::unique_ptr<Slot[]> m_slots;
-	std::atomic<uint64_t>   m_next {0};
+	std::unique_ptr<Slot[]>      m_slots;
+	std::unique_ptr<RangeSlot[]> m_range_slots;
+	std::atomic<uint64_t>        m_next {0};
 };
 
 // At most this many commands of the lost submission are written from its start, and as many
@@ -353,6 +536,11 @@ inline std::string Describe(const Command&                         c,
 		default: std::snprintf(line, sizeof(line), "unknown command"); break;
 	}
 	std::string out = line;
+	if ((c.kind == Kind::Scatter || c.kind == Kind::UploadCopies) && c.shader1 != 0) {
+		std::snprintf(line, sizeof(line), " to guest 0x%" PRIx64 "-0x%" PRIx64, c.shader0,
+		              c.shader1);
+		out += line;
+	}
 	if ((c.flags & FlagBindless) != 0) {
 		std::snprintf(line, sizeof(line),
 		              " bindless (slot writes %" PRIu64 ", highest slot %u, reuses %" PRIu64,
@@ -370,6 +558,160 @@ inline std::string Describe(const Command&                         c,
 	}
 	if ((c.flags & FlagAsyncCompute) != 0) {
 		out += " (compute queue)";
+	}
+	return out;
+}
+
+// " buffers: 7 bound; 0 guest 0x..-0x.. device 0x..-0x.. written; 1 ..." for a command's line
+// of ranges (`what`: "bound" for a dispatch, "destination buffer(s)" for an upload).
+inline std::string DescribeRanges(const CommandRanges& ranges, const char* what) {
+	char line[160];
+	std::snprintf(line, sizeof(line), "%u %s", ranges.total, what);
+	std::string out = line;
+	for (uint32_t i = 0; i < ranges.count; i++) {
+		const auto& r = ranges.ranges[i];
+		std::snprintf(line, sizeof(line),
+		              "; %u guest 0x%" PRIx64 "-0x%" PRIx64 " device 0x%" PRIx64 "-0x%" PRIx64 "%s",
+		              i, r.guest, r.guest + r.size, r.device, r.device + r.size,
+		              r.written ? " written" : "");
+		out += line;
+	}
+	if (ranges.total > ranges.count) {
+		std::snprintf(line, sizeof(line), "; %u more not kept", ranges.total - ranges.count);
+		out += line;
+	}
+	return out;
+}
+
+inline bool IsUpload(Kind kind) {
+	return kind == Kind::Scatter || kind == Kind::UploadCopies;
+}
+
+// At most this many uploads of the lost submission are compared with its dispatches' buffers,
+// and at most this many overlaps are named per dispatch.
+inline constexpr size_t ComparedUploads = 64;
+inline constexpr size_t NamedOverlaps   = 8;
+
+// Lines that say, for each dispatch of the lost submission [first, last] whose bound buffers
+// were noted, which of them overlap a buffer an upload of the same submission writes, and
+// whether that upload was recorded before or after the dispatch. An upload whose destination
+// buffers were not all kept is compared by its guest span as a whole.
+inline std::string FormatUploadOverlaps(const Ring& ring, const std::string& prefix, uint64_t first,
+                                        uint64_t last) {
+	struct Upload {
+		uint64_t      index = 0;
+		BufferRange   span;
+		CommandRanges ranges;
+	};
+	std::array<Upload, ComparedUploads> uploads {};
+	size_t                              upload_count = 0;
+	uint64_t                            more_uploads = 0;
+	Entry                               entry;
+	for (uint64_t sequence = first; first != 0 && sequence <= last; sequence++) {
+		if (!ring.Read(sequence, entry) || !IsUpload(entry.command.kind)) {
+			continue;
+		}
+		if (upload_count == uploads.size()) {
+			more_uploads++;
+			continue;
+		}
+		auto& upload = uploads[upload_count++];
+		upload.index = sequence - first;
+		upload.span  = {entry.command.shader0, 0,
+		                entry.command.shader1 > entry.command.shader0
+		                    ? entry.command.shader1 - entry.command.shader0
+		                    : 0};
+		if (!ring.ReadRanges(sequence, upload.ranges)) {
+			upload.ranges = {};
+		}
+	}
+	std::string out;
+	char        line[256];
+	if (upload_count == 0) {
+		return out;
+	}
+	uint64_t dispatches = 0;
+	for (uint64_t sequence = first; sequence <= last; sequence++) {
+		CommandRanges bound;
+		if (!ring.Read(sequence, entry) || !IsDispatch(entry.command.kind) ||
+		    !ring.ReadRanges(sequence, bound)) {
+			continue;
+		}
+		if (dispatches++ == ShownCommands) {
+			out += prefix + " overlap: further dispatches not shown\n";
+		}
+		if (dispatches > ShownCommands) {
+			continue;
+		}
+		const uint64_t index = sequence - first;
+		std::snprintf(line, sizeof(line), "%s overlap: command %" PRIu64 " CS %016" PRIx64 ":",
+		              prefix.c_str(), index, entry.command.shader0);
+		std::string text  = line;
+		size_t      named = 0;
+		uint64_t    extra = 0;
+		for (uint32_t b = 0; b < bound.count; b++) {
+			const auto& range = bound.ranges[b];
+			for (size_t u = 0; u < upload_count; u++) {
+				const auto& upload = uploads[u];
+				int         target = -1; // a kept destination buffer, or -2: the whole span
+				for (uint32_t d = 0; d < upload.ranges.count && target == -1; d++) {
+					if (Overlaps(range, upload.ranges.ranges[d])) {
+						target = static_cast<int>(d);
+					}
+				}
+				if (target == -1 && upload.ranges.total > upload.ranges.count &&
+				    Overlaps(range.guest, range.size, upload.span.guest, upload.span.size)) {
+					target = -2;
+				}
+				if (target == -1) {
+					continue;
+				}
+				if (named == NamedOverlaps) {
+					extra++;
+					continue;
+				}
+				char item[96];
+				if (target >= 0) {
+					std::snprintf(item, sizeof(item),
+					              "%s buffer %u in upload command %" PRIu64
+					              " destination %d (%s it)",
+					              named == 0 ? "" : ";", b, upload.index, target,
+					              upload.index < index ? "before" : "after");
+				} else {
+					std::snprintf(item, sizeof(item),
+					              "%s buffer %u in the guest span of upload command %" PRIu64
+					              " (%s it)",
+					              named == 0 ? "" : ";", b, upload.index,
+					              upload.index < index ? "before" : "after");
+				}
+				text += item;
+				named++;
+			}
+		}
+		if (named == 0) {
+			std::snprintf(line, sizeof(line),
+			              " no bound buffer overlaps an upload of this submission (%u of %u bound "
+			              "buffers kept, %zu upload(s) compared)",
+			              bound.count, bound.total, upload_count);
+			text += line;
+		} else {
+			if (extra != 0) {
+				std::snprintf(line, sizeof(line), "; %" PRIu64 " more", extra);
+				text += line;
+			}
+			if (bound.total > bound.count) {
+				std::snprintf(line, sizeof(line), " (%u of %u bound buffers kept)", bound.count,
+				              bound.total);
+				text += line;
+			}
+		}
+		out += text + '\n';
+	}
+	if (more_uploads != 0) {
+		std::snprintf(line, sizeof(line),
+		              "%s overlap: %" PRIu64 " later upload(s) of the submission not compared\n",
+		              prefix.c_str(), more_uploads);
+		out += line;
 	}
 	return out;
 }
@@ -512,6 +854,15 @@ inline std::string Format(const Ring& ring, std::string_view log_name, uint64_t 
 			out += line;
 			out += Describe(entry.command, bindless_now);
 			out += '\n';
+			CommandRanges ranges;
+			if (ring.ReadRanges(sequence, ranges)) {
+				std::snprintf(line, sizeof(line),
+				              "%s command %" PRIu64 " buffers: ", prefix.c_str(), index);
+				out += line;
+				out += DescribeRanges(ranges, IsUpload(entry.command.kind) ? "destination buffer(s)"
+				                                                           : "bound");
+				out += '\n';
+			}
 		} else if (index == ShownCommands) {
 			std::snprintf(line, sizeof(line), "%s commands not shown: %" PRIu64 "\n",
 			              prefix.c_str(), count - 2u * ShownCommands);
@@ -550,6 +901,9 @@ inline std::string Format(const Ring& ring, std::string_view log_name, uint64_t 
 		std::snprintf(line, sizeof(line), "%s shader: others x %" PRIu64 "\n", prefix.c_str(),
 		              others);
 		out += line;
+	}
+	if (count != 0) {
+		out += FormatUploadOverlaps(ring, prefix, first, last);
 	}
 	if (later != 0) {
 		std::snprintf(line, sizeof(line), "%s later submissions: %" PRIu64 " command(s) noted\n",
