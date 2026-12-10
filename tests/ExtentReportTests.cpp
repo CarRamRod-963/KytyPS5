@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
+#include "graphics/host_gpu/renderer/pipeline/unboundBindingReport.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +57,79 @@ void TestLimit() {
   Check(reporter.Reported() == Reporter::Limit, "the limit holds");
 }
 
+// The cases of the line about an image binding left without an image.
+void TestUnboundBindingCases() {
+  namespace Unbound = Libs::Graphics::UnboundBindingReport;
+  using Libs::Graphics::ExtentReport::Cases;
+  const auto image = [](uint64_t address, uint32_t width) {
+    Unbound::Party party;
+    party.present = true;
+    party.address = address;
+    party.size = 0x10000;
+    party.width = width;
+    party.height = 456;
+    party.depth = 1;
+    return party;
+  };
+  Cases<Unbound::Key> cases;
+  Unbound::Key key{image(0x1000, 800), image(0x1000, 800), image(0x1000, 808)};
+  Check(!cases.Closed(), "a new list is open");
+  Check(cases.Note(key) == Decision::Report, "a new pair is reported");
+  Check(cases.Note(key) == Decision::Repeat, "the same pair is reported once");
+  auto other_displacing = key;
+  other_displacing.displacing.host_format = 7;
+  Check(cases.Note(other_displacing) == Decision::Report,
+        "another displacing image is another case");
+  auto other_usage = key;
+  other_usage.requested.usage = Unbound::Usage::Storage;
+  Check(cases.Note(other_usage) == Decision::Report,
+        "another binding kind is another case");
+  auto none = key;
+  none.displacing = {};
+  Check(cases.Note(none) == Decision::Report,
+        "no displacing image is another case");
+  Check(cases.Reported() == 4, "four pairs reported");
+  Check(cases.Last() == none, "the last reported pair is kept");
+  for (uint64_t i = 4; i < Cases<Unbound::Key>::Limit; i++) {
+    auto next = key;
+    next.requested.address = 0x100000 * i;
+    Check(cases.Note(next) == Decision::Report, "pairs up to the limit");
+  }
+  Check(!cases.Closed(), "the list stays open at the limit");
+  auto past = key;
+  past.requested.address = 0xf0000000;
+  Check(cases.Note(past) == Decision::Closing && cases.Closed(),
+        "the first pair past the limit closes the list");
+  Check(cases.Note(key) == Decision::Repeat, "a reported pair stays a repeat");
+
+  // Which image over a binding's memory the line names.
+  const Unbound::Party absent;
+  const auto same = image(0x1000, 808);
+  auto inside = image(0x2000, 64);
+  inside.size = 0x1000;
+  auto wide = image(0x0, 4096);
+  wide.size = 0x40000;
+  Check(Unbound::SharedBytes(0x1000, 0x10000, same) == 0x10000 &&
+            Unbound::SharedBytes(0x1000, 0x10000, inside) == 0x1000 &&
+            Unbound::SharedBytes(0x1000, 0x10000, wide) == 0x10000 &&
+            Unbound::SharedBytes(0x1000, 0x10000, image(0x11000, 8)) == 0 &&
+            Unbound::SharedBytes(0x1000, 0x10000, image(0x0, 8)) == 0xf000,
+        "shared bytes of overlapping, contained, containing and adjacent "
+        "images");
+  Check(Unbound::Displaces(0x1000, 0x10000, same, absent),
+        "the first image found is named");
+  Check(!Unbound::Displaces(0x1000, 0x10000, absent, same),
+        "no image never replaces one");
+  Check(Unbound::Displaces(0x1000, 0x10000, same, wide) &&
+            !Unbound::Displaces(0x1000, 0x10000, wide, same),
+        "an image at the binding's address comes before a containing one");
+  Check(Unbound::Displaces(0x1000, 0x10000, wide, inside) &&
+            !Unbound::Displaces(0x1000, 0x10000, inside, wide),
+        "elsewhere, the image sharing more bytes is named");
+  Check(!Unbound::Displaces(0x1000, 0x10000, same, same),
+        "the first image stays on a tie");
+}
+
 void TestDiffers() {
   Check(!Differs({800, 456, 1}, false, {800, 456, 1}, false, false, 0),
         "equal extents do not differ");
@@ -93,6 +167,7 @@ int main() {
   TestDiffers();
   TestOncePerCase();
   TestLimit();
+  TestUnboundBindingCases();
   std::printf("ExtentReportTests: ok\n");
   return 0;
 }

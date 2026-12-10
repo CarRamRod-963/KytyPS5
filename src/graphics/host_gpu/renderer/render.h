@@ -7,11 +7,13 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/commandLog.h"
 #include "graphics/host_gpu/renderer/barrierTracker.h"
+#include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/uploadScatter.h"
 #include "graphics/host_gpu/renderer/pipeline/bindlessReport.h"
 #include "graphics/host_gpu/renderer/pipeline/bindlessTranslation.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/unboundBindingReport.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -333,6 +335,8 @@ public:
 	// Resolves again the image bindings whose image went away after RebindImages (a later
 	// binding's image replaced it) until every bound image is current.
 	void RebindReplacedImages(std::span<PreparedBindings* const> bindings);
+	// Logs (once per case, see UnboundBindingReport) a binding RebindReplacedImages gave up on.
+	void ReportUnboundBinding(const PreparedBindings& prepared, const TextureBinding& binding);
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
@@ -594,6 +598,7 @@ private:
 		std::array<uint64_t, static_cast<size_t>(BindlessPlaceholderReason::Count)> reasons {};
 	};
 	BindlessReport         m_bindless_report;
+	ExtentReport::Cases<UnboundBindingReport::Key> m_unbound_cases;
 	BindlessReportSchedule m_bindless_report_schedule;
 	uint32_t               BindlessPlaceholder(BindlessPlaceholderReason reason) {
 		++m_bindless_report.reasons[static_cast<size_t>(reason)];

@@ -696,6 +696,21 @@ struct RenderExecutorTestAccess {
     executor.RebindReplacedImages(bindings);
   }
 
+  // Image bindings RebindReplacedImages left without an image since the last
+  // report line, and the cases it logged a line for.
+  static uint64_t UnboundBindings(const RenderExecutor &executor) {
+    return executor.m_bindless_report.unbound;
+  }
+
+  static size_t UnboundBindingCases(const RenderExecutor &executor) {
+    return executor.m_unbound_cases.Reported();
+  }
+
+  static UnboundBindingReport::Key
+  LastUnboundBindingCase(const RenderExecutor &executor) {
+    return executor.m_unbound_cases.Last();
+  }
+
   static TextureBinding
   ResolveTexture(RenderExecutor &executor,
                  const ShaderRecompiler::IR::ImageResource &resource,
@@ -26461,6 +26476,118 @@ public:
                     rebound.image_view != nullptr,
                 "a binding kept an image that went away before its bindings "
                 "were committed");
+      }
+      {
+        // Two bindings of one draw whose T#s describe the same memory with
+        // widths inside one padded pitch: each resolution takes the image
+        // over from the other. The rebind gives up; the binding left without
+        // an image is counted every time and its case is logged once.
+        constexpr uint64_t address = base + 0x2c0000;
+        ShaderRecompiler::IR::DescriptorValue wide{};
+        wide.dwords = {static_cast<uint32_t>(address >> 8u),
+                       0xc1400000u,
+                       0x0007c07fu,
+                       0x90500facu,
+                       0,
+                       0x00700000u,
+                       0,
+                       0};
+        wide.dword_count = 8;
+        auto narrow = wide;
+        narrow.dwords[2] = 0x0007c07du;
+        ShaderRecompiler::IR::CompiledShaderInfo program{};
+        program.stage = ShaderType::Pixel;
+        program.shader_hash = 0x1234;
+        program.info.images.push_back(sampled_overwide_resource);
+        program.info.images.push_back(sampled_overwide_resource);
+        ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+        snapshot.images = {wide, narrow};
+        ShaderStageRuntime runtime{&program, &snapshot};
+        PreparedBindings prepared{};
+        prepared.runtime = &runtime;
+        prepared.images.push_back(RenderExecutorTestAccess::ResolveTexture(
+            executor, sampled_overwide_resource, wide));
+        const auto wide_info = prepared.images[0].desc.info;
+        prepared.images.push_back(RenderExecutorTestAccess::ResolveTexture(
+            executor, sampled_overwide_resource, narrow));
+        const auto narrow_info = prepared.images[1].desc.info;
+        Require(name, "alternating bindings share a layout",
+                wide_info.extent.width == 512 &&
+                    narrow_info.extent.width == 504 &&
+                    wide_info.pitch == narrow_info.pitch &&
+                    wide_info.data.size == narrow_info.data.size,
+                "a narrower T# inside the padded pitch changed the layout");
+        Require(name, "narrower binding takes the image over",
+                prepared.images[0].image_id != prepared.images[1].image_id &&
+                    !TextureCacheTestAccess::Contains(
+                        texture_cache, prepared.images[0].image_id),
+                "the narrower T# did not take the wider T#'s image over");
+        PreparedBindings *const stages[] = {&prepared};
+        const auto unbound_before =
+            RenderExecutorTestAccess::UnboundBindings(executor);
+        const auto cases_before =
+            RenderExecutorTestAccess::UnboundBindingCases(executor);
+        RenderExecutorTestAccess::RebindReplacedImages(executor, stages);
+        Require(name, "alternating bindings leave one unbound",
+                !prepared.images[0].image_id &&
+                    prepared.images[0].image_view == vk::ImageView{} &&
+                    prepared.images[1].image_id &&
+                    texture_cache.GetImage(prepared.images[1].image_id)
+                        .registered &&
+                    texture_cache.GetImage(prepared.images[1].image_id)
+                            .info.extent.width == 504 &&
+                    RenderExecutorTestAccess::UnboundBindings(executor) ==
+                        unbound_before + 1 &&
+                    RenderExecutorTestAccess::UnboundBindingCases(executor) ==
+                        cases_before + 1,
+                "bindings that keep replacing each other's image were not "
+                "settled with one of them unbound, counted and logged once");
+        const auto first_case =
+            RenderExecutorTestAccess::LastUnboundBindingCase(executor);
+        Require(name, "unbound binding case names the request and both images",
+                first_case.requested.present &&
+                    first_case.requested.usage ==
+                        UnboundBindingReport::Usage::Texture &&
+                    first_case.requested.address == address &&
+                    first_case.requested.width == 512 &&
+                    first_case.requested.size == wide_info.data.size &&
+                    first_case.resolved.present &&
+                    first_case.resolved.width == 512 &&
+                    first_case.displacing.present &&
+                    first_case.displacing.address == address &&
+                    first_case.displacing.width == 504,
+                "the case of an unbound binding does not name its request, "
+                "the image it resolved to and the image over its memory");
+        // The same pair again: counted again, logged no second time.
+        prepared.images[0] = RenderExecutorTestAccess::ResolveTexture(
+            executor, sampled_overwide_resource, wide);
+        RenderExecutorTestAccess::RebindReplacedImages(executor, stages);
+        Require(name, "a repeated unbound binding is logged once",
+                !prepared.images[0].image_id &&
+                    RenderExecutorTestAccess::UnboundBindings(executor) ==
+                        unbound_before + 2 &&
+                    RenderExecutorTestAccess::UnboundBindingCases(executor) ==
+                        cases_before + 1,
+                "a repeated case was not counted or was logged again");
+        // Another width against the same wide T# is another case.
+        auto narrower = wide;
+        narrower.dwords[2] = 0x0007c07eu;
+        snapshot.images[1] = narrower;
+        prepared.images[0] = RenderExecutorTestAccess::ResolveTexture(
+            executor, sampled_overwide_resource, wide);
+        prepared.images[1] = RenderExecutorTestAccess::ResolveTexture(
+            executor, sampled_overwide_resource, narrower);
+        RenderExecutorTestAccess::RebindReplacedImages(executor, stages);
+        Require(name, "another unbound binding is another case",
+                !prepared.images[0].image_id && prepared.images[1].image_id &&
+                    texture_cache.GetImage(prepared.images[1].image_id)
+                            .info.extent.width == 508 &&
+                    RenderExecutorTestAccess::UnboundBindings(executor) ==
+                        unbound_before + 3 &&
+                    RenderExecutorTestAccess::UnboundBindingCases(executor) ==
+                        cases_before + 2,
+                "a binding displaced by another image was not logged as a "
+                "case of its own");
       }
       auto plain_mipped_storage_binding =
           RenderExecutorTestAccess::ResolveTexture(executor, storage_resource,

@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/bindlessTable.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/pipeline/unboundBindingReport.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -1686,8 +1687,9 @@ void RenderExecutor::RecheckBindlessRecords() {
 	}
 }
 
-// A line when BindlessReportSchedule says so while keys resolve, and after every marker: what
-// the keys resolved to since the last line, and how many watched keys sample the placeholder now
+// A line when BindlessReportSchedule says so while keys resolve or image bindings were left
+// unbound (RebindReplacedImages), and after every marker: what the keys resolved to since the
+// last line, and how many watched keys sample the placeholder now
 // (a key whose image went missing stays there until its record changes or the GPU flags it).
 // The occlusion query line beside it counts the guest queries that ended with no samples: the
 // guest may cull what they cover.
@@ -1696,7 +1698,7 @@ void RenderExecutor::ReportBindlessImages(uint32_t marker) {
 	++report.frames;
 	if (!m_bindless_report_schedule.Due(std::chrono::steady_clock::now(), marker != 0)) return;
 	const auto at_marker = marker != 0 ? fmt::format(" at marker {}", marker) : std::string();
-	if (report.resolved != 0 || report.changed != 0 || marker != 0) {
+	if (report.resolved != 0 || report.changed != 0 || report.unbound != 0 || marker != 0) {
 		const auto& translation         = m_context.GetBindlessTable().Translation();
 		size_t      watched_placeholder = 0;
 		for (const auto& watch: m_bindless_watches) {
@@ -1828,6 +1830,9 @@ void RenderExecutor::RebindReplacedImages(std::span<PreparedBindings* const> pre
 				LOGF("image bindings kept replacing each other's images; one binds no image\n");
 			}
 			++m_bindless_report.unbound;
+			if (!m_unbound_cases.Closed()) {
+				ReportUnboundBinding(*prepared, binding);
+			}
 			binding.image_id   = {};
 			binding.image_view = nullptr;
 			binding.mip_views.clear();
@@ -1835,6 +1840,117 @@ void RenderExecutor::RebindReplacedImages(std::span<PreparedBindings* const> pre
 			binding.same_as = UINT32_MAX;
 		}
 	}
+}
+
+namespace {
+
+UnboundBindingReport::Party DescribeImage(const ImageInfo&            info,
+                                          UnboundBindingReport::Usage usage) {
+	return {true,
+	        usage,
+	        info.data.address,
+	        info.data.size,
+	        info.extent.width,
+	        info.extent.height,
+	        info.extent.depth,
+	        info.pitch,
+	        static_cast<uint32_t>(info.pixel_format),
+	        static_cast<uint32_t>(info.guest_format),
+	        info.resources.levels,
+	        info.resources.layers,
+	        static_cast<uint32_t>(info.type),
+	        static_cast<uint32_t>(info.tile_mode)};
+}
+
+UnboundBindingReport::Usage UsageOf(const Image& image) {
+	using UnboundBindingReport::Usage;
+	if (image.info.IsDepth()) return Usage::DepthTarget;
+	if (image.usage.video_out) return Usage::VideoOut;
+	if (image.usage.render_target || image.binding.is_target) return Usage::RenderTarget;
+	return image.binding.shader_write ? Usage::Storage : Usage::Texture;
+}
+
+std::string PartyText(const UnboundBindingReport::Party& party) {
+	using UnboundBindingReport::Usage;
+	if (!party.present) return "none";
+	const char* usage = "texture";
+	switch (party.usage) {
+		case Usage::Texture: break;
+		case Usage::Storage: usage = "storage"; break;
+		case Usage::RenderTarget: usage = "render target"; break;
+		case Usage::DepthTarget: usage = "depth target"; break;
+		case Usage::VideoOut: usage = "video out"; break;
+	}
+	return fmt::format("{} {}x{}x{} at 0x{:016x} size 0x{:x} pitch {} format {} (guest {}) "
+	                   "levels {} layers {} type {} tile {}",
+	                   usage, party.width, party.height, party.depth, party.address, party.size,
+	                   party.pitch, vk::to_string(static_cast<vk::Format>(party.host_format)),
+	                   party.guest_format, party.levels, party.layers, party.type, party.tile);
+}
+
+} // namespace
+
+// One line per case (UnboundBindingReport::Key), a closing line after the last: the binding's
+// request, the image it resolved to before that image went away, and the image over its memory
+// now. Not called once the closing line was written.
+void RenderExecutor::ReportUnboundBinding(const PreparedBindings& prepared,
+                                          const TextureBinding&   binding) {
+	using UnboundBindingReport::Usage;
+	auto&                     texture_cache = m_context.GetTextureCache();
+	const auto&               requested     = binding.desc.info;
+	UnboundBindingReport::Key key;
+	Usage                     usage = Usage::Texture;
+	switch (binding.desc.type) {
+		case TextureCache::BindingType::Texture: break;
+		case TextureCache::BindingType::Storage: usage = Usage::Storage; break;
+		case TextureCache::BindingType::RenderTarget: usage = Usage::RenderTarget; break;
+		case TextureCache::BindingType::DepthTarget: usage = Usage::DepthTarget; break;
+		case TextureCache::BindingType::VideoOut: usage = Usage::VideoOut; break;
+	}
+	key.requested = DescribeImage(requested, usage);
+	size_t live   = 0;
+	{
+		std::scoped_lock lock {texture_cache.m_lock};
+		if (const auto* resolved = texture_cache.m_slot_images.try_get(binding.image_id)) {
+			key.resolved = DescribeImage(resolved->info, UsageOf(*resolved));
+		}
+		texture_cache.ForEachImageInRegion(
+		    requested.data.address, requested.data.size, [&](ImageId id, Image& image) {
+			    if (id == binding.image_id || !image.registered || image.binding.needs_rebind) {
+				    return;
+			    }
+			    ++live;
+			    const auto party = DescribeImage(image.info, UsageOf(image));
+			    if (UnboundBindingReport::Displaces(requested.data.address, requested.data.size,
+			                                        party, key.displacing)) {
+				    key.displacing = party;
+			    }
+		    });
+	}
+	const auto decision = m_unbound_cases.Note(key);
+	if (decision == ExtentReport::Decision::Closing) {
+		LOGF("further image bindings left unbound are not reported (%zu shown; the bindless "
+		     "images line counts them)\n",
+		     m_unbound_cases.Limit);
+	}
+	if (decision != ExtentReport::Decision::Report) {
+		return;
+	}
+	const auto& program = *prepared.runtime->program;
+	const auto  index   = static_cast<size_t>(&binding - &prepared.images[0]);
+	const char* stage   = "shader";
+	switch (program.stage) {
+		case ShaderType::Vertex: stage = "VS"; break;
+		case ShaderType::Pixel: stage = "PS"; break;
+		case ShaderType::Compute: stage = "CS"; break;
+		case ShaderType::Mesh: stage = "MS"; break;
+		default: break;
+	}
+	LOGF("image binding left unbound: %s %016" PRIx64 " image %zu of %zu, requested %s; resolved "
+	     "to %s; its memory is now held by %s (%zu current image(s) over it)\n",
+	     stage, program.shader_hash, index, prepared.images.size(),
+	     PartyText(key.requested).c_str(), PartyText(key.resolved).c_str(),
+	     PartyText(key.displacing).c_str(), live);
 }
 
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,

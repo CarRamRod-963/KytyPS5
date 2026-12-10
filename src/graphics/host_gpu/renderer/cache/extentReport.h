@@ -60,14 +60,15 @@ enum class Decision : uint8_t {
 	Silent,  // A new case after the closing line.
 };
 
-// Not thread-safe: the texture cache notes cases under its lock.
-class Reporter {
+// The cases one kind of line was written for. Not thread-safe: the texture cache notes its cases
+// under its lock, the renderer its own on the GPU thread.
+template <typename CaseKey>
+class Cases {
 public:
 	static constexpr size_t Limit = 32;
 
-	// Called only for requests served by an image of another extent (rare): at most Limit
-	// comparisons.
-	[[nodiscard]] Decision Note(const Key& key) noexcept {
+	// Called only for the rare events a line is about: at most Limit comparisons.
+	[[nodiscard]] Decision Note(const CaseKey& key) noexcept {
 		for (size_t i = 0; i < m_count; i++) {
 			if (m_keys[i] == key) {
 				return Decision::Repeat;
@@ -85,12 +86,18 @@ public:
 	}
 
 	[[nodiscard]] size_t Reported() const noexcept { return m_count; }
+	// The case reported last; there is one.
+	[[nodiscard]] const CaseKey& Last() const noexcept { return m_keys[m_count - 1]; }
+	// The closing line was written: no later case is reported.
+	[[nodiscard]] bool Closed() const noexcept { return m_closed; }
 
 private:
-	std::array<Key, Limit> m_keys {};
-	size_t                 m_count  = 0;
-	bool                   m_closed = false;
+	std::array<CaseKey, Limit> m_keys {};
+	size_t                     m_count  = 0;
+	bool                       m_closed = false;
 };
+
+using Reporter = Cases<Key>;
 
 // Re-creations of an image's memory (TextureCache::ExpandImage) at most ResizeChainFrames frames
 // apart form a chain. A larger request of the same layout does not re-create an image whose chain
