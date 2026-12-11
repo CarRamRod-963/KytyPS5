@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/gpuTiming.h"
+#include "common/guestStoreRing.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -326,9 +327,12 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
 		SuspendPm4(Common::GpuTiming::StallKind::WaitRegMem);
+		return;
 	} else {
 		(*counter)--;
 	}
+	Common::RecordLastGuestStore(Common::GuestStorePath::CpSemaphore,
+	                             reinterpret_cast<uint64_t>(counter), sizeof(*counter), counter);
 }
 
 void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num,
@@ -363,6 +367,10 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		*output = src[i];
 		output += !write_one_address;
 	}
+	if (dw_num != 0) {
+		Common::RecordLastGuestStore(Common::GuestStorePath::CpWriteData, dst, bytes,
+		                             write_one_address ? &src[dw_num - 1] : src);
+	}
 }
 
 void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_bytes) {
@@ -374,6 +382,8 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 	const auto value = Sync::ReadReferenceClock();
 	SettleLabelAccess(reinterpret_cast<const void*>(dst_address), num_bytes);
 	std::memcpy(reinterpret_cast<void*>(dst_address), &value, num_bytes);
+	Common::RecordLastGuestStore(Common::GuestStorePath::CpReferenceClock, dst_address, num_bytes,
+	                             &value);
 	static std::atomic<uint32_t> clock_log_count {0};
 	if (clock_log_count.fetch_add(1) < 64) {
 		LOGF("\t copy_data reference clock: dst=0x%016" PRIx64 " value=0x%016" PRIx64
@@ -397,6 +407,9 @@ void CommandProcessor::GetLodStats(volatile uint32_t* dst, uint32_t size, bool r
 			    (uint32_t {counter.finest_level} << 24u) | uint32_t {counter.unclamped};
 		}
 		dst[0] = 1;
+		Common::RecordLastGuestStore(Common::GuestStorePath::CpLodStats,
+		                             reinterpret_cast<uint64_t>(dst), 64 + uint64_t {slots} * 8,
+		                             nullptr);
 	}
 	if (reset) {
 		counters = {};
@@ -1627,6 +1640,9 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			const auto gds = static_cast<uint32_t>(data);
 			Sync::ReadGds(*m_renderer.GetBufferCache().GetGdsBuffer(),
 			              static_cast<uint32_t*>(address), gds & 0xffffu, gds >> 16u);
+			Common::RecordLastGuestStore(Common::GuestStorePath::CpGdsRead,
+			                             reinterpret_cast<uint64_t>(address),
+			                             uint64_t {gds >> 16u} * sizeof(uint32_t), address);
 			break;
 		}
 		default: EXIT("unknown release_mem data selector: %" PRIu32 "\n", data_sel);
@@ -1811,6 +1827,8 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 			for (uint32_t db = 0; db < 16u; db++) {
 				results[db * 2u] = value;
 			}
+			Common::RecordLastGuestStore(Common::GuestStorePath::CpEventResults, event_address,
+			                             16u * 2u * sizeof(uint64_t), &value);
 			m_synthetic_occlusion_counter = (m_synthetic_occlusion_counter + 1u) & counter_mask;
 			break;
 		}

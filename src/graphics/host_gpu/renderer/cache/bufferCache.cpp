@@ -1731,6 +1731,8 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
+		const uint64_t pattern = value | (uint64_t {value} << 32u);
+		Common::RecordLastGuestStore(Common::GuestStorePath::CpHostFill, vaddr, size, &pattern);
 		return;
 	}
 
@@ -1771,6 +1773,8 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		(void)m_scheduler.Context().InvalidateMemory(dst_vaddr, size);
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
+		Common::RecordLastGuestStore(Common::GuestStorePath::CpHostCopy, dst_vaddr, size,
+		                             reinterpret_cast<const void*>(dst_vaddr), src_vaddr);
 		return;
 	}
 

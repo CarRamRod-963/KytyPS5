@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/gpuTiming.h"
+#include "common/guestStoreRing.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -332,6 +333,8 @@ bool RenderExecutor::TryConsumeComputeCopy(const ShaderComputeInputInfo& input, 
 	DccRetile::Run(copy.pitch, group_x, group_y, keys, result);
 	// Writing through the guest mapping lets write faults invalidate what the caches hold.
 	std::memcpy(reinterpret_cast<void*>(to.address), result.data(), result.size());
+	Common::RecordLastGuestStore(Common::GuestStorePath::CpDccRetile, to.address, result.size(),
+	                             result.data(), from.address);
 	buffers.NoteHostWrite(to.address, to.size);
 	return true;
 }

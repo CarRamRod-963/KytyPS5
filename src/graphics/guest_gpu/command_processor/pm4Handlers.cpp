@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/gpuTiming.h"
+#include "common/guestStoreRing.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -537,6 +538,9 @@ KYTY_CP_OP_PARSER(CpOpGetLodStats) {
 			dst[16 + slot * 2 + 1] = 15u << 24u;
 		}
 		dst[0] = 1;
+		Common::RecordLastGuestStore(Common::GuestStorePath::CpLodStats,
+		                             reinterpret_cast<uint64_t>(dst), 64 + uint64_t {slots} * 8,
+		                             nullptr);
 	}
 
 	return 4;
