@@ -150,6 +150,8 @@ bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size)
 // The end of the guest mapping that holds vaddr as far as its backing is contiguous, at most
 // `limit`; 0 when vaddr is not backed. Takes no lock (a fault report may call it).
 [[nodiscard]] uint64_t BackingRunEnd(uint64_t vaddr, uint64_t limit) noexcept;
+// The start of that run, at least `limit`; 0 when vaddr is not backed. Takes no lock.
+[[nodiscard]] uint64_t BackingRunStart(uint64_t vaddr, uint64_t limit) noexcept;
 enum class BackingCompare : uint8_t { Unmapped, Equal, Different };
 // Compares what TryReadBacking would read (elided labels included) with `data`, without copying
 // the backing out when no elided label can overlay it.

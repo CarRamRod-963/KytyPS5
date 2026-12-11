@@ -781,6 +781,7 @@ struct GuestFaultMemoryStorage {
 	Common::GuestStore   stores[Common::GuestStoreRing::Capacity];
 	GuestFaultInterest   interest[InterestMax];
 	GuestFaultLine       cache_lines[GuestFaultCacheLines];
+	GuestFaultLastWrite  last_writes[GuestFaultLastWritesMax];
 	GuestFaultMemoryText text;
 };
 static GuestFaultMemoryStorage g_fault_memory;
@@ -985,6 +986,27 @@ static void ReportGuestFaultMemory(const Common::HostException::ExceptionInfo& i
 	    &cache_lines);
 	report.cache_lines         = cache_lines.Lines();
 	report.cache_lines_dropped = cache_lines.Dropped();
+	// The last store the emulator made into each granule around the fault, the registers and the
+	// mappings holding them, kept since the start: whether any store ever reached that memory.
+	const auto& last_stores = Common::LastGuestStores();
+	const auto  last_writes = CollectGuestFaultLastWrites(
+	    info.access_violation_vaddr, s->registers, &g_handled_faults, report.interest,
+	    s->last_writes,
+	    [](uint64_t address) {
+		    const auto granule = address & ~(GuestFaultStoreGranule - 1);
+		    const auto begin   = Libs::LibKernel::Memory::BackingRunStart(
+		        address,
+		        granule > GuestFaultLastWriteReach ? granule - GuestFaultLastWriteReach : 0);
+		    const auto end = Libs::LibKernel::Memory::BackingRunEnd(
+		        address, granule + GuestFaultStoreGranule + GuestFaultLastWriteReach);
+		    return std::pair<uint64_t, uint64_t> {begin, begin != 0 ? end : 0};
+	    },
+	    [&last_stores](uint64_t granule, Common::GuestStoreLast* store) {
+		    return last_stores.Read(granule, store);
+	    });
+	report.last_writes         = {s->last_writes, last_writes.count};
+	report.last_writes_dropped = last_writes.dropped;
+	report.last_writes_lost    = last_stores.Dropped();
 	FormatGuestFaultMemory(report, &s->text);
 	Log::WriteToConsoleAndLog(s->text.View());
 	g_fault_memory_gate.Finish();

@@ -573,6 +573,28 @@ void TestMemoryReportFits() {
   report.store_tsc_now = ~0ull;
   report.interest = {interest.data(), interest_set.count};
   report.interest_dropped = interest_set.dropped;
+  // Granules that each hold a store, two apart so no run joins them.
+  static std::array<Loader::GuestFaultLastWrite,
+                    Loader::GuestFaultLastWritesMax>
+      last_writes{};
+  for (size_t i = 0; i < last_writes.size(); i++) {
+    last_writes[i] = {
+        .granule = 0x7ff700000000ull + i * 0x20000,
+        .reasons = 0x3f,
+        .state = Common::GuestStoreLastState::Store,
+        .store = {.granule = ~0ull,
+                  .tsc = 0,
+                  .sequence = ~0ull,
+                  .address = ~0ull,
+                  .size = ~0ull,
+                  .first = ~0ull,
+                  .source = ~0ull,
+                  .thread = ~0u,
+                  .path = Common::GuestStorePath::MetadataClearPublish}};
+  }
+  report.last_writes = last_writes;
+  report.last_writes_dropped = ~size_t{0};
+  report.last_writes_lost = ~0ull;
   static Loader::GuestFaultMemoryText out;
   Loader::FormatGuestFaultMemory(report, &out);
   Check(!out.Truncated(), "a report with everything readable fits");
@@ -1346,7 +1368,117 @@ void TestGuestStoreLastWrites() {
   }
 }
 
+void TestLastWriteReport() {
+  using Path = Common::GuestStorePath;
+  static Common::GuestStoreLastWrites table;
+  // A mapping of 16 granules; one holds a CP fill, one a ring store, the rest
+  // none.
+  constexpr uint64_t mapping = 0x333e800000ull;
+  constexpr uint64_t granule = Common::GuestStoreLastWrites::GranuleSize;
+  table.Record(Path::CpHostFill, 0, mapping + 5 * granule, 0x100, nullptr, 3,
+               9000);
+  const uint64_t value = 0x1234;
+  table.Record(Path::Label, 42, mapping + 9 * granule + 0x40, 8, &value, 4,
+               9500);
+  // A granule of another window takes the slot of the mapping's twelfth.
+  const uint64_t twelfth = (mapping >> 16u) + 12;
+  uint64_t other = twelfth + 0x10000;
+  while (Common::GuestStoreLastWrites::SlotOf(other) !=
+         Common::GuestStoreLastWrites::SlotOf(twelfth)) {
+    other++;
+  }
+  table.Record(Path::BufferReadback, 7, other << 16u, 0x100, nullptr, 5, 9900);
+  std::array<uint8_t, PointerBytes> bytes{};
+  const std::array<Loader::GuestFaultMemory, 2> registers{
+      MakeWindow("rax", mapping + 0x60, 16, bytes, 0),
+      MakeWindow("rbx", 0x7ff700001000ull, 16, bytes, 0)};
+  Loader::HandledFaultRing ring;
+  ring.Record({.address = mapping + 8,
+               .pc = 0x9031944c6ull,
+               .rsp = 0,
+               .time_ns = 0,
+               .kind = Loader::HandledFaultKind::Write});
+  const std::array<Loader::GuestFaultInterest, 1> interest{
+      Loader::GuestFaultInterest{.begin = 0x16005f0000ull,
+                                 .end = 0x16005f0000ull + granule,
+                                 .reasons = Loader::GuestFaultNearDump}};
+  std::array<Loader::GuestFaultLastWrite, 64> out{};
+  const auto set = Loader::CollectGuestFaultLastWrites(
+      8, registers, &ring, interest, out,
+      [&](uint64_t address) {
+        return address >= mapping && address < mapping + 16 * granule
+                   ? std::pair<uint64_t, uint64_t>{mapping,
+                                                   mapping + 16 * granule}
+                   : std::pair<uint64_t, uint64_t>{0, 0};
+      },
+      [](uint64_t address, Common::GuestStoreLast *store) {
+        return table.Read(address, store);
+      });
+  Check(set.count == 18 && set.dropped == 0,
+        "the mapping, a register and an interest granule");
+  Check(out[0].granule == 0x16005f0000ull && out[1].granule == mapping &&
+            out[1].reasons == (Loader::GuestFaultNearResolvedFault |
+                               Loader::GuestFaultNearRegister |
+                               Loader::GuestFaultInMapping) &&
+            out[17].granule == 0x7ff700000000ull,
+        "sorted granules with every reason they were listed for");
 
+  Loader::GuestFaultMemoryReport report;
+  report.last_writes = {out.data(), set.count};
+  report.store_tsc_now = 10000;
+  report.store_ticks_per_us = 1;
+  Loader::GuestFaultMemoryText text_out;
+  Loader::FormatGuestFaultMemory(report, &text_out);
+  const std::string text(text_out.View());
+  Check(Contains(text, "--- The emulator's last store into each 64 KiB granule "
+                       "of those addresses (since the start; 18 granules) "
+                       "---\n"),
+        "section header");
+  Check(Contains(text, "  0x00000016005f0000 (dump): no emulator store since "
+                       "the start\n"),
+        "a granule no store reached");
+  Check(Contains(text, "  0x000000333e800000 .. 0x000000333e840000 (5 "
+                       "granules; resolved fault, register, mapping): no "
+                       "emulator store since the start\n"),
+        "a run of granules no store reached");
+  Check(Contains(text,
+                 "  0x000000333e850000 (mapping): (not in the ring) 1000 us "
+                 "before: CP host fill 0x000000333e850000 size 0x100 first "
+                 "0000000000000000 thread 3\n"),
+        "a store the ring does not keep");
+  Check(Contains(text, "  0x000000333e890000 (mapping): #42 500 us before: "
+                       "label 0x000000333e890040 size 0x8 first "
+                       "0000000000001234 thread 4\n"),
+        "a store numbered in the ring");
+  Check(Contains(text, "  0x000000333e860000 .. 0x000000333e880000 (3 "
+                       "granules; mapping): no emulator store"),
+        "the run between the stores");
+  Check(Contains(text, "  0x00007ff700000000 (register): no emulator store "
+                       "since the start\n"),
+        "a register outside any mapping");
+  const std::string other_line = fmt::format(
+      "  0x000000333e8c0000 (mapping): no emulator store since 100 us before "
+      "(its slot holds a later buffer readback into 0x{:016x})\n",
+      other << 16u);
+  Check(Contains(text, other_line.c_str()),
+        "a granule whose slot a store elsewhere took");
+
+  // A full table: the granules left out are counted.
+  std::array<Loader::GuestFaultLastWrite, 4> small{};
+  const auto partial = Loader::CollectGuestFaultLastWrites(
+      8, registers, &ring, interest, small,
+      [&](uint64_t address) {
+        return address >= mapping && address < mapping + 16 * granule
+                   ? std::pair<uint64_t, uint64_t>{mapping,
+                                                   mapping + 16 * granule}
+                   : std::pair<uint64_t, uint64_t>{0, 0};
+      },
+      [](uint64_t address, Common::GuestStoreLast *store) {
+        return table.Read(address, store);
+      });
+  Check(partial.count == 4 && partial.dropped == 14,
+        "granules past the table are counted");
+}
 } // namespace
 
 int main() {
@@ -1370,6 +1502,7 @@ int main() {
   TestRangeDirectory();
   TestCacheLines();
   TestGuestStoreLastWrites();
+  TestLastWriteReport();
   std::printf("GuestFaultReportTests: all cases passed\n");
   return 0;
 }

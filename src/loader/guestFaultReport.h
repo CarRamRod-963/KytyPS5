@@ -167,6 +167,7 @@ enum GuestFaultInterestReason : uint8_t {
 	GuestFaultNearRegister      = 1u << 2u, // the granule of a register value
 	GuestFaultNearDump          = 1u << 3u, // a dumped range
 	GuestFaultNearDumpPointer   = 1u << 4u, // the granule of a pointer anywhere in a dump
+	GuestFaultInMapping = 1u << 5u, // the mapping of the faulting address or of a register value
 };
 
 // A range whose stores the report lists: around the faulting address, the faults the thread had
@@ -563,6 +564,107 @@ inline uint8_t GuestStoreInterest(std::span<const GuestFaultInterest> ranges,
 	return reasons;
 }
 
+// The last store the emulator made into one 64 KiB granule, as the report lists it.
+struct GuestFaultLastWrite {
+	uint64_t                    granule = 0; // the granule's first address
+	uint8_t                     reasons = 0; // GuestFaultInterestReason mask
+	Common::GuestStoreLastState state   = Common::GuestStoreLastState::None;
+	Common::GuestStoreLast      store;
+};
+
+// The granules CollectGuestFaultLastWrites read (sorted) and how many it left out.
+struct GuestFaultLastWriteSet {
+	size_t count   = 0;
+	size_t dropped = 0;
+};
+
+// Granules whose last store a report reads at most, the mapping around the faulting address or a
+// register value it covers on each side at most, and the lines it prints at most.
+inline constexpr size_t   GuestFaultLastWritesMax     = 512;
+inline constexpr uint64_t GuestFaultLastWriteReach    = 0x400000;
+inline constexpr size_t   GuestFaultLastWriteLinesMax = 192;
+
+// The granules whose last emulator store the report prints, in this order of priority: the
+// faulting address; the faults the thread had resolved; the register values; the mapping holding
+// the faulting address and then those holding the register values (at most
+// GuestFaultLastWriteReach on each side of the value); then the interest ranges of the store lists.
+// mapping(address) returns the [begin, end) of the guest mapping around `address` within the reach
+// (begin == end when it is not mapped); read(granule, &store) reads the last-write table. The
+// result is sorted by address. No allocation: the handler of a fatal fault calls it.
+template <typename Mapping, typename Read>
+inline GuestFaultLastWriteSet
+CollectGuestFaultLastWrites(uint64_t fault_address, std::span<const GuestFaultMemory> registers,
+                            const HandledFaultRing*             handled,
+                            std::span<const GuestFaultInterest> interest,
+                            std::span<GuestFaultLastWrite> out, Mapping&& mapping, Read&& read) {
+	constexpr uint64_t     granule_size = Common::GuestStoreLastWrites::GranuleSize;
+	GuestFaultLastWriteSet set;
+	auto                   valid = [](uint64_t value) {
+		return value >= granule_size && value <= 0x00007fffffffffffull;
+	};
+	// Adds the granule holding `address`, or counts it as left out when the table is full.
+	auto add = [&](uint64_t address, uint8_t reason) {
+		const uint64_t granule = address & ~(granule_size - 1);
+		for (size_t i = 0; i < set.count; i++) {
+			if (out[i].granule == granule) {
+				out[i].reasons |= reason;
+				return;
+			}
+		}
+		if (set.count == out.size()) {
+			set.dropped++;
+			return;
+		}
+		out[set.count++] = {.granule = granule, .reasons = reason};
+	};
+	auto add_range = [&](uint64_t begin, uint64_t end, uint8_t reason) {
+		for (uint64_t granule = begin & ~(granule_size - 1); granule < end;
+		     granule += granule_size) {
+			add(granule, reason);
+		}
+	};
+	auto around = [&](uint64_t value) {
+		if (!valid(value)) {
+			return;
+		}
+		const auto [begin, end] = mapping(value);
+		if (begin < end) {
+			add_range(begin, end, GuestFaultInMapping);
+		}
+	};
+	if (valid(fault_address)) {
+		add(fault_address, GuestFaultNearFault);
+	}
+	if (handled != nullptr) {
+		for (size_t i = handled->Size(); i > 0; i--) {
+			const auto& fault = handled->At(i - 1);
+			if (fault.kind != HandledFaultKind::EmulatedInstruction && valid(fault.address)) {
+				add(fault.address, GuestFaultNearResolvedFault);
+			}
+		}
+	}
+	for (const auto& window: registers) {
+		if (valid(window.value)) {
+			add(window.value, GuestFaultNearRegister);
+		}
+	}
+	around(fault_address);
+	for (const auto& window: registers) {
+		around(window.value);
+	}
+	for (const auto& range: interest) {
+		add_range(range.begin, range.end, range.reasons);
+	}
+	std::sort(out.begin(), out.begin() + static_cast<ptrdiff_t>(set.count),
+	          [](const GuestFaultLastWrite& a, const GuestFaultLastWrite& b) {
+		          return a.granule < b.granule;
+	          });
+	for (size_t i = 0; i < set.count; i++) {
+		out[i].state = read(out[i].granule, &out[i].store);
+	}
+	return set;
+}
+
 // The second part of a fatal report: memory at the registers, the faults the thread had resolved
 // before it and where the other guest threads were. It is written after the first part, from a
 // buffer of its own, so the lines of the first part keep their order.
@@ -590,6 +692,11 @@ struct GuestFaultMemoryReport {
 	std::span<const GuestFaultLine> cache_lines;
 	size_t                          cache_ranges        = 0;
 	size_t                          cache_lines_dropped = 0;
+	// The last store into each granule of those addresses (sorted), how many granules did not
+	// fit, and how many granule writes the table gave up since the start (busy slots).
+	std::span<const GuestFaultLastWrite> last_writes;
+	size_t                               last_writes_dropped = 0;
+	uint64_t                             last_writes_lost    = 0;
 };
 
 // Room for every dump, every thread and the store lists at their limits (TestMemoryReportFits).
@@ -649,15 +756,39 @@ inline const char* HandledFaultKindName(HandledFaultKind kind) {
 }
 
 template <typename Text>
-inline void AppendGuestStore(const GuestFaultMemoryReport& report, const Common::GuestStore& store,
-                             Text* out) {
-	const uint64_t ticks = report.store_tsc_now >= store.tsc ? report.store_tsc_now - store.tsc : 0;
-	out->Append("  #{} ", store.sequence);
+inline void AppendInterestReasons(uint8_t reasons, const char* first_separator, Text* out) {
+	static constexpr std::pair<uint8_t, const char*> names[] = {
+	    {GuestFaultNearFault, "fault address"},
+	    {GuestFaultNearResolvedFault, "resolved fault"},
+	    {GuestFaultNearRegister, "register"},
+	    {GuestFaultNearDump, "dump"},
+	    {GuestFaultNearDumpPointer, "pointer in a dump"},
+	    {GuestFaultInMapping, "mapping"},
+	};
+	const char* separator = first_separator;
+	for (const auto& [bit, name]: names) {
+		if ((reasons & bit) != 0) {
+			out->Append("{}{}", separator, name);
+			separator = ", ";
+		}
+	}
+}
+
+template <typename Text>
+inline void AppendStoreAge(const GuestFaultMemoryReport& report, uint64_t tsc, Text* out) {
+	const uint64_t ticks = report.store_tsc_now >= tsc ? report.store_tsc_now - tsc : 0;
 	if (report.store_ticks_per_us != 0) {
 		out->Append("{} us before", ticks / report.store_ticks_per_us);
 	} else {
 		out->Append("{} ticks before", ticks);
 	}
+}
+
+template <typename Text>
+inline void AppendGuestStore(const GuestFaultMemoryReport& report, const Common::GuestStore& store,
+                             Text* out) {
+	out->Append("  #{} ", store.sequence);
+	AppendStoreAge(report, store.tsc, out);
 	out->Append(": {} 0x{:016x} size 0x{:x} first {:016x} thread {}",
 	            Common::GuestStorePathName(store.path), store.address, store.size, store.first,
 	            store.thread);
@@ -665,23 +796,93 @@ inline void AppendGuestStore(const GuestFaultMemoryReport& report, const Common:
 		out->Append(" from {} 0x{:016x}", Common::GuestStoreSourceName(store.path), store.source);
 	}
 	if (const auto reasons = GuestStoreInterest(report.interest, store); reasons != 0) {
-		static constexpr std::pair<uint8_t, const char*> names[] = {
-		    {GuestFaultNearFault, "fault address"},
-		    {GuestFaultNearResolvedFault, "resolved fault"},
-		    {GuestFaultNearRegister, "register"},
-		    {GuestFaultNearDump, "dump"},
-		    {GuestFaultNearDumpPointer, "pointer in a dump"},
-		};
-		const char* separator = " (near: ";
-		for (const auto& [bit, name]: names) {
-			if ((reasons & bit) != 0) {
-				out->Append("{}{}", separator, name);
-				separator = ", ";
-			}
-		}
+		AppendInterestReasons(reasons, " (near: ", out);
 		out->Append(")");
 	}
 	out->Append("\n");
+}
+
+// One line per granule with a store, one per run of granules without one.
+template <typename Text>
+inline void AppendGuestStoreGranules(const GuestFaultMemoryReport& report, Text* out) {
+	if (report.last_writes.empty()) {
+		return;
+	}
+	out->Append("--- The emulator's last store into each 64 KiB granule of those addresses "
+	            "(since the start; {} granules",
+	            report.last_writes.size());
+	if (report.last_writes_dropped != 0) {
+		out->Append(", {} more left out", report.last_writes_dropped);
+	}
+	if (report.last_writes_lost != 0) {
+		out->Append("; {} granule writes were given up on a busy slot", report.last_writes_lost);
+	}
+	out->Append(") ---\n");
+	const auto& granules = report.last_writes;
+	size_t      lines    = 0;
+	size_t      left_out = 0;
+	for (size_t i = 0; i < granules.size();) {
+		const auto& entry   = granules[i];
+		size_t      end     = i + 1;
+		uint8_t     reasons = entry.reasons;
+		if (entry.state == Common::GuestStoreLastState::None) {
+			while (end < granules.size() &&
+			       granules[end].state == Common::GuestStoreLastState::None &&
+			       granules[end].granule ==
+			           granules[end - 1].granule + Common::GuestStoreLastWrites::GranuleSize) {
+				reasons |= granules[end].reasons;
+				end++;
+			}
+		}
+		if (lines == GuestFaultLastWriteLinesMax) {
+			left_out += end - i;
+			i = end;
+			continue;
+		}
+		lines++;
+		out->Append("  0x{:016x}", entry.granule);
+		if (end - i > 1) {
+			out->Append(" .. 0x{:016x} ({} granules", granules[end - 1].granule, end - i);
+			AppendInterestReasons(reasons, "; ", out);
+		} else {
+			out->Append(" (");
+			AppendInterestReasons(reasons, "", out);
+		}
+		out->Append("): ");
+		const auto& store = entry.store;
+		switch (entry.state) {
+			case Common::GuestStoreLastState::None:
+				out->Append("no emulator store since the start\n");
+				break;
+			case Common::GuestStoreLastState::Busy: out->Append("slot busy, not read\n"); break;
+			case Common::GuestStoreLastState::Other:
+				out->Append("no emulator store since ");
+				AppendStoreAge(report, store.tsc, out);
+				out->Append(" (its slot holds a later {} into 0x{:016x})\n",
+				            Common::GuestStorePathName(store.path), store.address);
+				break;
+			case Common::GuestStoreLastState::Store:
+				if (store.sequence != 0) {
+					out->Append("#{} ", store.sequence);
+				} else {
+					out->Append("(not in the ring) ");
+				}
+				AppendStoreAge(report, store.tsc, out);
+				out->Append(": {} 0x{:016x} size 0x{:x} first {:016x} thread {}",
+				            Common::GuestStorePathName(store.path), store.address, store.size,
+				            store.first, store.thread);
+				if (store.source != 0) {
+					out->Append(" from {} 0x{:016x}", Common::GuestStoreSourceName(store.path),
+					            store.source);
+				}
+				out->Append("\n");
+				break;
+		}
+		i = end;
+	}
+	if (left_out != 0) {
+		out->Append("  ({} more granules left out)\n", left_out);
+	}
 }
 
 // Entries [first, end) of the ring, one run (HandledFaultRunEnd), as a mark among the stores.
@@ -911,6 +1112,7 @@ inline void FormatGuestFaultMemory(const GuestFaultMemoryReport& report, Text* o
 			out->Append("\n");
 		}
 	}
+	AppendGuestStoreGranules(report, out);
 	AppendGuestStores(report, out);
 }
 

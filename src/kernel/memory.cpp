@@ -833,6 +833,11 @@ uint64_t BackingRunEnd(uint64_t vaddr, uint64_t limit) noexcept {
 	                                        : 0;
 }
 
+uint64_t BackingRunStart(uint64_t vaddr, uint64_t limit) noexcept {
+	return g_guest_address_space != nullptr ? g_guest_address_space->BackingRunStart(vaddr, limit)
+	                                        : 0;
+}
+
 bool IsBacked(uint64_t vaddr, uint64_t size) {
 	return g_guest_address_space != nullptr && g_guest_address_space->IsBacked(vaddr, size);
 }

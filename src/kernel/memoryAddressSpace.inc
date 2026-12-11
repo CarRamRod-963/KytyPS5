@@ -178,6 +178,21 @@ public:
 		return std::min(page << PageBits, limit);
 	}
 
+	// The start of the same run, at least `limit`; 0 when vaddr is not backed.
+	[[nodiscard]] uint64_t BackingRunStart(uint64_t vaddr, uint64_t limit) const {
+		auto page  = vaddr >> PageBits;
+		auto entry = LoadPage(page);
+		if (entry == 0) {
+			return 0;
+		}
+		while (page > 0 && ((page - 1) << PageBits) >= limit && entry > 1 &&
+		       LoadPage(page - 1) == entry - 1u) {
+			page--;
+			entry--;
+		}
+		return std::max(page << PageBits, limit);
+	}
+
 	// Needs no lock either, as the alias stays mapped. A read racing an unmap copies the backing's
 	// current bytes, or zeros for a page unmapped between the check and the copy.
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) const {
@@ -601,6 +616,9 @@ public:
 
 	[[nodiscard]] uint64_t BackingRunEnd(uint64_t vaddr, uint64_t limit) const {
 		return m_backing->BackingRunEnd(vaddr, limit);
+	}
+	[[nodiscard]] uint64_t BackingRunStart(uint64_t vaddr, uint64_t limit) const {
+		return m_backing->BackingRunStart(vaddr, limit);
 	}
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		return m_backing->IsBacked(vaddr, size);
