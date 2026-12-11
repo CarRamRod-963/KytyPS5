@@ -1225,6 +1225,128 @@ void TestTwoLevelIndirect() {
         "pointers into a dump end a cycle; no third level");
 }
 
+void TestGuestStoreLastWrites() {
+  using Path = Common::GuestStorePath;
+  using State = Common::GuestStoreLastState;
+  using Table = Common::GuestStoreLastWrites;
+  static Table table;
+  Common::GuestStoreLast last;
+  Check(table.Read(0x30c0000000ull, &last) == State::None,
+        "an empty table knows no store");
+
+  // A store spanning two granules is the last store of both.
+  const uint64_t word = 0x1122334455667788ull;
+  table.Record(Path::ImageWriteBack, 5, 0x30c0008000ull, 0x10000, &word, 7, 100,
+               0x30bf000000ull);
+  Check(table.Read(0x30c0000000ull, &last) == State::Store &&
+            last.granule == 0x30c0000000ull >> Table::GranuleBits &&
+            last.address == 0x30c0008000ull && last.size == 0x10000 &&
+            last.first == word && last.sequence == 5 && last.thread == 7 &&
+            last.tsc == 100 && last.source == 0x30bf000000ull &&
+            last.path == Path::ImageWriteBack,
+        "a store keeps its path, range, bytes, number, thread and time");
+  Check(table.Read(0x30c001ffffull, &last) == State::Store &&
+            last.address == 0x30c0008000ull,
+        "a store is the last of every granule it spans");
+  Check(table.Read(0x30c0020000ull, &last) == State::None,
+        "the granule after the store has none");
+
+  // A later store replaces it in its granule only; an older one does not.
+  const uint32_t fill = 0;
+  table.Record(Path::CpHostFill, 0, 0x30c0000010ull, sizeof(fill), &fill, 3,
+               200);
+  table.Record(Path::Label, 9, 0x30c0000020ull, 8, &word, 4, 150);
+  Check(table.Read(0x30c0000000ull, &last) == State::Store &&
+            last.path == Path::CpHostFill && last.sequence == 0 &&
+            last.tsc == 200 && last.first == 0,
+        "the later store is the last; an older one finishing late is not");
+  Check(table.Read(0x30c0010000ull, &last) == State::Store &&
+            last.path == Path::ImageWriteBack,
+        "the other granule keeps its store");
+
+  // A granule of another 4 GiB window that shares the slot is told apart.
+  const uint64_t granule = 0x30c0000000ull >> Table::GranuleBits;
+  uint64_t other = 0;
+  for (uint64_t candidate = granule + 0x10000;
+       other == 0 && candidate < granule + 0x10000 * 64; candidate++) {
+    if (Table::SlotOf(candidate) == Table::SlotOf(granule)) {
+      other = candidate;
+    }
+  }
+  Check(other != 0, "a granule sharing the slot exists");
+  Check(Table::SlotOf(granule + 0x10000) != Table::SlotOf(granule),
+        "the same offset in the next window takes another slot");
+  table.Record(Path::BufferReadback, 11, other << Table::GranuleBits, 0x100,
+               nullptr, 5, 300);
+  Check(table.Read(0x30c0000000ull, &last) == State::Other &&
+            last.granule == other && last.tsc == 300,
+        "a store into another granule of the slot is not this granule's");
+  Check(table.Read(other << Table::GranuleBits, &last) == State::Store,
+        "it is the other granule's");
+
+  // Empty stores, stores up to the end of the address space and stores
+  // larger than the table.
+  table.Record(Path::Backing, 1, 0x50000000ull, 0, nullptr, 1, 400);
+  Check(table.Read(0x50000000ull, &last) == State::Store && last.size == 0,
+        "an empty store marks its granule");
+  table.Record(Path::Backing, 2, ~0ull - 0x100, 0x1000, nullptr, 1, 500);
+  Check(table.Read(~0ull, &last) == State::Store &&
+            table.Read(0, &last) == State::None,
+        "a store past the end of the address space stops at its end");
+  table.Record(Path::FlexibleZeroFill, 3, 0x7000000000ull, uint64_t{1} << 40,
+               nullptr, 1, 600);
+  Check(table.Read(0x30c0000000ull, &last) == State::Other &&
+            last.path == Path::FlexibleZeroFill,
+        "a store larger than the table takes every slot once");
+  Check(table.Dropped() == 0, "no write was given up");
+
+  // Concurrent writers into the same granules, and a reader meanwhile: every
+  // slot read is one whole store.
+  static Table shared;
+  constexpr uint64_t writers = 4;
+  constexpr uint64_t each = 20000;
+  constexpr uint64_t base = 0x3100000000ull;
+  std::atomic<bool> done{false};
+  std::vector<std::thread> threads;
+  for (uint64_t t = 0; t < writers; t++) {
+    threads.emplace_back([t] {
+      for (uint64_t i = 0; i < each; i++) {
+        const uint64_t address =
+            base + (i % 8) * Table::GranuleSize + (t << 12u) + (i % 4096);
+        shared.Record(Path::AsyncReadback, i + 1, address, 8, &address,
+                      static_cast<uint32_t>(t), (i + 1) * writers + t);
+      }
+    });
+  }
+  std::thread reader([&] {
+    while (!done.load()) {
+      for (uint64_t g = 0; g < 8; g++) {
+        Common::GuestStoreLast seen;
+        if (shared.Read(base + g * Table::GranuleSize, &seen) == State::Store) {
+          Check(seen.first == seen.address &&
+                    seen.thread == ((seen.address >> 12u) & 0xf) &&
+                    seen.tsc % writers == seen.thread,
+                "a torn store was read");
+        }
+      }
+    }
+  });
+  for (auto &thread : threads) {
+    thread.join();
+  }
+  done = true;
+  reader.join();
+  for (uint64_t g = 0; g < 8; g++) {
+    Common::GuestStoreLast seen;
+    Check(shared.Read(base + g * Table::GranuleSize, &seen) == State::Store &&
+              seen.first == seen.address &&
+              (seen.address & ~(Table::GranuleSize - 1)) ==
+                  base + g * Table::GranuleSize,
+          "every granule ends with a whole store of its own");
+  }
+}
+
+
 } // namespace
 
 int main() {
@@ -1247,6 +1369,7 @@ int main() {
   TestStoreInterestOverflow();
   TestRangeDirectory();
   TestCacheLines();
+  TestGuestStoreLastWrites();
   std::printf("GuestFaultReportTests: all cases passed\n");
   return 0;
 }

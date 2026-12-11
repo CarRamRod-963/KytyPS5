@@ -18,7 +18,8 @@ namespace Common {
 
 namespace {
 
-GuestStoreRing g_guest_stores;
+GuestStoreRing       g_guest_stores;
+GuestStoreLastWrites g_last_guest_stores;
 
 thread_local GuestStorePath g_path   = GuestStorePath::Backing;
 thread_local uint64_t       g_source = 0;
@@ -57,6 +58,10 @@ GuestStoreRing& GuestStores() {
 	return g_guest_stores;
 }
 
+GuestStoreLastWrites& LastGuestStores() {
+	return g_last_guest_stores;
+}
+
 GuestStorePath CurrentGuestStorePath() {
 	return g_path;
 }
@@ -82,7 +87,17 @@ void RecordGuestStore(uint64_t address, uint64_t size, const void* data) {
 void RecordGuestStore(GuestStorePath path, uint64_t address, uint64_t size, const void* data,
                       uint64_t source) {
 	(void)Origin();
-	g_guest_stores.Record(path, address, size, data, CurrentThreadId(), GuestStoreClock(), source);
+	const auto thread   = CurrentThreadId();
+	const auto tsc      = GuestStoreClock();
+	const auto sequence = g_guest_stores.Record(path, address, size, data, thread, tsc, source);
+	g_last_guest_stores.Record(path, sequence, address, size, data, thread, tsc, source);
+}
+
+void RecordLastGuestStore(GuestStorePath path, uint64_t address, uint64_t size, const void* data,
+                          uint64_t source) {
+	(void)Origin();
+	g_last_guest_stores.Record(path, 0, address, size, data, CurrentThreadId(), GuestStoreClock(),
+	                           source);
 }
 
 GuestStoreScope::GuestStoreScope(GuestStorePath path, uint64_t source)
