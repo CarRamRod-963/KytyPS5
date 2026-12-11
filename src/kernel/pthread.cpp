@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/fpEnv.h"
+#include "common/guestStoreRing.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -697,6 +698,8 @@ static int CreateGuestStack(PthreadAttr attr) {
 	attr->stack_map_size = map_size;
 
 	std::memset(attr->stack_addr, 0, stack_size);
+	Common::RecordGuestStore(Common::GuestStorePath::ThreadStackFill,
+	                         reinterpret_cast<uint64_t>(attr->stack_addr), stack_size, nullptr);
 
 	return OK;
 }

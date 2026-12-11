@@ -296,6 +296,8 @@ static uint8_t* AjmReserveJob(AjmBatchInfo* info, size_t job_size) {
 	info->offset += job_size;
 
 	std::memset(job, 0, job_size);
+	Common::RecordLastGuestStore(Common::GuestStorePath::AjmBatchJob,
+	                             reinterpret_cast<uint64_t>(job), job_size, nullptr);
 
 	return job;
 }
@@ -324,6 +326,9 @@ static void AjmWriteResult(void* result, size_t size, const AjmDecodeResult& dec
 	}
 
 	std::memset(result, 0, size);
+	// The fields written after the clear stay inside this range.
+	Common::RecordLastGuestStore(Common::GuestStorePath::AjmResult,
+	                             reinterpret_cast<uint64_t>(result), size, nullptr);
 
 	if (size >= AJM_SIDEBAND_RESULT_SIZE) {
 		auto* sideband            = static_cast<AjmSidebandResult*>(result);

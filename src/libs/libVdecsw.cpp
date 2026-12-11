@@ -1,4 +1,5 @@
 #include "common/abi.h"
+#include "common/guestStoreRing.h"
 #include "libs/libs.h"
 #include "libs/videoDec2Decoder.h"
 #include "loader/symbolDatabase.h"
@@ -435,7 +436,13 @@ static int32_t KYTY_SYSV_ABI GetAvcPictureInfo(const OutputInfo*        output,
 	if (!Decoder::GetPictureInfo(output->frame_buffer, &decoded) || decoded.codec_type != 1)
 		return Fail(Error::OutputInfo);
 	*first = Decoder::MakeAvcPictureInfo(decoded, sizeof(*first));
-	if (second != nullptr) *second = {.this_size = sizeof(*second)};
+	Common::RecordLastGuestStore(Common::GuestStorePath::VideoDecoderInfo,
+	                             reinterpret_cast<uint64_t>(first), sizeof(*first), nullptr);
+	if (second != nullptr) {
+		*second = {.this_size = sizeof(*second)};
+		Common::RecordLastGuestStore(Common::GuestStorePath::VideoDecoderInfo,
+		                             reinterpret_cast<uint64_t>(second), sizeof(*second), nullptr);
+	}
 	return 0;
 }
 

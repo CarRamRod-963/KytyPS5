@@ -1,6 +1,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/file.h"
+#include "common/guestStoreRing.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "kernel/eventQueue.h"
@@ -81,6 +82,7 @@ static bool WriteGuestBytes(uint64_t addr, const void* in, uint64_t size) {
 		return false;
 	}
 	std::memcpy(reinterpret_cast<void*>(addr), in, static_cast<size_t>(size));
+	Common::RecordLastGuestStore(Common::GuestStorePath::AmprWrite, addr, size, in);
 	return true;
 }
 
@@ -1290,6 +1292,8 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 			break;
 		}
 		std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), read);
+		Common::RecordGuestStore(Common::GuestStorePath::AmprFileRead, destination + *bytes_read,
+		                         read, buffer.data());
 		*bytes_read += read;
 	}
 

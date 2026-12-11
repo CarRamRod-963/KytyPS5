@@ -4417,6 +4417,9 @@ int KYTY_SYSV_ABI Ngs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* stat
 	auto* voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 
 	Common::LockGuard lock(voice->rack->ngs->mutex);
+	// Every path below writes the header at least, none past state_size.
+	Common::RecordLastGuestStore(Common::GuestStorePath::Ngs2VoiceState,
+	                             reinterpret_cast<uint64_t>(state), state_size, nullptr);
 
 	// A voice not in use reads as zeros. Otherwise the header is written first and stays written
 	// when the rack's part is too small.

@@ -1429,6 +1429,9 @@ std::vector<FlexibleMemory::Mapping> FlexibleMemory::PrepareMap(uint64_t vaddr, 
 		                        : 0;
 		if (reused != 0) {
 			g_guest_address_space->ZeroBacking(backing_offset, reused);
+			// The bytes appear at `current` once the blocks are mapped.
+			Common::RecordGuestStore(Common::GuestStorePath::FlexibleZeroFill, current, reused,
+			                         nullptr);
 		}
 		m_backing_high_water = std::max(m_backing_high_water, backing_offset + chunk);
 		blocks.push_back({current, chunk, backing_offset});

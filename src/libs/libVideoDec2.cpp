@@ -1,5 +1,6 @@
 #include "common/abi.h"
 #include "common/alignment.h"
+#include "common/guestStoreRing.h"
 #include "common/logging/log.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -693,11 +694,17 @@ static int32_t KYTY_SYSV_ABI GetPictureInfo(const Videodec2OutputInfo* output_in
 		}
 	}
 
+	Common::RecordLastGuestStore(Common::GuestStorePath::VideoDecoderInfo,
+	                             reinterpret_cast<uint64_t>(first_picture_info),
+	                             *static_cast<const size_t*>(first_picture_info), nullptr);
 	if (second_picture_info != nullptr) {
 		const auto result = fill_common(second_picture_info, false);
 		if (result != OK) {
 			return result;
 		}
+		Common::RecordLastGuestStore(Common::GuestStorePath::VideoDecoderInfo,
+		                             reinterpret_cast<uint64_t>(second_picture_info),
+		                             *static_cast<const size_t*>(second_picture_info), nullptr);
 	}
 	return OK;
 }
