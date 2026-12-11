@@ -51,6 +51,7 @@ bool GraphicContext::CreateAllocator() {
 	info.device           = device;
 	info.pVulkanFunctions = &functions;
 	info.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
+	info.preferredLargeHeapBlockSize = MemoryBudget::AllocatorBlockSize;
 	info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
@@ -361,6 +362,7 @@ GraphicContext::MemoryHeaps GraphicContext::SampleMemoryHeaps() const {
 		state.budget += budgets[heap].budget;
 		state.usage += budgets[heap].usage;
 		state.blocks += budgets[heap].statistics.blockBytes;
+		state.allocations += budgets[heap].statistics.allocationBytes;
 	}
 	return heaps;
 }
@@ -394,7 +396,7 @@ void GraphicContext::MonitorMemoryBudget() {
 	using MemoryBudget::MiB;
 	const auto& device = heaps.device;
 	LOGF("%sGPU memory: device %" PRIu64 " of %" PRIu64 " MiB budget, driver %" PRIu64
-	     " MiB, caches %" PRIu64 " MiB (limit %" PRIu64
+	     " MiB, caches %" PRIu64 " MiB (limit %" PRIu64 ", unused in blocks %" PRIu64
 	     " MiB); driver memory in the host heap %" PRIu64 " MiB\n",
 	     report == MemoryBudget::Monitor::Report::OverBudget
 	         ? "Warning: device memory over budget (the OS pages it over the bus; expect low frame "
@@ -406,7 +408,7 @@ void GraphicContext::MonitorMemoryBudget() {
 	         : "",
 	     device.usage / MiB, device.budget / MiB, MemoryBudget::DriverUsage(device) / MiB,
 	     device.blocks / MiB, MemoryBudget::CacheLimit(device) / MiB,
-	     MemoryBudget::DriverUsage(heaps.host) / MiB);
+	     MemoryBudget::UnusedInBlocks(device) / MiB, MemoryBudget::DriverUsage(heaps.host) / MiB);
 	if (pageable_memory_enabled) {
 		LOGF("GPU memory priorities: high %" PRIu64 " MiB, normal %" PRIu64 " MiB, low %" PRIu64
 		     " MiB in %zu memory objects, %" PRIu64 " changes\n",

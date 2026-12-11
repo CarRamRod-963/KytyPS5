@@ -7,6 +7,7 @@
 
 namespace {
 
+using Libs::Graphics::MemoryBudget::AllocatorBlockSize;
 using Libs::Graphics::MemoryBudget::BufferMarks;
 using Libs::Graphics::MemoryBudget::CacheLimit;
 using Libs::Graphics::MemoryBudget::CollectionMarks;
@@ -19,6 +20,7 @@ using Libs::Graphics::MemoryBudget::LostAccessReport;
 using Libs::Graphics::MemoryBudget::MiB;
 using Libs::Graphics::MemoryBudget::Monitor;
 using Libs::Graphics::MemoryBudget::TextureMarks;
+using Libs::Graphics::MemoryBudget::UnusedInBlocks;
 
 void Check(bool value, const char *text) {
   if (!value) {
@@ -33,6 +35,12 @@ void TestLimit() {
         "driver usage is not usage minus VMA blocks");
   Check(DriverUsage({.budget = 10 * GiB, .usage = GiB, .blocks = 2 * GiB}) == 0,
         "a stale usage below the blocks does not clamp to zero");
+  Check(UnusedInBlocks({.blocks = 9 * GiB, .allocations = 7 * GiB}) == 2 * GiB,
+        "unused block memory is not blocks minus allocations");
+  Check(UnusedInBlocks({.blocks = GiB, .allocations = 2 * GiB}) == 0,
+        "allocations above the blocks do not clamp to zero");
+  Check(AllocatorBlockSize == 64 * MiB && AllocatorBlockSize % (2 * MiB) == 0,
+        "the allocator block size is not 64 MiB");
 
   Check(DriverHeadroom(2 * GiB) == 256 * MiB,
         "small budgets do not keep 256 MiB");

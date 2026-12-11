@@ -16,12 +16,25 @@ struct HeapState {
 	uint64_t budget = 0; // What the process may use before the OS moves allocations out.
 	uint64_t usage  = 0; // Whole process: VMA's blocks plus allocations the driver makes itself.
 	uint64_t blocks = 0; // Device memory that VMA allocated for the emulator.
+	uint64_t allocations = 0; // The part of `blocks` that images and buffers occupy.
 };
+
+// Size of the device-memory blocks VMA suballocates from on heaps above 1 GiB (smaller heaps
+// keep VMA's heap/8). With VMA's 256 MiB default a frequently freed pool kept a nearly empty
+// block per memory type, and the free ranges of a block are only returned when the whole block
+// is: in Saros 0.9-1.8 GiB of the blocks held no image or buffer. Requests above half the
+// block size get memory of their own, as before for those above 128 MiB.
+inline constexpr uint64_t AllocatorBlockSize = 64 * MiB;
 
 // Memory of the heap that VMA does not own: the driver's local-memory surface for spills and
 // private arrays, pipelines, descriptor heaps, swapchain images.
 [[nodiscard]] constexpr uint64_t DriverUsage(const HeapState& heap) {
 	return heap.usage > heap.blocks ? heap.usage - heap.blocks : 0;
+}
+
+// Memory of VMA's blocks that no image or buffer occupies.
+[[nodiscard]] constexpr uint64_t UnusedInBlocks(const HeapState& heap) {
+	return heap.blocks > heap.allocations ? heap.blocks - heap.allocations : 0;
 }
 
 // Room kept free for driver allocations that appear later. When the heap is full, the OS
