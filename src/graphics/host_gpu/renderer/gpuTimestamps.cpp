@@ -335,18 +335,20 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			line += watchers;
 			// Session counts; the texture cache logs the first cases of the former.
 			const auto extents = ExtentReport::Totals();
-			char       extent_counts[320];
+			char       extent_counts[448];
 			std::snprintf(
 			    extent_counts, sizeof(extent_counts),
 			    ", texture lookups served by another extent %" PRIu64
 			    ", smaller requests given their own image %" PRIu64 " (%" PRIu64
 			    " through memory, %" PRIu64 " shallower volumes), larger requests in "
 			    "another format given their own image %" PRIu64
-			    ", images re-created within %" PRIu64 " frames %" PRIu64 " (%" PRIu64 " held back)",
+			    ", images re-created within %" PRIu64 " frames %" PRIu64 " (%" PRIu64
+			    " held back), texture requests given an image beside a guest texture of another "
+			    "layout %" PRIu64,
 			    extents.other_extent, extents.own_image_copied + extents.own_image_replaced,
 			    extents.own_image_replaced, extents.own_image_shallower,
 			    extents.larger_other_format, ExtentReport::ResizeChainFrames,
-			    extents.recreated_again, extents.resize_held_back);
+			    extents.recreated_again, extents.resize_held_back, extents.beside_guest_texture);
 			line += extent_counts;
 			// Every scheduler's upload scatters since the last line, and the largest one.
 			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());

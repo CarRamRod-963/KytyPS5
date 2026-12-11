@@ -995,6 +995,23 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			}
 			return {merged_id};
 		}
+		// Two descriptors can name the same guest bytes in two layouts the cache cannot hold in one
+		// image: Saros lists a slot of its volume pool in a table as BC7 and BC6H volumes of
+		// several depths with one padded size. On the console each reads the bytes in its own
+		// layout. A request that took the other's image over was taken over in turn when the
+		// other bound again, so two such bindings of one dispatch re-created the image until one
+		// was left without any. While the cached texture holds nothing but guest bytes the
+		// request reads them into an image of its own instead, and the cached one stays for the
+		// descriptor that names it, as any image an overlapping one may displace.
+		const auto beside_guest_texture = [&]() -> OverlapResult {
+			ExtentReport::Add(ExtentReport::Count::BesideGuestTexture);
+			if (safe_to_delete) {
+				FreeImage(cached_id);
+			} else if (displaceable) {
+				MarkDisplaced(cached_id);
+			}
+			return {merged_id};
+		};
 		if (requested.GetColorTransform() != cached.info.GetColorTransform()) {
 			return {ExpandImage(requested, cached_id)};
 		}
@@ -1029,6 +1046,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		      requested.extent.height == cached.info.extent.height &&
 		      requested.extent.depth >= cached.info.extent.depth &&
 		      cached.BufferWrittenRange().size == 0))) {
+			if (requested.type == cached.info.type && SharesGuestBytes(binding, cached)) {
+				return beside_guest_texture();
+			}
 			return {ExpandImage(requested, cached_id)};
 		}
 		// PPSA08394
@@ -1080,6 +1100,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		    requested.extent.width <= cached.info.extent.width &&
 		    requested.extent.height <= cached.info.extent.height &&
 		    requested.extent.depth <= cached.info.extent.depth) {
+			if (SharesGuestBytes(binding, cached)) {
+				return beside_guest_texture();
+			}
 			// Bytes buffer writes produced since the cached image's last native write are newer
 			// than the image there: they reach the request through guest memory.
 			if (shallower_volume) {
@@ -1154,6 +1177,12 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 	}
 	return {merged_id};
+}
+
+bool TextureCache::SharesGuestBytes(BindingType binding, const Image& cached) {
+	return binding == BindingType::Texture && !cached.IsGpuModified() &&
+	       !cached.usage.render_target && !cached.usage.video_out && !cached.binding.is_target &&
+	       !cached.binding.shader_write && !cached.depth_id && !cached.info.IsDepth();
 }
 
 bool TextureCache::HoldsGpuContents(const Image& image) {
