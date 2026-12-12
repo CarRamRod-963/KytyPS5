@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 
@@ -98,6 +99,66 @@ private:
 };
 
 using Reporter = Cases<Key>;
+
+// Cases in episodes: an event (the rare occurrence one of the lines is about) that comes QuietGap
+// or more after the previous one starts the next episode with a fresh case list of its own, while
+// fewer than MaxEpisodes have begun. An episode that used up its lines early in a session would
+// otherwise leave a later, different burst of the same kind unnamed. A log gets at most
+// MaxEpisodes * (Limit + 2) lines of one kind (cases, closing line, episode line). Not
+// thread-safe, like Cases.
+template <typename CaseKey>
+class EpisodeCases {
+public:
+	using Clock = std::chrono::steady_clock;
+
+	static constexpr size_t          Limit       = Cases<CaseKey>::Limit;
+	static constexpr uint32_t        MaxEpisodes = 8;
+	static constexpr Clock::duration QuietGap    = std::chrono::seconds(30);
+
+	// Notes an event at `now`: O(1) unless it begins a new episode. Returns whether the event may
+	// still be reported (its episode's list is not closed); Note() then decides.
+	[[nodiscard]] bool Event(Clock::time_point now) noexcept {
+		m_started = false;
+		if (m_episode == 0 || (now - m_last >= QuietGap && m_episode < MaxEpisodes)) {
+			if (m_episode != 0) {
+				m_quiet          = now - m_last;
+				m_previous_count = m_count;
+				m_cases          = {};
+			}
+			m_episode++;
+			m_count   = 0;
+			m_started = true;
+		}
+		m_last = now;
+		m_count++;
+		return !m_cases.Closed();
+	}
+
+	[[nodiscard]] Decision Note(const CaseKey& key) noexcept { return m_cases.Note(key); }
+
+	// The last Event() began an episode after the first: write a line opening it.
+	[[nodiscard]] bool Started() const noexcept { return m_started && m_episode > 1; }
+	// The current episode, counted from 1; 0 before the first event.
+	[[nodiscard]] uint32_t Episode() const noexcept { return m_episode; }
+	// No later episode will begin.
+	[[nodiscard]] bool LastEpisode() const noexcept { return m_episode >= MaxEpisodes; }
+	// The time without an event before the current episode began.
+	[[nodiscard]] Clock::duration Quiet() const noexcept { return m_quiet; }
+	// Events of the episode before the current one.
+	[[nodiscard]] uint64_t       PreviousEvents() const noexcept { return m_previous_count; }
+	[[nodiscard]] size_t         Reported() const noexcept { return m_cases.Reported(); }
+	[[nodiscard]] const CaseKey& Last() const noexcept { return m_cases.Last(); }
+	[[nodiscard]] bool           Closed() const noexcept { return m_cases.Closed(); }
+
+private:
+	Cases<CaseKey>    m_cases;
+	Clock::time_point m_last {};
+	Clock::duration   m_quiet {};
+	uint64_t          m_count          = 0;
+	uint64_t          m_previous_count = 0;
+	uint32_t          m_episode        = 0;
+	bool              m_started        = false;
+};
 
 // Re-creations of an image's memory (TextureCache::ExpandImage) at most ResizeChainFrames frames
 // apart form a chain. A larger request of the same layout does not re-create an image whose chain

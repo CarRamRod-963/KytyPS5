@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/pipeline/unboundBindingReport.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -161,6 +162,71 @@ void TestDiffers() {
         "two block extents compare in texels");
 }
 
+// Episodes: a burst of events after a quiet gap gets a fresh case list; the
+// number of episodes, and so the number of lines, stays bounded.
+void TestEpisodes() {
+  using Libs::Graphics::ExtentReport::EpisodeCases;
+  using Episodes = EpisodeCases<Key>;
+  using Clock = Episodes::Clock;
+  const Clock::time_point start{};
+  const auto at = [&](int64_t ms) {
+    return start + std::chrono::milliseconds(ms);
+  };
+  const int64_t gap =
+      std::chrono::duration_cast<std::chrono::milliseconds>(Episodes::QuietGap)
+          .count();
+  Episodes episodes;
+  Check(episodes.Episode() == 0, "no episode before the first event");
+  Check(episodes.Event(at(1000)), "the first event may be reported");
+  Check(episodes.Episode() == 1 && !episodes.Started(),
+        "the first event begins episode 1 without an opening line");
+  for (uint64_t i = 0; i < Episodes::Limit; i++) {
+    Check(episodes.Note(Case(0x10000 * (i + 1), 800, 808)) == Decision::Report,
+          "episode 1 reports up to the limit");
+  }
+  Check(episodes.Event(at(1000 + gap - 1)), "an event before the gap is open");
+  Check(episodes.Note(Case(0xf0000000, 800, 808)) == Decision::Closing,
+        "past the limit the episode closes");
+  Check(!episodes.Event(at(1000 + 2 * gap - 2)) && episodes.Episode() == 1,
+        "events closer than the gap stay in the closed episode");
+  Check(!episodes.Started(), "no episode began");
+
+  // A gap of QuietGap without an event begins episode 2 with a fresh list.
+  Check(episodes.Event(at(1000 + 3 * gap - 2)), "the next episode is open");
+  Check(episodes.Episode() == 2 && episodes.Started(),
+        "a quiet gap begins episode 2 with an opening line");
+  Check(episodes.Quiet() == std::chrono::milliseconds(gap) &&
+            episodes.PreviousEvents() == 3,
+        "the opening line names the gap and episode 1's events");
+  Check(episodes.Reported() == 0, "episode 2 starts with no case");
+  Check(episodes.Note(Case(0x10000, 800, 808)) == Decision::Report,
+        "a case reported in episode 1 is reported again in episode 2");
+  Check(episodes.Event(at(1000 + 3 * gap)) && !episodes.Started(),
+        "the next event stays in episode 2");
+  Check(episodes.Note(Case(0x10000, 800, 808)) == Decision::Repeat,
+        "within an episode a case is reported once");
+  Check(!episodes.LastEpisode(), "more episodes may follow");
+
+  // The number of episodes is bounded.
+  int64_t now = 1000 + 3 * gap;
+  for (uint32_t i = 3; i <= Episodes::MaxEpisodes; i++) {
+    now += gap;
+    Check(episodes.Event(at(now)) && episodes.Started() &&
+              episodes.Episode() == i,
+          "every quiet gap begins an episode up to the bound");
+  }
+  Check(episodes.LastEpisode(), "the bound is reached");
+  for (uint64_t i = 0; i < Episodes::Limit; i++) {
+    (void)episodes.Note(Case(0x20000 * (i + 1), 800, 808));
+  }
+  Check(episodes.Note(Case(0xf0000000, 800, 808)) == Decision::Closing,
+        "the last episode closes");
+  now += 10 * gap;
+  Check(!episodes.Event(at(now)) && !episodes.Started() &&
+            episodes.Episode() == Episodes::MaxEpisodes,
+        "no episode begins past the bound");
+}
+
 } // namespace
 
 int main() {
@@ -168,6 +234,7 @@ int main() {
   TestOncePerCase();
   TestLimit();
   TestUnboundBindingCases();
+  TestEpisodes();
   std::printf("ExtentReportTests: ok\n");
   return 0;
 }

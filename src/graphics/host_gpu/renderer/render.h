@@ -335,7 +335,8 @@ public:
 	// Resolves again the image bindings whose image went away after RebindImages (a later
 	// binding's image replaced it) until every bound image is current.
 	void RebindReplacedImages(std::span<PreparedBindings* const> bindings);
-	// Logs (once per case, see UnboundBindingReport) a binding RebindReplacedImages gave up on.
+	// Logs (once per case and episode, see UnboundBindingReport) a binding RebindReplacedImages
+	// gave up on.
 	void ReportUnboundBinding(const PreparedBindings& prepared, const TextureBinding& binding);
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
@@ -598,7 +599,7 @@ private:
 		std::array<uint64_t, static_cast<size_t>(BindlessPlaceholderReason::Count)> reasons {};
 	};
 	BindlessReport         m_bindless_report;
-	ExtentReport::Cases<UnboundBindingReport::Key> m_unbound_cases;
+	ExtentReport::EpisodeCases<UnboundBindingReport::Key> m_unbound_cases;
 	BindlessReportSchedule m_bindless_report_schedule;
 	uint32_t               BindlessPlaceholder(BindlessPlaceholderReason reason) {
 		++m_bindless_report.reasons[static_cast<size_t>(reason)];

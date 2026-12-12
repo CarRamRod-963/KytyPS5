@@ -10,7 +10,7 @@
 // gives up after a few rounds and the loser samples nothing for that draw (Saros bound 16-17 such
 // bindings in every frame of its hub after a reload). The line names the request, the image it
 // last resolved to and the image that holds its memory now. Each distinct case is reported once
-// (ExtentReport::Cases); without Vulkan.
+// per episode (ExtentReport::EpisodeCases); without Vulkan.
 namespace Libs::Graphics::UnboundBindingReport {
 
 enum class Usage : uint8_t { Texture, Storage, RenderTarget, DepthTarget, VideoOut };

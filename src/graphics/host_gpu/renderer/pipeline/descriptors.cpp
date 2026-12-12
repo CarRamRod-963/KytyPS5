@@ -1830,7 +1830,7 @@ void RenderExecutor::RebindReplacedImages(std::span<PreparedBindings* const> pre
 				LOGF("image bindings kept replacing each other's images; one binds no image\n");
 			}
 			++m_bindless_report.unbound;
-			if (!m_unbound_cases.Closed()) {
+			if (m_unbound_cases.Event(std::chrono::steady_clock::now())) {
 				ReportUnboundBinding(*prepared, binding);
 			}
 			binding.image_id   = {};
@@ -1890,9 +1890,10 @@ std::string PartyText(const UnboundBindingReport::Party& party) {
 
 } // namespace
 
-// One line per case (UnboundBindingReport::Key), a closing line after the last: the binding's
-// request, the image it resolved to before that image went away, and the image over its memory
-// now. Not called once the closing line was written.
+// One line per case (UnboundBindingReport::Key) and episode (ExtentReport::EpisodeCases), a
+// closing line after an episode's last: the binding's request, the image it resolved to before
+// that image went away, and the image over its memory now. An episode after the first opens with
+// a line of its own. Not called once the current episode's closing line was written.
 void RenderExecutor::ReportUnboundBinding(const PreparedBindings& prepared,
                                           const TextureBinding&   binding) {
 	using UnboundBindingReport::Usage;
@@ -1927,11 +1928,20 @@ void RenderExecutor::ReportUnboundBinding(const PreparedBindings& prepared,
 			    }
 		    });
 	}
+	if (m_unbound_cases.Started()) {
+		LOGF("image bindings left unbound again after %" PRIu64
+		     " s without one: episode %u (%" PRIu64 " in episode %u)\n",
+		     static_cast<uint64_t>(
+		         std::chrono::duration_cast<std::chrono::seconds>(m_unbound_cases.Quiet()).count()),
+		     m_unbound_cases.Episode(), m_unbound_cases.PreviousEvents(),
+		     m_unbound_cases.Episode() - 1);
+	}
 	const auto decision = m_unbound_cases.Note(key);
 	if (decision == ExtentReport::Decision::Closing) {
-		LOGF("further image bindings left unbound are not reported (%zu shown; the bindless "
-		     "images line counts them)\n",
-		     m_unbound_cases.Limit);
+		LOGF("further image bindings left unbound are not reported in episode %u (%zu shown; the "
+		     "bindless images line counts them%s)\n",
+		     m_unbound_cases.Episode(), m_unbound_cases.Limit,
+		     m_unbound_cases.LastEpisode() ? "; no later episode is reported" : "");
 	}
 	if (decision != ExtentReport::Decision::Report) {
 		return;
@@ -1947,10 +1957,10 @@ void RenderExecutor::ReportUnboundBinding(const PreparedBindings& prepared,
 		default: break;
 	}
 	LOGF("image binding left unbound: %s %016" PRIx64 " image %zu of %zu, requested %s; resolved "
-	     "to %s; its memory is now held by %s (%zu current image(s) over it)\n",
+	     "to %s; its memory is now held by %s (%zu current image(s) over it; episode %u)\n",
 	     stage, program.shader_hash, index, prepared.images.size(),
 	     PartyText(key.requested).c_str(), PartyText(key.resolved).c_str(),
-	     PartyText(key.displacing).c_str(), live);
+	     PartyText(key.displacing).c_str(), live, m_unbound_cases.Episode());
 }
 
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
