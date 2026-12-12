@@ -15,7 +15,8 @@ Compatibility, stability, and performance are still being tested. Some reported 
 
 ### Upgrading from an Earlier `saros` Build
 
-- Extract the new release into a fresh folder and copy over your `Kyty.ini` and `_SaveData` folder.
+- Packages from v0.1.21 on contain `portable.txt` instead of an empty `Kyty.ini`, so you can extract them over your old folder: your `Kyty.ini`, `_SaveData` and `_PipelineCache` stay. (Packages before v0.1.21 overwrite `Kyty.ini` with an empty file.)
+- Or extract the new release into a fresh folder and copy over your `Kyty.ini` and `_SaveData` folder.
 - You can also copy `_PipelineCache`. The emulator may rebuild updated shaders in the background during the first boot.
 
 ## System Requirements

@@ -60,7 +60,9 @@ set_target_properties(launcher_cheat_tests PROPERTIES AUTOMOC ON)
 add_executable(launcher_configuration_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/LauncherConfigurationTests.cpp"
 	include/configuration.h
+	include/settingsLocation.h
 	src/configuration.cpp
+	src/settingsLocation.cpp
 )
 target_link_libraries(launcher_configuration_tests Qt6::Gui common kyty_test_gtest)
 target_include_directories(launcher_configuration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -157,6 +159,13 @@ endif()
 
 if(NOT APPLE)
 	install(TARGETS kyty_updater RUNTIME DESTINATION .)
+endif()
+
+# Fork packages ship this marker instead of an empty Kyty.ini: the launcher then
+# creates a portable Kyty.ini, and unpacking a newer package over an older one
+# keeps it.
+if(KYTY_BUILD_ORIGIN STREQUAL "Fork" AND NOT APPLE)
+	install(FILES portable.txt DESTINATION .)
 endif()
 
 if(WIN32)

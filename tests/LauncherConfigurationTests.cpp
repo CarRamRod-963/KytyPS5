@@ -1,7 +1,11 @@
 // Reading launcher settings: keys a section does not hold take their defaults.
 #include "configuration.h"
+#include "settingsLocation.h"
 
+#include <QCryptographicHash>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonObject>
 #include <QSettings>
 #include <QTemporaryDir>
@@ -165,6 +169,84 @@ TEST_F(LauncherConfigurationTests, StoredValuesReadBackUnchanged) {
   for (auto it = expected.constBegin(); it != expected.constEnd(); ++it) {
     EXPECT_EQ(actual.value(it.key()).toString(), it.value().toString())
         << it.key().toStdString();
+  }
+}
+
+// Where the settings live: a Kyty.ini in the directory, else a portable one
+// created there when the marker asks for it, else the shared file.
+TEST(LauncherSettingsLocation, ChoiceFollowsTheFilesInTheDirectory) {
+  using SettingsLocation::Choice;
+  EXPECT_EQ(SettingsLocation::Choose(false, false), Choice::Shared);
+  EXPECT_EQ(SettingsLocation::Choose(false, true), Choice::Portable);
+  EXPECT_EQ(SettingsLocation::Choose(true, false), Choice::Portable);
+  EXPECT_EQ(SettingsLocation::Choose(true, true), Choice::Portable);
+}
+
+namespace {
+
+void WriteFile(const QString &path, const QByteArray &bytes) {
+  QFile f(path);
+  ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+  ASSERT_EQ(f.write(bytes), bytes.size());
+}
+
+QByteArray FileHash(const QString &path) {
+  QFile f(path);
+  if (!f.open(QIODevice::ReadOnly)) {
+    return {};
+  }
+  return QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha256);
+}
+
+} // namespace
+
+TEST(LauncherSettingsLocation, NeitherFileMeansTheSharedFile) {
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  EXPECT_TRUE(SettingsLocation::PortableFile(QDir(dir.path())).isEmpty());
+}
+
+TEST(LauncherSettingsLocation, TheMarkerCreatesAPortableFileOnTheFirstSave) {
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const QDir d(dir.path());
+  const QString ini = d.absoluteFilePath(QStringLiteral("Kyty.ini"));
+  WriteFile(d.absoluteFilePath(QStringLiteral("portable.txt")), "portable\n");
+
+  // Asserted first: a wrong choice must not write the shared settings file.
+  ASSERT_EQ(SettingsLocation::PortableFile(d), ini);
+  {
+    auto s = SettingsLocation::Open(d);
+    ASSERT_EQ(QFileInfo(s->fileName()), QFileInfo(ini));
+    EXPECT_FALSE(QFileInfo::exists(ini));
+    s->setValue(QStringLiteral("Launcher/grid_view"), true);
+  }
+  ASSERT_TRUE(QFileInfo::exists(ini));
+  auto s = SettingsLocation::Open(d);
+  EXPECT_TRUE(s->value(QStringLiteral("Launcher/grid_view")).toBool());
+}
+
+TEST(LauncherSettingsLocation, AnExistingFileIsUsedAndOnlyReadOnOpen) {
+  for (const bool marker : {false, true}) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QDir d(dir.path());
+    const QString ini = d.absoluteFilePath(QStringLiteral("Kyty.ini"));
+    WriteFile(ini, "[GlobalConfiguration]\r\nprintf_direction=File\r\n");
+    if (marker) {
+      WriteFile(d.absoluteFilePath(QStringLiteral("portable.txt")), "x\n");
+    }
+    const QByteArray before = FileHash(ini);
+
+    EXPECT_EQ(SettingsLocation::PortableFile(d), ini) << marker;
+    {
+      auto s = SettingsLocation::Open(d);
+      EXPECT_EQ(s->value(QStringLiteral("GlobalConfiguration/printf_direction"))
+                    .toString(),
+                QStringLiteral("File"))
+          << marker;
+    }
+    EXPECT_EQ(FileHash(ini), before) << marker;
   }
 }
 

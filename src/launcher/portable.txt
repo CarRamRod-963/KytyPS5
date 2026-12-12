@@ -1,0 +1,1 @@
+This file tells kyty_launcher to keep its settings in Kyty.ini in this folder. Kyty.ini is created when the launcher first saves; unpacking a newer release over this folder leaves it as it is.
