@@ -177,7 +177,9 @@ inline constexpr uint64_t ResizeHoldFrames  = 64;
 // address within ResizeChainFrames of the last re-creation, and larger requests served by the
 // smaller image because their extents kept alternating (TextureCache::ResizesHeldBack). And
 // texture requests given an image of their own beside a texture of another layout that holds
-// nothing but the same guest bytes (TextureCache::SharesGuestBytes).
+// nothing but the same guest bytes (TextureCache::SharesGuestBytes). And images an overlapping
+// request replaced although their GPU-written contents could not be kept (the texture cache logs
+// the first ones).
 enum class Count : uint8_t {
 	OtherExtent,
 	OwnImageCopied,
@@ -187,6 +189,7 @@ enum class Count : uint8_t {
 	RecreatedAgain,
 	ResizeHeldBack,
 	BesideGuestTexture,
+	ReplacedWithoutContents,
 	Total
 };
 
@@ -199,6 +202,7 @@ struct Counts {
 	uint64_t recreated_again      = 0;
 	uint64_t resize_held_back     = 0;
 	uint64_t beside_guest_texture = 0;
+	uint64_t replaced_lost        = 0;
 };
 
 [[nodiscard]] inline std::array<std::atomic<uint64_t>, static_cast<size_t>(Count::Total)>&
@@ -213,14 +217,16 @@ inline void Add(Count count) noexcept {
 
 [[nodiscard]] inline Counts Totals() noexcept {
 	const auto& slots = CountSlots();
-	return {slots[static_cast<size_t>(Count::OtherExtent)].load(std::memory_order_relaxed),
-	        slots[static_cast<size_t>(Count::OwnImageCopied)].load(std::memory_order_relaxed),
-	        slots[static_cast<size_t>(Count::OwnImageReplaced)].load(std::memory_order_relaxed),
-	        slots[static_cast<size_t>(Count::OwnImageShallower)].load(std::memory_order_relaxed),
-	        slots[static_cast<size_t>(Count::LargerOtherFormat)].load(std::memory_order_relaxed),
-	        slots[static_cast<size_t>(Count::RecreatedAgain)].load(std::memory_order_relaxed),
-	        slots[static_cast<size_t>(Count::ResizeHeldBack)].load(std::memory_order_relaxed),
-	        slots[static_cast<size_t>(Count::BesideGuestTexture)].load(std::memory_order_relaxed)};
+	return {
+	    slots[static_cast<size_t>(Count::OtherExtent)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::OwnImageCopied)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::OwnImageReplaced)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::OwnImageShallower)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::LargerOtherFormat)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::RecreatedAgain)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::ResizeHeldBack)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::BesideGuestTexture)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::ReplacedWithoutContents)].load(std::memory_order_relaxed)};
 }
 
 } // namespace Libs::Graphics::ExtentReport

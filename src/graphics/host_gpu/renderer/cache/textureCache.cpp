@@ -1324,6 +1324,9 @@ ImageId TextureCache::ReplaceOverlappedImage(ImageId cached_id, ImageId merged_i
 	const bool shared    = MemorySharedWithOtherContents(cached_id, merged_id);
 	const bool contents  = HoldsGpuContents(cached) && !cached.displaced;
 	const bool published = contents && !shared && BcAlias::Publish(*this, cached);
+	if (contents && !published) {
+		ExtentReport::Add(ExtentReport::Count::ReplacedWithoutContents);
+	}
 	if (contents && !published && m_replace_losses++ < MaxReplaceReports) {
 		LOGF_COLOR(Log::Color::BrightYellow,
 		           "TextureCache: replaced image 0x%016" PRIx64 " (%ux%ux%u) without its GPU "
