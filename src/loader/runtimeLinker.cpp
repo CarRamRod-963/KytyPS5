@@ -973,8 +973,9 @@ static void ReportGuestFaultMemory(const Common::HostException::ExceptionInfo& i
 		    return Libs::LibKernel::Memory::BackingRunEnd(address,
 		                                                  granule + GuestFaultPointerReach);
 	    });
-	report.interest         = {s->interest, interest.count};
-	report.interest_dropped = interest.dropped;
+	report.interest               = {s->interest, interest.count};
+	report.interest_dropped       = interest.dropped;
+	report.interest_dropped_kinds = interest.dropped_kinds;
 	// What the GPU caches hold there: the buffers and images over those bytes and whether the
 	// tracker has them write-protected or GPU-dirty.
 	GuestFaultLineCollector cache_lines(s->cache_lines);
@@ -983,14 +984,14 @@ static void ReportGuestFaultMemory(const Common::HostException::ExceptionInfo& i
 	    [](uint64_t begin, uint64_t end, Common::FaultReportLines* lines) {
 		    Libs::LibKernel::Memory::DescribeGpuResources(begin, end, lines);
 	    },
-	    &cache_lines);
+	    &cache_lines, &report.cache_ranges_left_out);
 	report.cache_lines         = cache_lines.Lines();
 	report.cache_lines_dropped = cache_lines.Dropped();
 	// The last store the emulator made into each granule around the fault, the registers and the
 	// mappings holding them, kept since the start: whether any store ever reached that memory.
 	const auto& last_stores = Common::LastGuestStores();
 	const auto  last_writes = CollectGuestFaultLastWrites(
-	    info.access_violation_vaddr, s->registers, &g_handled_faults, report.interest,
+	    info.access_violation_vaddr, s->registers, s->stack, report.indirect, &g_handled_faults,
 	    s->last_writes,
 	    [](uint64_t address) {
 		    const auto granule = address & ~(GuestFaultStoreGranule - 1);
@@ -1005,7 +1006,8 @@ static void ReportGuestFaultMemory(const Common::HostException::ExceptionInfo& i
 		    return last_stores.Read(granule, store);
 	    });
 	report.last_writes         = {s->last_writes, last_writes.count};
-	report.last_writes_dropped = last_writes.dropped;
+	report.last_writes_dropped       = last_writes.dropped;
+	report.last_writes_dropped_kinds = last_writes.dropped_kinds;
 	report.last_writes_lost    = last_stores.Dropped();
 	FormatGuestFaultMemory(report, &s->text);
 	Log::WriteToConsoleAndLog(s->text.View());
