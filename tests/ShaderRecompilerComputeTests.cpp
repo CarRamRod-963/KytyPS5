@@ -25536,6 +25536,159 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A texture binding applies the clear its color metadata names once; the
+  // image's later native writes make that code stale, and binding it again
+  // keeps what was rendered. So does an image created again from the bytes
+  // the collector wrote back when it deleted the rendered one (a compute pass
+  // of Saros writes a 1024x1024x32 volume whose stale keys then wiped it).
+  void CheckWrittenBackClearKeys() {
+    constexpr const char *name = "WrittenBackClearKeys";
+    constexpr uintptr_t base = 0x0000000206e00000ull;
+    constexpr uint64_t page = 0x10000;
+    constexpr uint64_t dcc_address = base + page;
+    constexpr uint32_t painted_bits = 0x3f800000u;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                2 * page, page, 0, &direct_offset) == 0,
+            "texture and metadata allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, 2 * page, 0x3, 0x10, direct_offset, 2 * page) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture and metadata mapping failed");
+    std::memset(reinterpret_cast<void *>(base), 0x5a, page);
+    std::memset(reinterpret_cast<void *>(dcc_address), 0xff, page);
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, 2 * page);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      // A 64x64 R32 float surface with DCC keys right after it.
+      const ShaderTextureResource descriptor{
+          {static_cast<uint32_t>(base >> 8u), 0xc1600000u, 0x000fc00fu,
+           0x91b00204u, 0, 0x00700000u,
+           0x002b0000u | (static_cast<uint32_t>(dcc_address >> 8u) << 24u),
+           static_cast<uint32_t>(dcc_address >> 16u)}};
+      ShaderRecompiler::IR::DescriptorValue value{};
+      value.dword_count = 8;
+      std::copy_n(descriptor.fields, 8, value.dwords.begin());
+      ShaderRecompiler::IR::ImageResource resource{};
+      resource.resource_class =
+          ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      resource.numeric_class = Prospero::TextureNumericClass::Float;
+      resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      resource.read = true;
+      const auto bind = [&] {
+        const auto texture =
+            RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        Require(name, "binding",
+                texture.image_id && cache.FindTexture(texture.image_id,
+                                                      texture.desc) != nullptr,
+                "the texture could not be bound");
+        return texture.image_id;
+      };
+
+      // The clear key (code 0: clear to 0) is applied to the image only.
+      WriteMetadata(context, dcc_address, page, 0);
+      const auto cleared = bind();
+      Require(name, "clear applied",
+              ReadCachedTexel(name, context, cleared, {63, 63, 0}) ==
+                  std::vector<u32>{0u},
+              "the DCC clear key was not applied");
+      // Rendered natively since: the key is stale.
+      vk::ClearValue painted{};
+      painted.color.float32 = std::array{1.0f, 0.0f, 0.0f, 0.0f};
+      TextureCacheTestAccess::ClearImage(
+          cache, scheduler.Current(), cleared,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, painted);
+      cache.MarkGpuWritten(cleared);
+      Require(name, "rendered kept",
+              bind() == cleared &&
+                  ReadCachedTexel(name, context, cleared, {63, 63, 0}) ==
+                      std::vector<u32>{painted_bits},
+              "binding again applied the stale key over the rendered image");
+
+      // The collector writes the image back and deletes it (the usage is far
+      // over the limit: recycled backings earlier cases left do not cover it).
+      RenderExecutorTestAccess::ResetBindings(executor);
+      TextureCacheTestAccess::ConfigureGarbageCollection(
+          cache, std::array{cleared}, 100, UINT64_MAX);
+      Require(name, "write-back",
+              TextureCacheTestAccess::CollectOverLimit(cache, 1ull << 40u, 0) ==
+                      1 &&
+                  !TextureCacheTestAccess::Contains(cache, cleared),
+              "the collection did not write back the rendered image");
+      const auto tick = scheduler.CurrentTick();
+      scheduler.Finish();
+      scheduler.WaitPriorityOperations(tick);
+      Require(name, "written-back bytes",
+              *reinterpret_cast<const uint32_t *>(base) == painted_bits,
+              "the write-back did not land in guest memory");
+
+      // Created again from those bytes, the image keeps them: the key is as
+      // stale for it as it was for the image written back.
+      const auto again = bind();
+      Require(name, "created again",
+              ReadCachedTexel(name, context, again, {0, 0, 0}) ==
+                      std::vector<u32>{painted_bits} &&
+                  ReadCachedTexel(name, context, again, {63, 63, 0}) ==
+                      std::vector<u32>{painted_bits},
+              "an image created from written-back bytes applied the stale "
+              "clear key over them");
+
+      // Not rendered since, it goes without a write-back (guest memory holds
+      // its bytes); the next image keeps them as well.
+      RenderExecutorTestAccess::ResetBindings(executor);
+      TextureCacheTestAccess::ConfigureGarbageCollection(
+          cache, std::array{again}, 100, UINT64_MAX);
+      Require(name, "freed unrendered",
+              TextureCacheTestAccess::CollectOverLimit(cache, 1ull << 40u, 0) ==
+                      1 &&
+                  !TextureCacheTestAccess::Contains(cache, again),
+              "the collection did not free the unrendered image");
+      scheduler.Finish();
+      const auto third = bind();
+      Require(name, "created a third time",
+              ReadCachedTexel(name, context, third, {63, 63, 0}) ==
+                  std::vector<u32>{painted_bits},
+              "an image created again after an unrendered one was freed "
+              "applied the stale clear key");
+
+      // A new clear (the guest writes the keys again) is honoured.
+      WriteMetadata(context, dcc_address, page, 0);
+      Require(name, "new clear",
+              bind() == third &&
+                  ReadCachedTexel(name, context, third, {63, 63, 0}) ==
+                      std::vector<u32>{0u},
+              "a clear written after the write-back was not applied");
+
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, 2 * page);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, 2 * page) == 0,
+            "texture mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                               2 * page) == 0,
+            "texture and metadata allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckPackedTextureComponents() {
     constexpr const char *name = "PackedTextureComponents";
     constexpr uintptr_t base = 0x0000000204200000ull;
@@ -75038,6 +75191,7 @@ int main(int argc, char **argv) {
     vulkan.CheckConsumedCpuStores();
     vulkan.CheckWatchedRangeWrites();
     vulkan.CheckUnmappedColorMetadata();
+    vulkan.CheckWrittenBackClearKeys();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--gpu-tiler-only") == 0) {
@@ -75327,6 +75481,7 @@ int main(int argc, char **argv) {
     vulkan.CheckDccConstantBlocks();
     vulkan.CheckSampledDccClear();
     vulkan.CheckUnmappedColorMetadata();
+    vulkan.CheckWrittenBackClearKeys();
     vulkan.CheckRenderExecutorColorDepthTileDiscovery();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckUnifiedTextureCacheFlow();
@@ -75418,6 +75573,7 @@ int main(int argc, char **argv) {
     vulkan.CheckDccConstantBlocks();
     vulkan.CheckSampledDccClear();
     vulkan.CheckUnmappedColorMetadata();
+    vulkan.CheckWrittenBackClearKeys();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
@@ -75813,6 +75969,7 @@ int main(int argc, char **argv) {
     vulkan.CheckDccConstantBlocks();
     vulkan.CheckSampledDccClear();
     vulkan.CheckUnmappedColorMetadata();
+    vulkan.CheckWrittenBackClearKeys();
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();

@@ -1451,7 +1451,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		// the bytes it had before the written-back image was rendered. Another image over that
 		// memory (Saros streams flipbook arrays into memory a transient target was written back
 		// from) takes what a buffer holds, the bytes later GPU writes put there.
-		const auto written_back = TakeWrittenBack(image.info);
+		const auto written_back = TakeWrittenBack(image);
 		if (written_back) {
 			m_scheduler.Wait(*written_back);
 			m_scheduler.WaitPriorityOperations(*written_back);
@@ -1470,15 +1470,22 @@ void TextureCache::InitializeImage(ImageId id) {
 	image.RefreshComplete();
 }
 
+TextureCache::WrittenBackMetadata
+TextureCache::WrittenBackMetadata::Of(const Image& image) noexcept {
+	return {image.native_write_sequence, image.metadata_read_sequence,
+	        image.metadata_write_sequence, image.unexpanded_clear};
+}
+
 void TextureCache::NoteWrittenBack(const GuestRange& range, uint64_t tick,
-                                   const WrittenBackLayout& layout) {
+                                   const WrittenBackLayout&   layout,
+                                   const WrittenBackMetadata& metadata) {
 	ForgetWrittenBack(range.address, range.size, false);
 	// Buffer writes test every record: the oldest go first (an image created over their memory
 	// then takes what a buffer holds of it, as before the record).
 	if (m_written_back.size() == MaxWrittenBack) {
 		m_written_back.erase(m_written_back.begin());
 	}
-	m_written_back.push_back({range, tick, layout});
+	m_written_back.push_back({range, tick, layout, metadata});
 }
 
 void TextureCache::ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok) {
@@ -1495,8 +1502,8 @@ void TextureCache::ForgetWrittenBack(uint64_t address, uint64_t size, bool cover
 	});
 }
 
-std::optional<uint64_t> TextureCache::TakeWrittenBack(const ImageInfo& info) {
-	const auto& range  = info.data;
+std::optional<uint64_t> TextureCache::TakeWrittenBack(Image& image) {
+	const auto& range  = image.info.data;
 	const auto  record = std::ranges::find_if(m_written_back, [&](const WrittenBack& entry) {
 		return entry.range.address <= range.address && range.End() <= entry.range.End();
 	});
@@ -1504,9 +1511,37 @@ std::optional<uint64_t> TextureCache::TakeWrittenBack(const ImageInfo& info) {
 		return std::nullopt;
 	}
 	const auto tick = record->tick;
-	const bool same = record->layout == WrittenBackLayout::Of(info);
-	m_written_back.erase(record);
-	return same ? std::optional<uint64_t> {tick} : std::nullopt;
+	if (record->layout != WrittenBackLayout::Of(image.info)) {
+		m_written_back.erase(record);
+		return std::nullopt;
+	}
+	// The record stays: until a buffer write or an unmap touches the memory, or another write-back
+	// replaces it, guest memory holds the image's latest bytes, also for the next image of this
+	// layout should this one be freed without being written back (it is not rendered meanwhile).
+	AdoptWrittenBackMetadata(image);
+	return tick;
+}
+
+void TextureCache::AdoptWrittenBackMetadata(Image& image) {
+	if (image.metadata_read_sequence != 0) {
+		return;
+	}
+	const auto& range  = image.info.data;
+	const auto  record = std::ranges::find_if(m_written_back, [&](const WrittenBack& entry) {
+		return entry.range.address <= range.address && range.End() <= entry.range.End() &&
+		       entry.layout == WrittenBackLayout::Of(image.info);
+	});
+	if (record == m_written_back.end()) {
+		return;
+	}
+	// The image starts from the written-back native contents, so it continues that image's
+	// metadata history: a clear code read before them stays stale.
+	const auto& metadata = record->metadata;
+	image.native_write_sequence =
+	    std::max(image.native_write_sequence, metadata.native_write_sequence);
+	image.metadata_read_sequence  = metadata.metadata_read_sequence;
+	image.metadata_write_sequence = metadata.metadata_write_sequence;
+	image.unexpanded_clear        = metadata.unexpanded_clear;
 }
 
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
@@ -1671,6 +1706,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	{
 		std::scoped_lock lock {m_lock};
 		auto&            image = m_slot_images[id];
+		AdoptWrittenBackMetadata(image);
 		expand_keys            = desc.type == BindingType::RenderTarget ||
 		                         (image.usage.render_target && covers(image.target_metadata));
 		// Rendering natively leaves the guest's metadata as it was, so a clear code already read
@@ -2805,11 +2841,11 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool held) {
 		    kept.size == 0 ? range.End() : std::clamp(kept.End(), kept_begin, range.End());
 		if (kept_begin > range.address) {
 			NoteWrittenBack({range.address, kept_begin - range.address}, m_scheduler.CurrentTick(),
-			                WrittenBackLayout::Of(image.info));
+			                WrittenBackLayout::Of(image.info), WrittenBackMetadata::Of(image));
 		}
 		if (kept_end < range.End()) {
 			NoteWrittenBack({kept_end, range.End() - kept_end}, m_scheduler.CurrentTick(),
-			                WrittenBackLayout::Of(image.info));
+			                WrittenBackLayout::Of(image.info), WrittenBackMetadata::Of(image));
 		}
 	}
 	m_scheduler.DeferPriorityOperation(

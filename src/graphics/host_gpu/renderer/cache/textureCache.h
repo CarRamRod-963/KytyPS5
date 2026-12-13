@@ -209,12 +209,24 @@ private:
 			        info.resources,    info.pitch, info.tile_mode};
 		}
 	};
+	// What the written-back image knew of its guest color metadata (Image::metadata_read_sequence
+	// and the fields beside it): a clear code it read before a later native write is stale, and
+	// so it is for an image created again from the stored bytes.
+	struct WrittenBackMetadata {
+		uint64_t   native_write_sequence   = 0;
+		uint64_t   metadata_read_sequence  = 0;
+		uint64_t   metadata_write_sequence = 0;
+		GuestRange unexpanded_clear {};
+
+		[[nodiscard]] static WrittenBackMetadata Of(const Image& image) noexcept;
+	};
 	// Guest memory an image write-back stored (it lands when its submission completes), with no
 	// buffer write recorded over it since: see TakeWrittenBack.
 	struct WrittenBack {
-		GuestRange        range;
-		uint64_t          tick;
-		WrittenBackLayout layout;
+		GuestRange          range;
+		uint64_t            tick;
+		WrittenBackLayout   layout;
+		WrittenBackMetadata metadata;
 	};
 	static constexpr size_t MaxWrittenBack = 256;
 
@@ -383,11 +395,16 @@ private:
 	                            uint64_t metadata_size, uint32_t layer);
 
 	// Write-back records (m_written_back): NoteWrittenBack adds one, ForgetWrittenBack drops those
-	// a buffer write or an unmap touches, TakeWrittenBack drops the one that contains an image's
-	// memory and returns its tick when the image has the layout of the image written back.
-	void NoteWrittenBack(const GuestRange& range, uint64_t tick, const WrittenBackLayout& layout);
+	// a buffer write or an unmap touches, TakeWrittenBack returns the tick of the one that contains
+	// an image's memory when the image has the layout of the image written back (and drops a record
+	// of another layout).
+	void NoteWrittenBack(const GuestRange& range, uint64_t tick, const WrittenBackLayout& layout,
+	                     const WrittenBackMetadata& metadata);
 	void ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok);
-	[[nodiscard]] std::optional<uint64_t> TakeWrittenBack(const ImageInfo& info);
+	[[nodiscard]] std::optional<uint64_t> TakeWrittenBack(Image& image);
+	// An image that has not read its color metadata yet takes the metadata state of the image
+	// written back from the memory it was created over (same layout).
+	void                        AdoptWrittenBackMetadata(Image& image);
 	void                        InitializeImage(ImageId id);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
