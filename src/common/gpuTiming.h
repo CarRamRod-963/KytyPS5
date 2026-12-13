@@ -99,6 +99,10 @@ inline constexpr size_t STALL_KIND_COUNT = static_cast<size_t>(StallKind::Count)
 
 [[nodiscard]] const char* StallKindName(StallKind kind) noexcept;
 
+// Readback copies by guest threads: not known (counts the buffer cache does not keep), not made
+// (--no-guest-thread-readbacks), made, or paused for being slower than GPU copies.
+enum class GuestCopyState : uint8_t { Unknown, Off, On, Paused };
+
 struct SyncCounts {
 	std::array<uint64_t, SYNC_REASON_COUNT> submits {};
 	std::array<uint64_t, SYNC_REASON_COUNT> waits {}; // Blocking waits on the GPU timeline.
@@ -124,6 +128,10 @@ struct SyncCounts {
 	uint64_t guest_copy_bytes = 0;
 	uint64_t guest_copy_ns    = 0;
 	uint64_t guest_copy_again = 0;
+	// Whether guest threads make the copies at the end of the counts (GuestCopyState), and how
+	// often they were paused for being slower than GPU copies (BufferCache::UpdateGuestCopyRule).
+	uint32_t guest_copy_state  = 0;
+	uint64_t guest_copy_pauses = 0;
 	// End-of-pipe labels written by the completion thread, and labels it handed to the GPU
 	// thread (watched pages, or behind such a label).
 	uint64_t labels_direct     = 0;
@@ -191,6 +199,12 @@ public:
 	void AddGuestCopyAgain() noexcept {
 		m_guest_copy_again.fetch_add(1, std::memory_order_relaxed);
 	}
+	void SetGuestCopyState(GuestCopyState state) noexcept {
+		if (state == GuestCopyState::Paused) {
+			m_guest_copy_pauses.fetch_add(1, std::memory_order_relaxed);
+		}
+		m_guest_copy_state.store(static_cast<uint32_t>(state), std::memory_order_relaxed);
+	}
 	void AddJoinedReadback(SyncReason reason) noexcept {
 		m_joined[Index(reason)].fetch_add(1, std::memory_order_relaxed);
 	}
@@ -257,6 +271,8 @@ private:
 	std::atomic<uint64_t>                                 m_guest_copy_bytes {};
 	std::atomic<uint64_t>                                 m_guest_copy_ns {};
 	std::atomic<uint64_t>                                 m_guest_copy_again {};
+	std::atomic<uint32_t>                                 m_guest_copy_state {};
+	std::atomic<uint64_t>                                 m_guest_copy_pauses {};
 	std::atomic<uint64_t>                                m_labels_direct {};
 	std::atomic<uint64_t>                                m_labels_gpu_thread {};
 	std::array<std::atomic<uint64_t>, BARRIER_KIND_COUNT> m_barriers {};

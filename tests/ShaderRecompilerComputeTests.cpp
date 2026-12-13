@@ -242,6 +242,36 @@ struct BufferCacheTestAccess {
     return cache.m_in_place_limit;
   }
 
+  // Judges two windows of copies of 4 KiB at 1 ms each against GPU copies of
+  // 1 us: the guest-thread copies pause (for 30 s from a time far ahead, so
+  // they stay paused for the test). GPU thread only.
+  static bool PauseGuestCopies(BufferCache &cache) {
+    using Rule = Libs::Graphics::InPlaceReadbacks::GuestCopyRule;
+    auto &rule = cache.m_guest_copy_rule;
+    rule = Rule{};
+    const std::vector<Libs::Graphics::InPlaceReadbacks::Sample> samples{
+        {4096, 1000, 1000}, {65536, 16000, 1000}};
+    rule.SetReference(samples);
+    Rule::Totals totals{cache.m_guest_copy_count.load(),
+                        cache.m_guest_copy_bytes.load(),
+                        cache.m_guest_copy_ns.load()};
+    int64_t now = int64_t{1} << 62;
+    (void)rule.Update(now, totals);
+    auto change = Rule::Change::None;
+    for (int window = 0; window < 2; window++) {
+      totals.copies += Rule::MinCopies;
+      totals.bytes += Rule::MinCopies * 4096;
+      totals.ns += Rule::MinCopies * 1'000'000;
+      now += Rule::WindowNs;
+      change = rule.Update(now, totals);
+    }
+    return change == Rule::Change::Paused && !rule.Active();
+  }
+
+  static void ResetGuestCopyRule(BufferCache &cache) {
+    cache.m_guest_copy_rule = {};
+  }
+
   static std::vector<Libs::Graphics::InPlaceReadbacks::Sample>
   MeasureReadbacks(BufferCache &cache) {
     return cache.MeasureReadbacks();
@@ -23034,6 +23064,70 @@ public:
           std::thread rest([&] { cache.ReadMemory(copied, 0x10000); });
           rest.join();
         }
+        // Copies slower than GPU copies pause: the GPU thread serves the
+        // readbacks again, and narrow readbacks without a choice of their own
+        // follow (a store reads back its window, not only its page).
+        guest_options.narrow_readbacks = std::nullopt;
+        Config::Load(guest_options);
+        bool paused = false;
+        gpu.SendCommandSync(
+            [&] { paused = BufferCacheTestAccess::PauseGuestCopies(cache); });
+        Require(name, "guest-thread copies pause", paused,
+                "copies slower than GPU copies did not pause");
+        for (const bool store : {false, true}) {
+          const uint32_t value = store ? 0x8a8a8a8au : 0x89898989u;
+          const uint64_t copied = base + (store ? 0xd0000 : 0x60000);
+          gpu.SendCommandSync([&] {
+            CommandProcessor processor(context, 0);
+            processor.BufferInit();
+            auto [buffer, offset] = cache.ObtainBuffer(copied, 0x10000, true);
+            buffer->Fill(offset, 0x10000, value);
+            scheduler.Flush();
+          });
+          gpu.SendCommandSync([&] {
+            CommandProcessor processor(context, 0);
+            processor.BufferInit();
+            auto [buffer, offset] =
+                cache.ObtainBuffer(base + 0xf8000, bytes, true);
+            buffer->Fill(offset, bytes, value);
+            scheduler.Flush();
+          });
+          const auto before_paused = Common::GpuTiming::Sync().Snapshot();
+          std::thread guest([&] {
+            if (store) {
+              cache.InvalidateMemory(copied + 0x4000, 4, true);
+            } else {
+              cache.ReadMemory(copied, bytes);
+            }
+          });
+          guest.join();
+          const auto paused_counts =
+              Common::GpuTiming::Sync().Snapshot().Since(before_paused);
+          uint32_t read = 0;
+          const auto read_bytes =
+              paused_counts.in_place_bytes + paused_counts.guest_copy_bytes;
+          Require(
+              name,
+              store ? "paused guest-thread store copy"
+                    : "paused guest-thread read copy",
+              paused_counts.guest_copies == 0 && paused_counts.in_place == 1 &&
+                  (!store || read_bytes > 0x1000) &&
+                  LibKernel::Memory::TryReadBacking(
+                      (store ? copied + 0x4000 : copied) + 4, &read,
+                      sizeof(read)) &&
+                  read == value,
+              "paused copies: " + std::to_string(paused_counts.guest_copies) +
+                  " copies, " + std::to_string(paused_counts.in_place) +
+                  " in place, " + std::to_string(read_bytes) + " bytes, " +
+                  std::to_string(paused_counts.TotalServed()) + " served, " +
+                  std::to_string(paused_counts.TotalSubmits()) + " submits, " +
+                  std::to_string(paused_counts.async_pages) + " async, value " +
+                  std::to_string(read));
+          std::thread rest([&] { cache.ReadMemory(copied, 0x10000); });
+          rest.join();
+        }
+        gpu.SendCommandSync(
+            [&] { BufferCacheTestAccess::ResetGuestCopyRule(cache); });
       }
       LoadTestConfig({});
       std::thread open_reader([&] { cache.ReadMemory(pending, bytes); });

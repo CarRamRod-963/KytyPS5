@@ -573,6 +573,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	GetBuffer(null_id).Fill(0, 16, 0);
 	UpdateGcMarks();
 	m_bda_lazy = Config::LazyBdaSyncEnabled();
+	Common::GpuTiming::Sync().SetGuestCopyState(Config::GuestThreadReadbacksEnabled()
+	                                                ? Common::GpuTiming::GuestCopyState::On
+	                                                : Common::GpuTiming::GuestCopyState::Off);
 	LOGF("GPU: lazy BDA synchronization: %s\n", m_bda_lazy ? "on" : "off");
 }
 
@@ -605,6 +608,9 @@ void BufferCache::ProbeInPlaceReadbacks() {
 	}
 	const auto decision = InPlaceReadbacks::Decide(mode, samples, MaxInPlaceReadback);
 	m_in_place_limit    = decision.max_bytes;
+	if (mode == Config::InPlaceReadbacks::Auto) {
+		m_guest_copy_rule.SetReference(samples);
+	}
 	m_in_place_probes_left--;
 	m_in_place_probe_wait = InPlaceProbeSpacing;
 	if (mode != Config::InPlaceReadbacks::Auto || !samples.empty()) {
@@ -635,6 +641,7 @@ void BufferCache::ConfirmInPlaceReadbacks() {
 	    InPlaceReadbacks::Decide(Config::InPlaceReadbacks::Auto, second, MaxInPlaceReadback)
 	        .max_bytes;
 	m_in_place_limit = decision.max_bytes;
+	m_guest_copy_rule.SetReference(combined);
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "In-place readbacks: probes 1 and 2, {} s apart, per size the faster of each:{} -> {} ({}; "
 	    "probe 1 alone {}, probe 2 alone {})\n",
@@ -830,6 +837,7 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 	           std::chrono::steady_clock::now() >= m_in_place_confirm_at) {
 		ConfirmInPlaceReadbacks();
 	}
+	UpdateGuestCopyRule();
 	struct Served {
 		uint64_t base   = 0;
 		uint64_t size   = 0;
@@ -874,18 +882,18 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 			// a window of its buffer (a fault read: the window around the faulting byte), which
 			// pays for a guest that reads on. A store (a label of the command processor, a guest
 			// write) needs its own pages, and a resource walk asks for all its ranges in one
-			// batch: with NarrowReadbacksEnabled they take only the tracker pages of the request
+			// batch: with NarrowReadbacks they take only the tracker pages of the request
 			// (a 4-byte label must not read back the 512 KiB the GPU wrote around it). Other
 			// invalidations keep the window: an unmap of part of a buffer publishes the
 			// GPU-written pages beside it.
 			const auto wanted_end = request.kind == GuestReadback::Kind::Around
 			                            ? request.vaddr + 1u
 			                            : request.vaddr + request.size;
-			const bool narrow     = Config::NarrowReadbacksEnabled() &&
-			                        ((request.kind == GuestReadback::Kind::Write &&
-			                          request.reason == Common::GpuTiming::SyncReason::CpuWrite) ||
-			                         (request.kind == GuestReadback::Kind::Read &&
-			                          request.reason == Common::GpuTiming::SyncReason::WalkRead));
+			const bool narrow =
+			    NarrowReadbacks() && ((request.kind == GuestReadback::Kind::Write &&
+			                           request.reason == Common::GpuTiming::SyncReason::CpuWrite) ||
+			                          (request.kind == GuestReadback::Kind::Read &&
+			                           request.reason == Common::GpuTiming::SyncReason::WalkRead));
 			if (narrow) {
 				const auto start = std::max(Common::AlignDown(request.vaddr, TRACKER_PAGE_SIZE),
 				                            buffer.CpuAddress());
@@ -1083,6 +1091,9 @@ void BufferCache::DrainPublished() {
 
 bool BufferCache::HandOffGuestCopy(const GuestReadback& request, Buffer& buffer, BufferId id,
                                    uint64_t base, uint64_t size) {
+	if (!m_guest_copy_rule.Active()) {
+		return false;
+	}
 	auto copy  = std::make_shared<GuestCopy>();
 	copy->base = base;
 	copy->size = size;
@@ -1181,13 +1192,59 @@ void BufferCache::RunGuestCopy(GuestCopy& copy) {
 			m_published.insert(m_published.end(), published.begin(), published.end());
 			m_published_pending.store(true, std::memory_order_release);
 		}
-		Common::GpuTiming::Sync().AddGuestCopy(copied,
-		                                       std::chrono::duration_cast<std::chrono::nanoseconds>(
-		                                           std::chrono::steady_clock::now() - copy_start)
-		                                           .count());
+		const auto copy_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                         std::chrono::steady_clock::now() - copy_start)
+		                         .count();
+		Common::GpuTiming::Sync().AddGuestCopy(copied, copy_ns);
+		m_guest_copy_count.fetch_add(1, std::memory_order_relaxed);
+		m_guest_copy_bytes.fetch_add(copied, std::memory_order_relaxed);
+		m_guest_copy_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(copy_ns, 0)),
+		                          std::memory_order_relaxed);
 	}
 	copy.finished.store(true, std::memory_order_release);
 	copy.finished.notify_all();
+}
+
+void BufferCache::UpdateGuestCopyRule() {
+	if (!Config::GuestThreadReadbacksEnabled()) {
+		return;
+	}
+	const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                     std::chrono::steady_clock::now().time_since_epoch())
+	                     .count();
+	const InPlaceReadbacks::GuestCopyRule::Totals totals {
+	    m_guest_copy_count.load(std::memory_order_relaxed),
+	    m_guest_copy_bytes.load(std::memory_order_relaxed),
+	    m_guest_copy_ns.load(std::memory_order_relaxed)};
+	const auto change = m_guest_copy_rule.Update(now, totals);
+	if (change == InPlaceReadbacks::GuestCopyRule::Change::None) {
+		return;
+	}
+	Common::GpuTiming::Sync().SetGuestCopyState(m_guest_copy_rule.Active()
+	                                                ? Common::GpuTiming::GuestCopyState::On
+	                                                : Common::GpuTiming::GuestCopyState::Paused);
+	if (change == InPlaceReadbacks::GuestCopyRule::Change::Resumed) {
+		Log::WriteToConsoleAndLog("Guest-thread readbacks: copies tried again\n");
+		return;
+	}
+	const auto& last = m_guest_copy_rule.Last();
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Guest-thread readbacks: copies paused for {} s: {} copies of {:.1f} KiB took {:.0f} us "
+	    "each ({:.0f} MB/s), a GPU copy {:.0f} us; the GPU thread serves the readbacks\n",
+	    m_guest_copy_rule.PauseNs() / 1'000'000'000, last.copies.copies,
+	    static_cast<double>(last.copies.bytes) / 1024.0 / static_cast<double>(last.copies.copies),
+	    static_cast<double>(last.mean_ns) / 1e3,
+	    last.copies.ns != 0
+	        ? static_cast<double>(last.copies.bytes) * 1e3 / static_cast<double>(last.copies.ns)
+	        : 0.0,
+	    static_cast<double>(last.copy_ns) / 1e3));
+}
+
+bool BufferCache::NarrowReadbacks() const {
+	if (Config::NarrowReadbacksChosen()) {
+		return Config::NarrowReadbacksEnabled();
+	}
+	return Config::GuestThreadReadbacksEnabled() && m_guest_copy_rule.Active();
 }
 
 void BufferCache::WaitGuestCopies(BufferId id) {

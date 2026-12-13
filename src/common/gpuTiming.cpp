@@ -110,6 +110,10 @@ void SyncCounts::Merge(const SyncCounts& other) noexcept {
 	guest_copy_bytes += other.guest_copy_bytes;
 	guest_copy_ns += other.guest_copy_ns;
 	guest_copy_again += other.guest_copy_again;
+	if (other.guest_copy_state != static_cast<uint32_t>(GuestCopyState::Unknown)) {
+		guest_copy_state = other.guest_copy_state;
+	}
+	guest_copy_pauses += other.guest_copy_pauses;
 	async_deferred += other.async_deferred;
 	labels_direct += other.labels_direct;
 	labels_gpu_thread += other.labels_gpu_thread;
@@ -152,6 +156,8 @@ SyncCounts SyncCounts::Since(const SyncCounts& earlier) const noexcept {
 	delta.guest_copy_bytes  = guest_copy_bytes - earlier.guest_copy_bytes;
 	delta.guest_copy_ns     = guest_copy_ns - earlier.guest_copy_ns;
 	delta.guest_copy_again  = guest_copy_again - earlier.guest_copy_again;
+	delta.guest_copy_state  = guest_copy_state;
+	delta.guest_copy_pauses = guest_copy_pauses - earlier.guest_copy_pauses;
 	delta.async_deferred    = async_deferred - earlier.async_deferred;
 	delta.labels_direct     = labels_direct - earlier.labels_direct;
 	delta.labels_gpu_thread = labels_gpu_thread - earlier.labels_gpu_thread;
@@ -224,6 +230,8 @@ SyncCounts SyncCounters::Snapshot() const noexcept {
 	counts.guest_copy_bytes  = m_guest_copy_bytes.load(std::memory_order_relaxed);
 	counts.guest_copy_ns     = m_guest_copy_ns.load(std::memory_order_relaxed);
 	counts.guest_copy_again  = m_guest_copy_again.load(std::memory_order_relaxed);
+	counts.guest_copy_state       = m_guest_copy_state.load(std::memory_order_relaxed);
+	counts.guest_copy_pauses      = m_guest_copy_pauses.load(std::memory_order_relaxed);
 	counts.async_deferred    = m_async_deferred.load(std::memory_order_relaxed);
 	counts.labels_direct     = m_labels_direct.load(std::memory_order_relaxed);
 	counts.labels_gpu_thread = m_labels_gpu_thread.load(std::memory_order_relaxed);
@@ -401,11 +409,21 @@ namespace {
 
 std::string SyncSuffix(const Summary& summary) {
 	const double scale = summary.seconds > 0.0 ? 1.0 / summary.seconds : 0.0;
-	char         tail[640];
+	// The state of the guest-thread copies where the counts hold it (not in the present queue's).
+	char       copy_state[48] = "";
+	const auto state          = static_cast<GuestCopyState>(summary.sync.guest_copy_state);
+	if (state != GuestCopyState::Unknown) {
+		std::snprintf(copy_state, sizeof(copy_state), "; %s, %llu pauses",
+		              state == GuestCopyState::On       ? "on"
+		              : state == GuestCopyState::Paused ? "paused"
+		                                                : "off",
+		              static_cast<unsigned long long>(summary.sync.guest_copy_pauses));
+	}
+	char tail[704];
 	std::snprintf(tail, sizeof(tail),
 	              ", empty flushes skipped %.0f/s, readbacks served by submitted downloads %.0f/s, "
 	              "read in place %.0f/s (%.0f KiB/s, %.1f ms/s), copied by guest threads %.0f/s "
-	              "(%.0f KiB/s, %.1f ms/s, %.0f/s asked again), "
+	              "(%.0f KiB/s, %.1f ms/s, %.0f/s asked again%s), "
 	              "readbacks joined to another's submission %.0f/s, async download pages %.0f/s, "
 	              "skipped over cap %.0f/s, labels on completion %.0f/s, via the GPU thread %.0f/s",
 	              static_cast<double>(summary.sync.TotalSkipped()) * scale,
@@ -416,7 +434,7 @@ std::string SyncSuffix(const Summary& summary) {
 	              static_cast<double>(summary.sync.guest_copies) * scale,
 	              static_cast<double>(summary.sync.guest_copy_bytes) / 1024.0 * scale,
 	              static_cast<double>(summary.sync.guest_copy_ns) / 1e6 * scale,
-	              static_cast<double>(summary.sync.guest_copy_again) * scale,
+	              static_cast<double>(summary.sync.guest_copy_again) * scale, copy_state,
 	              static_cast<double>(summary.sync.TotalJoined()) * scale,
 	              static_cast<double>(summary.sync.async_pages) * scale,
 	              static_cast<double>(summary.sync.async_deferred) * scale,

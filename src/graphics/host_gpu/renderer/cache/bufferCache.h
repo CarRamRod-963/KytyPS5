@@ -396,6 +396,16 @@ private:
 	std::mutex                              m_guest_readbacks_mutex;
 	std::vector<GuestReadback>              m_guest_readbacks;
 	std::vector<std::shared_ptr<GuestCopy>> m_guest_copies; // Handed over, maybe unfinished.
+	// GPU thread: pauses the copies while they cost the guest threads more than GPU copies
+	// (InPlaceReadbacks::GuestCopyRule), from the running totals RunGuestCopy keeps; logs a change.
+	void                            UpdateGuestCopyRule();
+	InPlaceReadbacks::GuestCopyRule m_guest_copy_rule;
+	std::atomic<uint64_t>           m_guest_copy_count {0};
+	std::atomic<uint64_t>           m_guest_copy_bytes {0};
+	std::atomic<uint64_t>           m_guest_copy_ns {0};
+	// Whether stores and resource walks read back only their tracker pages: as chosen, or, without
+	// a choice, while guest threads make the copies (the many small readbacks pay off only then).
+	[[nodiscard]] bool NarrowReadbacks() const;
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;

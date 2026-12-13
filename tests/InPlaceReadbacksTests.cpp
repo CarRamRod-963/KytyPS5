@@ -174,12 +174,172 @@ void TestCombine() {
         "probes of other sizes are not combined");
 }
 
+using Libs::Graphics::InPlaceReadbacks::CopyNs;
+using Libs::Graphics::InPlaceReadbacks::GuestCopyRule;
+constexpr int64_t Second = 1'000'000'000;
+
+void TestCopyNs() {
+  const auto host = Host(1500, 60, 10000);
+  Check(CopyNs({}, 4 * KiB) == 0, "no samples, no copy time");
+  Check(CopyNs(host, 1) == host.front().copy_ns,
+        "below the smallest size: its time");
+  Check(CopyNs(host, 4 * Limit) == host.back().copy_ns,
+        "above the largest size: its time");
+  Check(CopyNs(host, 16 * KiB) == host[1].copy_ns, "a sampled size: its time");
+  const auto mid = CopyNs(host, 10 * KiB);
+  Check(mid > host[0].copy_ns && mid < host[1].copy_ns,
+        "between two sizes: between their times");
+}
+
+// A guest thread's copies: `count` of `bytes` each at `us` microseconds.
+GuestCopyRule::Totals Add(GuestCopyRule::Totals totals, uint64_t count,
+                          uint64_t bytes, double us) {
+  totals.copies += count;
+  totals.bytes += count * bytes;
+  totals.ns += static_cast<uint64_t>(static_cast<double>(count) * us * 1e3);
+  return totals;
+}
+
+void TestGuestCopyRule() {
+  constexpr uint64_t N = 2 * GuestCopyRule::MinCopies;
+  // GPU copies of ~60 us. Copies of 4 KiB at 13 us (a fast host) stay on, and
+  // so do copies up to 1.5 times as slow as a GPU copy (80 us).
+  for (const double us : {13.0, 80.0}) {
+    GuestCopyRule rule;
+    rule.SetReference(Host(1500, 60, 10000));
+    GuestCopyRule::Totals totals;
+    int64_t now = 0;
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::None, "start");
+    for (int i = 0; i < 20; i++) {
+      totals = Add(totals, N, 4 * KiB, us);
+      now += Second;
+      Check(rule.Update(now, totals) == GuestCopyRule::Change::None &&
+                rule.Active(),
+            "copies cheaper than 1.5 GPU copies stay on");
+    }
+  }
+  // Copies of 4 KiB at 200 us (the issue #23 host): paused after two windows,
+  // tried again after the pause, the pause doubling while a try fails.
+  {
+    GuestCopyRule rule;
+    rule.SetReference(Host(100, 60, 10000));
+    GuestCopyRule::Totals totals;
+    int64_t now = 0;
+    (void)rule.Update(now, totals);
+    totals = Add(totals, N, 4 * KiB, 200);
+    now += Second / 2;
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::None &&
+              rule.Active(),
+          "no judgement before a whole window");
+    now += Second / 2;
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::None &&
+              rule.Active(),
+          "one slow window does not pause");
+    Check(rule.Last().mean_ns == 200'000 && rule.Last().copy_ns > 60'000 &&
+              rule.Last().copy_ns < 70'000,
+          "the judged window holds the mean copy and the GPU copy time");
+    totals = Add(totals, N, 4 * KiB, 200);
+    now += Second;
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::Paused &&
+              !rule.Active(),
+          "two slow windows in a row pause");
+    now += GuestCopyRule::FirstPauseNs - 1;
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::None &&
+              !rule.Active(),
+          "the pause lasts its time");
+    now += 1;
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::Resumed &&
+              rule.Active(),
+          "tried again after the pause");
+    totals = Add(totals, N, 4 * KiB, 200);
+    now += Second;
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::Paused,
+          "a try that fails its first window pauses again");
+    Check(rule.PauseNs() == 2 * GuestCopyRule::FirstPauseNs,
+          "a failed try doubles the pause");
+    for (int i = 0; i < 10; i++) {
+      now += rule.PauseNs();
+      (void)rule.Update(now, totals);
+      totals = Add(totals, N, 4 * KiB, 200);
+      now += Second;
+      (void)rule.Update(now, totals);
+    }
+    Check(rule.PauseNs() == GuestCopyRule::MaxPauseNs, "the pause is capped");
+    // The host got faster: the try passes, the pause starts over.
+    now += rule.PauseNs();
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::Resumed, "tried");
+    totals = Add(totals, N, 4 * KiB, 13);
+    now += Second;
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::None &&
+              rule.Active(),
+          "a passing try keeps the copies");
+    Check(rule.PauseNs() == GuestCopyRule::FirstPauseNs,
+          "a passing try resets the pause");
+  }
+  // Slow windows apart (a load, a busy moment) never pause; two in a row
+  // pause for the first pause only.
+  {
+    GuestCopyRule rule;
+    rule.SetReference(Host(1500, 60, 10000));
+    GuestCopyRule::Totals totals;
+    int64_t now = 0;
+    (void)rule.Update(now, totals);
+    for (int i = 0; i < 9; i++) { // Ends with a fast window.
+      totals = Add(totals, N, 4 * KiB, i % 2 == 0 ? 13 : 120);
+      now += Second;
+      Check(rule.Update(now, totals) == GuestCopyRule::Change::None &&
+                rule.Active(),
+            "slow windows between fast ones do not pause");
+    }
+    totals = Add(totals, N, 4 * KiB, 120);
+    now += Second;
+    (void)rule.Update(now, totals);
+    totals = Add(totals, N, 4 * KiB, 120);
+    now += Second;
+    Check(rule.Update(now, totals) == GuestCopyRule::Change::Paused,
+          "two slow windows in a row pause");
+    Check(rule.PauseNs() == GuestCopyRule::FirstPauseNs,
+          "a first pause is the shortest");
+  }
+  // Too few copies are never judged, and old ones do not pile up.
+  {
+    GuestCopyRule rule;
+    rule.SetReference(Host(100, 60, 10000));
+    GuestCopyRule::Totals totals;
+    int64_t now = 0;
+    (void)rule.Update(now, totals);
+    for (int i = 0; i < 30; i++) {
+      totals = Add(totals, GuestCopyRule::MinCopies / 16, 4 * KiB, 200);
+      now += Second;
+      Check(rule.Update(now, totals) == GuestCopyRule::Change::None &&
+                rule.Active(),
+            "a window of too few copies is not judged");
+    }
+  }
+  // Without a probe there is nothing to compare with: copies stay on.
+  {
+    GuestCopyRule rule;
+    GuestCopyRule::Totals totals;
+    int64_t now = 0;
+    (void)rule.Update(now, totals);
+    for (int i = 0; i < 5; i++) {
+      totals = Add(totals, N, 4 * KiB, 900);
+      now += Second;
+      Check(rule.Update(now, totals) == GuestCopyRule::Change::None &&
+                rule.Active(),
+            "no reference: copies stay on");
+    }
+  }
+}
+
 } // namespace
 
 int main() {
   TestModes();
   TestAuto();
   TestCombine();
+  TestCopyNs();
+  TestGuestCopyRule();
   std::printf("InPlaceReadbacksTests: all passed\n");
   return 0;
 }
