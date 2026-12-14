@@ -1,5 +1,6 @@
 // Reading launcher settings: keys a section does not hold take their defaults.
 #include "configuration.h"
+#include "gameContent.h"
 #include "settingsLocation.h"
 
 #include <QCryptographicHash>
@@ -279,6 +280,39 @@ TEST(LauncherSettingsLocation, AnExistingFileIsUsedAndOnlyReadOnOpen) {
     }
     EXPECT_EQ(FileHash(ini), before) << marker;
   }
+}
+
+// A dump's "decrypted" subfolder holds an eboot.bin but is not a game: the game
+// folder above it is. Other folders with an eboot.bin stay games.
+TEST(LauncherGameFolders, ASubfolderOfAGameIsNotAGame) {
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  QDir root(dir.path());
+  ASSERT_TRUE(root.mkpath(QStringLiteral("game/sce_sys")));
+  ASSERT_TRUE(root.mkpath(QStringLiteral("game/decrypted")));
+  ASSERT_TRUE(root.mkpath(QStringLiteral("homebrew")));
+  ASSERT_TRUE(root.mkpath(QStringLiteral("game/update/sce_sys")));
+  WriteFile(root.filePath(QStringLiteral("game/eboot.bin")), "elf");
+  WriteFile(root.filePath(QStringLiteral("game/sce_sys/param.json")), "{}");
+  WriteFile(root.filePath(QStringLiteral("game/decrypted/eboot.bin")), "elf");
+  WriteFile(root.filePath(QStringLiteral("homebrew/eboot.bin")), "elf");
+  WriteFile(root.filePath(QStringLiteral("game/update/eboot.bin")), "elf");
+  WriteFile(root.filePath(QStringLiteral("game/update/sce_sys/param.json")),
+            "{}");
+
+  EXPECT_TRUE(GameContent::IsSubfolderOfGame(
+      root.filePath(QStringLiteral("game/decrypted"))));
+  EXPECT_FALSE(
+      GameContent::IsSubfolderOfGame(root.filePath(QStringLiteral("game"))));
+  EXPECT_FALSE(GameContent::IsSubfolderOfGame(
+      root.filePath(QStringLiteral("homebrew"))));
+  EXPECT_FALSE(GameContent::IsSubfolderOfGame(
+      root.filePath(QStringLiteral("game/update"))));
+
+  // Without the game's eboot.bin the folder above is no game either.
+  ASSERT_TRUE(QFile::remove(root.filePath(QStringLiteral("game/eboot.bin"))));
+  EXPECT_FALSE(GameContent::IsSubfolderOfGame(
+      root.filePath(QStringLiteral("game/decrypted"))));
 }
 
 int main(int argc, char **argv) {

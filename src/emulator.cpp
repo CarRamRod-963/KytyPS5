@@ -163,6 +163,13 @@ void Run(const RunOptions& options) {
 	Init(options.config, param_json, subsystems);
 
 	PrintSystemInfo();
+	if (!Common::File::IsFileExisting(param_json)) {
+		// The game still starts: some titles and homebrew have no param.json.
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Warning: the game folder {} has no sce_sys/param.json. A game folder holds eboot.bin "
+		    "and the sce_sys folder; a dump's \"decrypted\" subfolder is not the game folder.\n",
+		    Common::PathToGenericString(options.app0_dir)));
+	}
 	std::string title_id;
 	Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id);
 	if (title_id.empty()) {

@@ -768,7 +768,8 @@ void ConfigurationListWidget::ScanGameDirectory() {
 			QDir game_dir = pending_dirs.takeFirst();
 			scan_archives(game_dir, root);
 
-			if (game_dir.exists(eboot_name)) {
+			if (game_dir.exists(eboot_name) &&
+			    !GameContent::IsSubfolderOfGame(game_dir.absolutePath())) {
 				const QString game_path        = NormalizeGameDirectory(game_dir.absolutePath());
 				const QString legacy_game_path = root.relativeFilePath(game_dir.absolutePath());
 				add_game(game_dir.absolutePath(), game_path, legacy_game_path, game_dir.dirName(),
