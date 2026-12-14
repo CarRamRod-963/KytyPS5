@@ -303,6 +303,22 @@ void TestDiagnosticMarker() {
         "the newest marker is taken");
 }
 
+// The on-screen sign shows the newest marker for SignNs after its press.
+void TestDiagnosticMarkerSign() {
+  using Marker = Common::DiagnosticMarker;
+  constexpr uint64_t t0 = 1'000'000'000'000ull;
+  const auto number = Marker::Request(t0);
+  Check(Marker::Shown(t0) == number, "the sign shows at the press");
+  Check(Marker::Shown(t0 + Marker::SignNs - 1) == number,
+        "the sign shows until its time is up");
+  Check(Marker::Shown(t0 + Marker::SignNs) == 0, "the sign goes away");
+  Check(Marker::Shown(t0 - 1) == 0, "no sign before the press");
+  const auto next = Marker::Request(t0 + Marker::SignNs + 5);
+  Check(Marker::Shown(t0 + Marker::SignNs + 6) == next,
+        "a later press shows its own number");
+  Marker::TakePending();
+}
+
 } // namespace
 
 int main() {
@@ -313,6 +329,7 @@ int main() {
   TestHeldSlots();
   TestReportSchedule();
   TestDiagnosticMarker();
+  TestDiagnosticMarkerSign();
   std::printf("BindlessTranslationTests: all tests passed\n");
   return 0;
 }

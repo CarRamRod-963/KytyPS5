@@ -1,6 +1,7 @@
 #include "graphics/presentation/systemOverlay.h"
 
 #include "common/assert.h"
+#include "common/diagnosticMarker.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/localization.h"
@@ -29,6 +30,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <fmt/format.h>
@@ -710,11 +712,13 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor        = GetHostInputTouchPadVisualState();
+	const auto marker        = Common::DiagnosticMarker::Shown(Common::DiagnosticMarker::NowNs());
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
-	            cursor.enabled,
+	            cursor.enabled || marker != 0,
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
-	            PerformanceOverlayRevision()};
+	            PerformanceOverlayRevision() +
+	            (static_cast<decltype(core.revision)>(marker) << 8u)};
 }
 
 bool ProcessSystemOverlayInput(const SDL_Event& event) {
@@ -1702,6 +1706,33 @@ struct SystemOverlay::Impl {
 		}
 	}
 
+	// "Marker N" in the top left corner for a moment after the marker key, so that a player in
+	// fullscreen knows the mark was taken.
+	static void DrawMarkerSign(vk::Extent2D frame_extent, float min_top) {
+		const auto number = Common::DiagnosticMarker::Shown(Common::DiagnosticMarker::NowNs());
+		if (number == 0) {
+			return;
+		}
+		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
+		                                        static_cast<float>(frame_extent.height) / 1080.0f),
+		                               0.65f, 1.25f);
+		char        text[32];
+		const int   length = std::snprintf(text, sizeof(text), "Marker %u", number);
+		const float size   = 28.0f * scale;
+		const float pad    = 12.0f * scale;
+		const auto extent = ImGui::GetFont()->CalcTextSizeA(size, std::numeric_limits<float>::max(),
+		                                                    0.0f, text, text + length);
+		const ImVec2 top_left {32.0f * scale, std::max(32.0f * scale, min_top + 12.0f)};
+		const ImVec2 bottom_right {top_left.x + extent.x + 2.0f * pad,
+		                           top_left.y + extent.y + 2.0f * pad};
+		auto*        draw = ImGui::GetForegroundDrawList();
+		draw->AddRectFilled(top_left, bottom_right, IM_COL32(24, 26, 32, 235), 10.0f * scale);
+		draw->AddRect(top_left, bottom_right, IM_COL32(255, 210, 80, 255), 10.0f * scale,
+		              ImDrawFlags_RoundCornersAll, 2.0f);
+		draw->AddText(nullptr, size, {top_left.x + pad, top_left.y + pad},
+		              IM_COL32(255, 255, 255, 255), text, text + length);
+	}
+
 	void DrawTrophyNotification(vk::Extent2D frame_extent, Clock::time_point now, float min_top) {
 		std::erase_if(retired_trophy_images, [](const auto& texture) {
 			if (texture->Status != ImTextureStatus_Destroyed) {
@@ -1838,7 +1869,8 @@ struct SystemOverlay::Impl {
 		const auto now = Clock::now();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled()) {
+		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
+		    Common::DiagnosticMarker::Shown(Common::DiagnosticMarker::NowNs()) == 0) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1879,6 +1911,7 @@ struct SystemOverlay::Impl {
 			}
 		}
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
+		DrawMarkerSign(frame_extent, performance_bottom);
 		DrawTouchPadCursor(GetHostInputTouchPadVisualState());
 		ImGui::Render();
 		extent = frame_extent;

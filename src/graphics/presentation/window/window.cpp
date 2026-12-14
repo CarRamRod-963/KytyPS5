@@ -1030,6 +1030,11 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 	    (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""),
 	    device_name, processor_name, frame_num, current_fps);
 
+	if (const auto marker = Common::DiagnosticMarker::Shown(Common::DiagnosticMarker::NowNs());
+	    marker != 0) {
+		text += fmt::format(" | Marker {}", marker);
+	}
+
 	SDL_SetWindowTitle(window, text.c_str());
 }
 
