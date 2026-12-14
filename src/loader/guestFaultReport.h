@@ -63,6 +63,26 @@ struct GuestFaultReport {
 
 inline constexpr size_t GuestFaultCodeBefore = 48;
 
+// The file name of a module path written with either separator.
+[[nodiscard]] inline std::string_view HostModuleName(std::string_view path) {
+	const auto slash = path.find_last_of("/\\");
+	return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+// One host frame: "module+offset (pc)", or the bare pc when no module holds it (code generated
+// at run time, guest code). A frame inside a driver names the library and its offset, which
+// stays meaningful without the driver's symbols.
+template <typename Text>
+void AppendHostFrame(Text* out, int depth, std::string_view module_path, uint64_t module_base,
+                     uint64_t pc) {
+	const auto name = HostModuleName(module_path);
+	if (module_base != 0 && !name.empty() && pc >= module_base) {
+		out->Append("  {:2} {}+0x{:x} (0x{:016x})\n", depth, name, pc - module_base, pc);
+	} else {
+		out->Append("  {:2} 0x{:016x}\n", depth, pc);
+	}
+}
+
 inline void FormatGuestFaultReport(const GuestFaultReport& report, GuestFaultText* out) {
 	out->Append("--- Guest fault context ---\nthread: {}\n", report.thread);
 	if (const auto* info = report.info; info != nullptr) {

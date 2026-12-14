@@ -29,6 +29,36 @@ bool Contains(const std::string &text, const char *part) {
   return text.find(part) != std::string::npos;
 }
 
+// Host frames name the module (either path separator) and the offset in it;
+// an address no module holds prints bare.
+void TestHostFrames() {
+  Check(Loader::HostModuleName("/usr/lib64/libnvidia-eglcore.so.620.85.02") ==
+            "libnvidia-eglcore.so.620.85.02",
+        "module name after /");
+  Check(Loader::HostModuleName("C:\\Windows\\System32\\nvoglv64.dll") ==
+            "nvoglv64.dll",
+        "module name after a backslash");
+  Check(Loader::HostModuleName("kyty_emulator") == "kyty_emulator",
+        "module name without a directory");
+
+  Loader::GuestFaultText text;
+  Loader::AppendHostFrame(&text, 0, "/usr/lib64/libnvidia-eglcore.so.620.85.02",
+                          0x7f0000000000ull, 0x7f0000a43b8aull);
+  Loader::AppendHostFrame(&text, 12, "", 0, 0x9001ff0fcull);
+  Loader::AppendHostFrame(&text, 3, "C:\\bin\\kyty_emulator.exe",
+                          0x140000000ull, 0x140123456ull);
+  Loader::AppendHostFrame(&text, 4, "lib.so", 0x2000, 0x1000);
+  const std::string out(text.View());
+  Check(Contains(out, "   0 libnvidia-eglcore.so.620.85.02+0xa43b8a "
+                      "(0x00007f0000a43b8a)\n"),
+        "driver frame as module+offset");
+  Check(Contains(out, "  12 0x00000009001ff0fc\n"), "frame without a module");
+  Check(Contains(out, "   3 kyty_emulator.exe+0x123456 (0x0000000140123456)\n"),
+        "executable frame");
+  Check(Contains(out, "   4 0x0000000000001000\n"),
+        "pc below the module base prints bare");
+}
+
 void TestFullReport() {
   Common::HostException::ExceptionInfo info;
   info.exception_address = 0x9001ff0fcull;
@@ -1766,6 +1796,7 @@ int main() {
   TestGuestStoreLastWrites();
   TestLastWriteReport();
   TestKindOrderedCaps();
+  TestHostFrames();
   std::printf("GuestFaultReportTests: all cases passed\n");
   return 0;
 }

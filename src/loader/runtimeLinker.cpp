@@ -52,6 +52,8 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
+#include <dlfcn.h>
+#include <execinfo.h>
 #endif
 
 namespace Libs::LibKernel {
@@ -627,33 +629,50 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+// The loaded module (executable, DLL or shared library) holding a host address: its path and
+// load base, or base 0 when none does (guest code, code generated at run time).
+static uint64_t HostModuleOf(uint64_t pc, char* path, size_t path_size) {
+	path[0] = '\0';
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	void* module_base = nullptr;
+	if (RtlPcToFileHeader(reinterpret_cast<void*>(pc), &module_base) == nullptr) {
+		return 0;
+	}
+	GetModuleFileNameA(static_cast<HMODULE>(module_base), path, static_cast<DWORD>(path_size));
+	return reinterpret_cast<uint64_t>(module_base);
+#else
+	Dl_info module {};
+	if (dladdr(reinterpret_cast<void*>(pc), &module) == 0 || module.dli_fbase == nullptr) {
+		return 0;
+	}
+	if (module.dli_fname != nullptr) {
+		std::snprintf(path, path_size, "%s", module.dli_fname);
+	}
+	return reinterpret_cast<uint64_t>(module.dli_fbase);
+#endif
+}
+
+static void AppendHostFrameOf(Loader::GuestFaultText* out, int depth, uint64_t pc) {
+	char       path[512];
+	const auto base = HostModuleOf(pc, path, sizeof(path));
+	Loader::AppendHostFrame(out, depth, path, base, pc);
+}
+
 // Host frames above the fault, as module+offset: a fault raised from inside the host (a
-// software-originated exception in ntdll, a library call on a guest thread) names no guest
-// code, and the unwinder walks through the exception dispatcher back to the frame that
-// faulted first.
+// software-originated exception in ntdll, a library call on a guest thread, a null read inside
+// a graphics driver) names no guest code, and the chain shows which of our calls led there.
 static void AppendHostBacktrace(const Common::HostException::ExceptionInfo& info,
                                 Loader::GuestFaultText*                     out) {
+	constexpr int MaxFrames = 48;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (info.native_context == nullptr) {
 		return;
 	}
+	// The unwinder walks from the faulting context itself.
 	CONTEXT context = *static_cast<const CONTEXT*>(info.native_context);
 	out->Append("host frames:\n");
-	for (int depth = 0; depth < 48; depth++) {
-		const auto pc                    = static_cast<uint64_t>(context.Rip);
-		char       module_name[MAX_PATH] = "";
-		void*      module_base           = nullptr;
-		if (RtlPcToFileHeader(reinterpret_cast<void*>(pc), &module_base) != nullptr) {
-			GetModuleFileNameA(static_cast<HMODULE>(module_base), module_name, sizeof(module_name));
-		}
-		const char* base_name = std::strrchr(module_name, '\\');
-		base_name             = base_name != nullptr ? base_name + 1 : module_name;
-		if (module_base != nullptr) {
-			out->Append("  {:2} {}+0x{:x} (0x{:016x})\n", depth, base_name,
-			            pc - reinterpret_cast<uint64_t>(module_base), pc);
-		} else {
-			out->Append("  {:2} 0x{:016x}\n", depth, pc);
-		}
+	for (int depth = 0; depth < MaxFrames; depth++) {
+		AppendHostFrameOf(out, depth, static_cast<uint64_t>(context.Rip));
 		DWORD64 image_base = 0;
 		auto*   function   = RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
 		if (function == nullptr) {
@@ -675,8 +694,37 @@ static void AppendHostBacktrace(const Common::HostException::ExceptionInfo& info
 		}
 	}
 #else
-	(void)info;
-	(void)out;
+	// The reporter runs inside the signal handler. backtrace() unwinds with the libraries'
+	// unwind tables through the handler and the kernel's signal frame into the faulting code,
+	// so the frames from the faulting pc on are the chain that led to the fault (driver code
+	// is usually built without frame pointers, so an rbp walk would stop in it). It allocates
+	// nothing once primed (PrimeHostBacktrace); this process ends after the report anyway.
+	void*     frames[MaxFrames + 16] {};
+	const int count = backtrace(frames, MaxFrames + 16);
+	int       first = 0;
+	while (first < count && reinterpret_cast<uint64_t>(frames[first]) != info.exception_address) {
+		first++;
+	}
+	out->Append("host frames:\n");
+	if (first == count) {
+		// The unwinder did not reach the faulting frame: print the faulting pc, then all.
+		AppendHostFrameOf(out, 0, info.exception_address);
+		out->Append("  (the unwinder did not reach the faulting frame; frames of the handler "
+		            "follow)\n");
+		first = 0;
+	}
+	for (int i = first, depth = 0; i < count && depth < MaxFrames; i++, depth++) {
+		AppendHostFrameOf(out, depth, reinterpret_cast<uint64_t>(frames[i]));
+	}
+#endif
+}
+
+// backtrace() loads the unwinder on its first call, which allocates: done once at start, not
+// in the signal handler.
+static void PrimeHostBacktrace() {
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+	void* frames[4];
+	(void)backtrace(frames, 4);
 #endif
 }
 
@@ -1110,9 +1158,19 @@ ReportUnhandledHostException(const Common::HostException::ExceptionInfo& excepti
 		Log::WriteToConsoleAndLog(text.View());
 	}
 	ReportGuestFaultMemory(*info);
+	// The summary line names the module of the pc too: testers often quote only this line.
+	char       module_path[512];
+	char       where[600] = "no module";
+	const auto module_base =
+	    HostModuleOf(info->exception_address, module_path, sizeof(module_path));
+	if (module_base != 0) {
+		const auto name = Loader::HostModuleName(module_path);
+		std::snprintf(where, sizeof(where), "%.*s+0x%" PRIx64, static_cast<int>(name.size()),
+		              name.data(), info->exception_address - module_base);
+	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
-	     " access=%u address=0x%016" PRIx64 "\n",
-	     static_cast<unsigned>(info->type), info->native_code, info->exception_address,
+	     " (%s) access=%u address=0x%016" PRIx64 "\n",
+	     static_cast<unsigned>(info->type), info->native_code, info->exception_address, where,
 	     static_cast<unsigned>(info->access_violation_type), info->access_violation_vaddr);
 }
 
@@ -2283,6 +2341,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		EXIT("Failed to install the required vectored exception handler\n");
 	}
 	Common::HostException::InstallUnhandledReporter(ReportUnhandledHostException);
+	PrimeHostBacktrace();
 
 	for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
 		if (phdr[i].p_memsz != 0 && (phdr[i].p_type == PT_LOAD || phdr[i].p_type == PT_OS_RELRO)) {
