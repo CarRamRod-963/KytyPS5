@@ -47,6 +47,10 @@ RenderContext::RenderContext(GraphicContext& graphics)
 	if (Config::PrecompilePipelinesEnabled() && !Config::PrecompileOnlyEnabled()) {
 		m_pipeline_cache.StartPrecompile(boot_threads, steady_threads);
 	}
+	// After an emulator or driver update the recorded pipelines are built the same way.
+	if (!Config::PrecompileOnlyEnabled()) {
+		m_pipeline_cache.StartBootPrecompile(boot_threads, steady_threads);
+	}
 	if (!Config::PrecompileOnlyEnabled()) {
 		m_pipeline_cache.StartProgramPreparation(std::min(Config::PrepareThreads(), 8u));
 	}

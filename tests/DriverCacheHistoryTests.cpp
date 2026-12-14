@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/pipeline/driverCacheCoverage.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheHistory.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheRebuild.h"
@@ -155,6 +156,65 @@ void TestRebuildPolicy() {
         "a session rebuilds once");
 }
 
+void TestCoverage() {
+  namespace Coverage = Libs::Graphics::DriverCacheCoverage;
+  using Decision = Coverage::Decision;
+  const auto dir = TempDir();
+  const auto path = Coverage::PathFor(dir, "PPSA00000");
+  Check(path.filename() == "PPSA00000.v1.covered", "the record's file name");
+  Check(!Coverage::Load(path, "x").has_value(), "no file: no coverage");
+  const auto signature = Coverage::Signature(DriverSignature, 0x1234);
+  Check(signature != Coverage::Signature(DriverSignature, 0x1235),
+        "another cache payload has another signature");
+  Check(Coverage::Store(path, signature, 77), "the record is written");
+  Check(Coverage::Load(path, signature) == 77, "the record names its build");
+  Check(!Coverage::Load(path, Coverage::Signature(DriverSignature, 0x9999))
+             .has_value(),
+        "a rewritten cache file has no coverage");
+  Check(!Coverage::Load(
+             path, Coverage::Signature(
+                       "KytyPC2:000010de:00002684:00000001:0123\n", 0x1234))
+             .has_value(),
+        "another driver has no coverage");
+
+  Coverage::Inputs in;
+  in.recorded = 10;
+  in.cache_loaded = true;
+  in.covered = 77;
+  in.build = 77;
+  Check(Coverage::Decide(in) == Decision::Covered,
+        "a cache this build covers starts nothing");
+  in.build = 78;
+  Check(Coverage::Decide(in) == Decision::StartOtherBuild,
+        "a cache another build filled is built again");
+  in.covered.reset();
+  Check(Coverage::Decide(in) == Decision::StartOtherBuild,
+        "a cache without a record is built again");
+  in.cache_loaded = false;
+  in.covered = 78;
+  Check(Coverage::Decide(in) == Decision::StartEmptyCache,
+        "no cache data: everything is built");
+  in.recorded = 0;
+  Check(Coverage::Decide(in) == Decision::NothingRecorded,
+        "nothing recorded: nothing to build");
+  in.recorded = 10;
+  in.other_run = true;
+  Check(Coverage::Decide(in) == Decision::Off,
+        "another run builds the records already");
+  in.other_run = false;
+  in.enabled = false;
+  Check(Coverage::Decide(in) == Decision::Off, "--no-boot-precompile");
+  in.enabled = true;
+  in.build = 0;
+  Check(Coverage::Decide(in) == Decision::Off,
+        "an unknown build would start every session");
+  Check(Coverage::Starts(Decision::StartEmptyCache) &&
+            Coverage::Starts(Decision::StartOtherBuild) &&
+            !Coverage::Starts(Decision::Covered) &&
+            !Coverage::Starts(Decision::Off),
+        "which decisions start a run");
+}
+
 } // namespace
 
 int main() {
@@ -163,6 +223,7 @@ int main() {
   TestRoundTrip();
   TestCacheFilePayloadHash();
   TestRebuildPolicy();
+  TestCoverage();
   std::printf("DriverCacheHistoryTests: ok\n");
   return 0;
 }

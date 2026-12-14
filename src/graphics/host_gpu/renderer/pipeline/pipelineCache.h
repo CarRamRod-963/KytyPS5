@@ -29,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -133,7 +134,15 @@ public:
 	// builds run on `thread_count` low-priority threads while the session boots and on
 	// `steady_thread_count` once the game renders or no recorded build is left (see
 	// UpdatePrecompileThreads); zero keeps `thread_count`.
-	void StartPrecompile(uint32_t thread_count, uint32_t steady_thread_count = 0);
+	void StartPrecompile(uint32_t thread_count, uint32_t steady_thread_count = 0,
+	                     bool with_created = true);
+	// Builds the recorded programs and graphics pipelines (not the created shaders) like
+	// StartPrecompile when the driver cache lacks what this emulator build compiles for them
+	// (DriverCacheCoverage: another emulator build or driver, no cache file) and no other run
+	// builds them. Once every build has finished, the cache file is written with a coverage
+	// record, so the next session of this build starts nothing. Call after EnableStaleRebuild
+	// and StartPrecompile.
+	void StartBootPrecompile(uint32_t thread_count, uint32_t steady_thread_count);
 	// Rebuilds the driver cache in the background once a stale entry is on record (a pipeline the
 	// cache was given before and no longer provides, which then compiles in every session): at
 	// once when earlier sessions found one, else after this session's first. The recorded
@@ -308,6 +317,19 @@ private:
 	uint32_t                              m_rebuild_threads        = 0;
 	uint32_t                              m_rebuild_steady_threads = 0;
 	std::chrono::steady_clock::time_point m_next_rebuild_check {};
+	// DriverCacheCoverage: this emulator build (zero when unknown), the coverage record next to
+	// the cache file and the build it named for the loaded data, and whether data was loaded.
+	uint64_t                m_build_key = 0;
+	std::filesystem::path   m_coverage_path;
+	std::optional<uint64_t> m_loaded_coverage;
+	bool                    m_cache_loaded = false;
+	// The build whose recorded entries the driver cache holds (zero: not known to hold them);
+	// a cache file written while it is set gets a coverage record. Read by the cache writer.
+	std::atomic<uint64_t> m_covered_build {0};
+	// A precompile run of the recorded entries is open: its end sets m_covered_build.
+	bool                                  m_coverage_run_open = false;
+	std::chrono::steady_clock::time_point m_coverage_run_start {};
+	std::chrono::steady_clock::time_point m_next_coverage_check {};
 	// Driver caches the rebuild replaced; builds that captured them may still run.
 	std::vector<vk::PipelineCache> m_replaced_driver_caches;
 	// Writes the driver cache off the GPU thread; joined before the cache is destroyed.
@@ -424,6 +446,10 @@ private:
 	void UpdateStaleRebuild();
 	bool StartStaleRebuild();
 	void ReplaceRebuiltDriverCache();
+	// Ends the open coverage run once every build has finished (no rebuild running): the cache
+	// holds the recorded entries.
+	void UpdateCoverageRun();
+	void FinishCoverageRun();
 	// Counts the windows of guest flips that tell whether the game renders steadily.
 	void TrackGameRendering(std::chrono::steady_clock::time_point now);
 	void CheckpointDriverCache();

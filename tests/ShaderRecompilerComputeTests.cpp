@@ -1047,6 +1047,34 @@ struct PipelineCacheTestAccess {
                                             cache.CurrentBuildTarget());
   }
 
+  // StartBootPrecompile for a cache without a title: `build` stands for this
+  // emulator build, `loaded` and `covered` for the cache file's data and its
+  // coverage record.
+  static void StartBootPrecompile(PipelineCache &cache, uint64_t build,
+                                  bool loaded,
+                                  std::optional<uint64_t> covered) {
+    cache.m_build_key = build;
+    cache.m_cache_loaded = loaded;
+    cache.m_loaded_coverage = covered;
+    cache.StartBootPrecompile(1, 1);
+  }
+
+  static bool CoverageRunOpen(const PipelineCache &cache) {
+    return cache.m_coverage_run_open;
+  }
+
+  static uint64_t CoveredBuild(const PipelineCache &cache) {
+    return cache.m_covered_build.load();
+  }
+
+  // Waits for the run's builds, then lets the cache end the coverage run.
+  static void FinishCoverageRun(PipelineCache &cache) {
+    if (cache.m_precompile_queue != nullptr) {
+      cache.m_precompile_queue->WaitIdle();
+    }
+    cache.UpdateCoverageRun();
+  }
+
   // EnableStaleRebuild for a cache without a title (no file to write).
   static void EnableStaleRebuild(PipelineCache &cache, uint32_t threads) {
     cache.m_rebuild_threads = threads;
@@ -33741,6 +33769,39 @@ public:
                         fresh, *record, stages) == PrecompileOutcome::Cached,
                     "the driver cache does not hold the precompiled graphics "
                     "pipeline");
+          }
+          // A cache another emulator build filled gets the recorded pipeline
+          // built in the background from the boot; a covered one does not.
+          for (const bool covered : {false, true}) {
+            auto boot_replay = std::make_unique<PipelineManifest>();
+            for (const auto &stage : stages)
+              (void)boot_replay->AddStage(*stage);
+            (void)boot_replay->AddPipeline(*record);
+            PipelineCache boot(m_runtime_context, nullptr);
+            PipelineCacheTestAccess::AttachPersistence(
+                boot, std::make_unique<ProgramManifest>(),
+                fresh_driver_cache());
+            (void)PipelineCacheTestAccess::AttachPipelineManifest(
+                boot, std::move(boot_replay));
+            PipelineCacheTestAccess::AttachHistory(
+                boot, std::make_shared<DriverCacheHistory>());
+            PipelineCacheTestAccess::StartBootPrecompile(boot, 6, true,
+                                                         covered ? 6 : 5);
+            PipelineCacheTestAccess::FinishCoverageRun(boot);
+            const auto boot_counts =
+                PipelineCacheTestAccess::PrecompileCounts(boot);
+            Require(name, "graphics boot precompile",
+                    covered
+                        ? boot_counts.queued == 0
+                        : boot_counts.queued == 1 &&
+                              boot_counts.finished == 1 &&
+                              boot_counts.cached + boot_counts.compiled == 1,
+                    "the boot build of a recorded graphics pipeline did not "
+                    "follow the cache's coverage");
+            Require(name, "graphics boot coverage",
+                    PipelineCacheTestAccess::CoveredBuild(boot) == 6 &&
+                        !PipelineCacheTestAccess::CoverageRunOpen(boot),
+                    "the cache is not covered after the boot build");
           }
           // Another cache translating the same records fingerprints the
           // pipeline alike (DriverCacheHistory across sessions).
@@ -66913,6 +66974,63 @@ void CheckComputePrecompile(VulkanHarness &vulkan) {
                 graphics, PipelineCacheTestAccess::DriverCache(cache),
                 *record) == PrecompileOutcome::Cached,
             "the rebuilt cache does not hold the pipeline");
+  }
+
+  // A driver cache that lacks what this build compiles for the records
+  // (another emulator build filled it, or no data was loaded) gets the recorded
+  // programs built in the background from the boot, without a stale record; a
+  // cache this build covers starts nothing.
+  {
+    {
+      PipelineCache covered(graphics, nullptr);
+      auto manifest = std::make_unique<ProgramManifest>();
+      (void)manifest->Add(*record);
+      PipelineCacheTestAccess::AttachPersistence(covered, std::move(manifest),
+                                                 new_driver_cache());
+      PipelineCacheTestAccess::AttachHistory(
+          covered, std::make_shared<DriverCacheHistory>());
+      PipelineCacheTestAccess::StartBootPrecompile(covered, 5, true, 5);
+      Require(name, "boot precompile covered",
+              !PipelineCacheTestAccess::CoverageRunOpen(covered) &&
+                  PipelineCacheTestAccess::PrecompileCounts(covered).queued ==
+                      0 &&
+                  PipelineCacheTestAccess::CoveredBuild(covered) == 5,
+              "a driver cache this build covers started a background build");
+    }
+    for (const bool loaded : {true, false}) {
+      PipelineCache cache(graphics, nullptr);
+      auto manifest = std::make_unique<ProgramManifest>();
+      (void)manifest->Add(*record);
+      PipelineCacheTestAccess::AttachPersistence(cache, std::move(manifest),
+                                                 new_driver_cache());
+      const auto history = std::make_shared<DriverCacheHistory>();
+      PipelineCacheTestAccess::AttachHistory(cache, history);
+      PipelineCacheTestAccess::StartBootPrecompile(cache, 6, loaded, 5);
+      Require(name, "boot precompile started",
+              PipelineCacheTestAccess::CoverageRunOpen(cache) &&
+                  PipelineCacheTestAccess::CoveredBuild(cache) == 0 &&
+                  history->StaleCount() == 0,
+              "a driver cache another build filled was not built in the "
+              "background");
+      PipelineCacheTestAccess::FinishCoverageRun(cache);
+      const auto counts = PipelineCacheTestAccess::PrecompileCounts(cache);
+      Require(name, "boot precompile built",
+              !PipelineCacheTestAccess::CoverageRunOpen(cache) &&
+                  PipelineCacheTestAccess::CoveredBuild(cache) == 6 &&
+                  counts.queued == 1 && counts.finished == 1 &&
+                  counts.cached + counts.compiled == 1,
+              "the background build did not build the recorded program or "
+              "did not cover the cache");
+      if (probes) {
+        ShaderComputeInputInfo input{};
+        (void)cache.GetComputeProgram(regs, input);
+        Require(name, "boot precompile hit",
+                cache.GetComputePipeline(input).pipeline != nullptr &&
+                    PipelineCacheTestAccess::ComputeFromDriverCache(cache) == 1,
+                "the first use after the background build compiled its "
+                "pipeline again");
+      }
+    }
   }
 
   // A queued precompile is expedited by the first use of its program.

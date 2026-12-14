@@ -88,6 +88,8 @@ public:
 
 	static std::vector<DirEntry> GetDirEntries(const std::filesystem::path& path);
 	static bool RenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
+	// The running program's file; empty where it cannot be found (macOS).
+	static std::filesystem::path ExecutablePath();
 
 	KYTY_CLASS_NO_COPY(File);
 

@@ -16,6 +16,7 @@
 // IWYU pragma: no_include <windows.h>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h>
 #ifdef CreateDirectory
 #undef CreateDirectory
 #endif
@@ -372,6 +373,24 @@ bool File::RenameFile(const std::filesystem::path& src,
 	}
 
 	return SysFileRenameFile(src, dst);
+}
+
+std::filesystem::path File::ExecutablePath() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	std::wstring path(32768, L'\0');
+	const auto   length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+	if (length == 0 || length >= path.size()) {
+		return {};
+	}
+	path.resize(length);
+	return path;
+#elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	std::error_code error;
+	auto            path = std::filesystem::read_symlink("/proc/self/exe", error);
+	return error ? std::filesystem::path {} : path;
+#else
+	return {};
+#endif
 }
 
 } // namespace Common

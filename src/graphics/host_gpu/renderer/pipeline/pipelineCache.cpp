@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCacheCoverage.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
 #include "graphics/host_gpu/renderer/pipeline/resourceLookahead.h"
 #include "graphics/host_gpu/renderer/pipeline/scalarReadCache.h"
@@ -100,6 +101,37 @@ std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties)
 	// Driver cache entries already distinguish shader code and pipeline state across builds.
 	return fmt::format("KytyPC2:{:08x}:{:08x}:{:08x}:{}\n",
 	                   properties.vendorID, properties.deviceID, properties.driverVersion, uuid);
+}
+
+// This emulator build: the hash of the program file. Another build may generate other SPIR-V,
+// and NVIDIA keys its own disk cache by the program's contents too. Zero when unreadable.
+uint64_t EmulatorBuildKey() {
+	const auto path = Common::File::ExecutablePath();
+	if (path.empty()) {
+		return 0;
+	}
+	std::ifstream file(path, std::ios::binary);
+	if (!file) {
+		return 0;
+	}
+	XXH3_state_t* state = XXH3_createState();
+	if (state == nullptr) {
+		return 0;
+	}
+	(void)XXH3_64bits_reset(state);
+	std::vector<char> chunk(1u << 20u);
+	bool              read = false;
+	while (file) {
+		file.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+		const auto size = file.gcount();
+		if (size > 0) {
+			(void)XXH3_64bits_update(state, chunk.data(), static_cast<size_t>(size));
+			read = true;
+		}
+	}
+	const uint64_t key = read && file.eof() ? XXH3_64bits_digest(state) : 0;
+	XXH3_freeState(state);
+	return key == 0 ? 1 : key;
 }
 
 std::string PipelineCacheTitleId() {
@@ -1837,6 +1869,10 @@ void PipelineCache::InstallOptimizedPipelines() {
 		TrackGameRendering(now);
 		UpdateStaleRebuild();
 	}
+	if (m_coverage_run_open && now >= m_next_coverage_check) {
+		m_next_coverage_check = now + std::chrono::seconds {1};
+		UpdateCoverageRun();
+	}
 	// Sessions usually end without a save: the coverage is also logged once a minute.
 	if (m_pipeline_manifest != nullptr && now >= m_next_coverage_report) {
 		if (m_next_coverage_report != std::chrono::steady_clock::time_point {}) {
@@ -1998,6 +2034,13 @@ void PipelineCache::InitializeDriverCache() {
 		m_history_file_cache_hash = initial_hash;
 		m_history_file_stale      = m_driver_history->StaleCount();
 		m_history_file_owner      = m_driver_history.get();
+	}
+	m_build_key     = EmulatorBuildKey();
+	m_coverage_path = DriverCacheCoverage::PathFor(directory, title_id);
+	m_cache_loaded  = !initial_data.empty();
+	if (m_cache_loaded) {
+		m_loaded_coverage = DriverCacheCoverage::Load(
+		    m_coverage_path, DriverCacheCoverage::Signature(signature, initial_hash));
 	}
 	SetManifest(
 	    std::make_unique<ProgramManifest>(ProgramManifest::PathFor(directory, title_id),
@@ -2549,7 +2592,8 @@ void PipelineCache::LogPrecompileStats(const char* when) {
 	        : std::string {});
 }
 
-void PipelineCache::StartPrecompile(uint32_t thread_count, uint32_t steady_thread_count) {
+void PipelineCache::StartPrecompile(uint32_t thread_count, uint32_t steady_thread_count,
+                                    bool with_created) {
 	if (m_manifest == nullptr || m_driver_cache == nullptr) {
 		PipelineCacheLog("Precompile: no driver pipeline cache for this title; nothing to build");
 		return;
@@ -2562,7 +2606,62 @@ void PipelineCache::StartPrecompile(uint32_t thread_count, uint32_t steady_threa
 	// The boot counts as a recorded enqueue: the guest has not created its shaders yet.
 	m_last_recorded_enqueue.store(std::chrono::steady_clock::now().time_since_epoch().count(),
 	                              std::memory_order_relaxed);
-	QueuePrecompile(thread_count);
+	QueuePrecompile(thread_count, with_created);
+	if (!m_precompile_only && m_precompile_queue != nullptr) {
+		m_coverage_run_open  = true;
+		m_coverage_run_start = std::chrono::steady_clock::now();
+	}
+}
+
+void PipelineCache::StartBootPrecompile(uint32_t thread_count, uint32_t steady_thread_count) {
+	if (m_manifest == nullptr || m_driver_cache == nullptr) {
+		return;
+	}
+	const auto recorded =
+	    m_manifest->Records().size() +
+	    (m_pipeline_manifest != nullptr ? m_pipeline_manifest->Pipelines().size() : 0);
+	const auto decision = DriverCacheCoverage::Decide(
+	    {.enabled      = Config::BootPrecompileEnabled() && thread_count != 0,
+	     .other_run    = m_precompile_only || m_rebuild.Running() || m_coverage_run_open,
+	     .recorded     = recorded,
+	     .cache_loaded = m_cache_loaded,
+	     .covered      = m_loaded_coverage,
+	     .build        = m_build_key});
+	if (decision == DriverCacheCoverage::Decision::Covered) {
+		m_covered_build.store(m_build_key);
+		return;
+	}
+	if (!DriverCacheCoverage::Starts(decision)) {
+		return;
+	}
+	PipelineCacheLog("Precompile: the driver cache lacks the recorded pipelines of this emulator "
+	                 "build ({}); building them in the background",
+	                 decision == DriverCacheCoverage::Decision::StartEmptyCache
+	                     ? "no cache data was loaded"
+	                     : "they were built by another emulator build");
+	StartPrecompile(thread_count, steady_thread_count, false);
+}
+
+void PipelineCache::UpdateCoverageRun() {
+	if (m_coverage_run_open && !m_rebuild.Running() && m_precompile_progress.Complete()) {
+		FinishCoverageRun();
+	}
+}
+
+void PipelineCache::FinishCoverageRun() {
+	m_coverage_run_open = false;
+	m_covered_build.store(m_build_key);
+	const auto counts = m_precompile_progress.Get();
+	PipelineCacheLog(
+	    "Precompile: the recorded pipelines are in the driver cache, built in the background in "
+	    "{} s ({} were there, {} compiled, {} skipped, {} timed out)",
+	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() -
+	                                                     m_coverage_run_start)
+	        .count(),
+	    counts.cached, counts.compiled, counts.skipped, counts.timed_out);
+	// Written at once with its coverage record: the next session then starts nothing.
+	m_next_driver_cache_save = {};
+	CheckpointDriverCache();
 }
 
 void PipelineCache::EnableStaleRebuild(uint32_t thread_count, uint32_t steady_thread_count) {
@@ -2648,6 +2747,8 @@ void PipelineCache::ReplaceRebuiltDriverCache() {
 	m_rebuild_cache  = nullptr;
 	m_driver_history = std::move(m_rebuild_history);
 	m_rebuild.Finished();
+	// The rebuild built every recorded entry into the new cache.
+	m_covered_build.store(m_build_key);
 	PipelineCacheLog(
 	    "Vulkan pipeline cache: rebuilt in the background in {} s ({} pipelines given to it); it "
 	    "replaces the loaded cache from now on",
@@ -2708,6 +2809,7 @@ PipelineCache::PrecompileResult PipelineCache::PrecompileAll(uint32_t thread_cou
 		    m_driver_history->StaleCount() != 0 && StartEmptyDriverCache()) {
 			return PrecompileAll(thread_count, pump);
 		}
+		m_covered_build.store(m_build_key);
 		return Save() ? PrecompileResult::Done : PrecompileResult::SaveFailed;
 	}
 	// Builds still run (abandoned, or interrupted): their threads are never joined. The driver
@@ -2897,7 +2999,9 @@ bool PipelineCache::Save() {
 }
 
 bool PipelineCache::WriteDriverCache() {
-	// Taken first: every pipeline it names is in the data below.
+	// Taken first: every pipeline it names is in the data below, and so are the recorded
+	// entries of a covering build.
+	const auto covered = m_covered_build.load();
 	const auto history = m_driver_history;
 	const auto built   = history != nullptr ? history->Snapshot() : std::vector<uint64_t> {};
 	const auto stale   = history != nullptr ? history->StaleCount() : 0;
@@ -2932,6 +3036,12 @@ bool PipelineCache::WriteDriverCache() {
 	}
 	if (history != nullptr) {
 		WriteDriverHistory(*history, built, hash, stale);
+	}
+	if (covered != 0 && !m_coverage_path.empty() &&
+	    !DriverCacheCoverage::Store(m_coverage_path,
+	                                DriverCacheCoverage::Signature(signature, hash), covered)) {
+		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
+		                 Common::PathToString(m_coverage_path));
 	}
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(payload.size()) / 1'000'000.0,

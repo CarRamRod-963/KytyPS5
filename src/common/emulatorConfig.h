@@ -116,6 +116,9 @@ struct ConfigOptions {
 	bool                   rebuild_pipeline_cache          = false;
 	// A session rebuilds a driver cache with stale entries in the background.
 	bool                   stale_pipeline_rebuild          = true;
+	// A session whose driver cache lacks what the recorded manifests need (another emulator
+	// build or driver, no cache file) builds them in the background from the boot.
+	bool                   boot_precompile                 = true;
 	// The GPU command processor thread reserves a CPU core (Common::Thread::ReserveCore...).
 	bool                   gpu_core_reservation            = true;
 	// The GPU command processor thread runs above normal priority (--gpu-thread-priority).
@@ -242,6 +245,7 @@ bool     PrecompilePipelinesEnabled();
 bool     PrecompileOnlyEnabled();
 bool     RebuildPipelineCacheEnabled();
 bool     StalePipelineRebuildEnabled();
+bool     BootPrecompileEnabled();
 bool     GpuCoreReservationEnabled();
 bool                  GpuThreadPriorityEnabled();
 bool                  PowerThrottlingOptOutEnabled();

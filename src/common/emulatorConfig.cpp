@@ -273,6 +273,10 @@ bool StalePipelineRebuildEnabled() {
 	return g_config->stale_pipeline_rebuild;
 }
 
+bool BootPrecompileEnabled() {
+	return g_config->boot_precompile;
+}
+
 bool GpuCoreReservationEnabled() {
 	return g_config->gpu_core_reservation;
 }

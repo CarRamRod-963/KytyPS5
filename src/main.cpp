@@ -202,6 +202,9 @@ static void PrintUsage() {
 	    "  --no-stale-pipeline-rebuild          Do not rebuild a driver cache with stale entries\n"
 	    "                                       (pipelines it was given and no longer provides)\n"
 	    "                                       in the background while the game runs.\n");
+	::printf("  --no-boot-precompile                 Do not build the recorded pipelines in the\n"
+	         "                                       background when the driver cache lacks them\n"
+	         "                                       (after an emulator or driver update).\n");
 	::printf(
 	    "  --no-gpu-core-reservation            Do not reserve a CPU core for the GPU command\n"
 	    "                                       processor thread.\n");
@@ -387,6 +390,7 @@ static constexpr Flag FLAGS[] = {
     {"--precompile-only", &ConfigOptions::precompile_only},
     {"--rebuild-pipeline-cache", &ConfigOptions::rebuild_pipeline_cache},
     {"--no-stale-pipeline-rebuild", &ConfigOptions::stale_pipeline_rebuild, false},
+    {"--no-boot-precompile", &ConfigOptions::boot_precompile, false},
     {"--no-gpu-core-reservation", &ConfigOptions::gpu_core_reservation, false},
     {"--gpu-thread-priority", &ConfigOptions::gpu_thread_priority},
     {"--no-gpu-thread-priority", &ConfigOptions::gpu_thread_priority, false},
