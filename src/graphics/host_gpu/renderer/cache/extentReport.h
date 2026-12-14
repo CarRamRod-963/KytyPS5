@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 // Which image requests the texture cache served with an image of another extent are worth a log
 // line. A view of a wider image shows the shader the wider extent (size queries, normalized
@@ -99,6 +100,59 @@ private:
 };
 
 using Reporter = Cases<Key>;
+
+// One image an overlapping request replaced without keeping its GPU-written contents.
+struct LostKey {
+	uint64_t address = 0;
+	Extent   extent;
+	bool     shared = false; // another image over the memory may hold newer bytes
+
+	bool operator==(const LostKey& other) const = default;
+};
+
+// The shader binding a texture cache request comes from, for the lines above. The renderer sets
+// it on its thread around the resolution of a shader's image binding (SourceScope); requests
+// made outside such a scope (render targets, depth, copies, other paths) name none.
+struct RequestSource {
+	const char* stage    = nullptr; // "PS", "CS", ...; nullptr outside a shader binding
+	uint64_t    hash     = 0;       // the shader's hash
+	uint32_t    index    = 0;       // the image binding, or the bindless heap
+	uint32_t    count    = 0;       // image bindings of the shader
+	bool        bindless = false;   // a bindless key of heap `index` (no one shader)
+
+	bool operator==(const RequestSource& other) const = default;
+};
+
+inline thread_local RequestSource t_request_source {};
+
+class SourceScope {
+public:
+	explicit SourceScope(const RequestSource& source) noexcept: m_saved(t_request_source) {
+		t_request_source = source;
+	}
+	~SourceScope() { t_request_source = m_saved; }
+	SourceScope(const SourceScope&)            = delete;
+	SourceScope& operator=(const SourceScope&) = delete;
+
+private:
+	RequestSource m_saved;
+};
+
+// "from PS 0123456789abcdef image 3 of 12", "from a bindless key (heap 1)", or "from no shader
+// binding (a target, copy or other path)"; without allocating.
+inline void FormatSource(const RequestSource& source, char* out, size_t size) noexcept {
+	if (size == 0) {
+		return;
+	}
+	if (source.bindless) {
+		std::snprintf(out, size, "from a bindless key (heap %u)", source.index);
+	} else if (source.stage == nullptr) {
+		std::snprintf(out, size, "from no shader binding (a target, copy or other path)");
+	} else {
+		std::snprintf(out, size, "from %s %016llx image %u of %u", source.stage,
+		              static_cast<unsigned long long>(source.hash), source.index, source.count);
+	}
+}
 
 // Cases in episodes: an event (the rare occurrence one of the lines is about) that comes QuietGap
 // or more after the previous one starts the next episode with a fresh case list of its own, while

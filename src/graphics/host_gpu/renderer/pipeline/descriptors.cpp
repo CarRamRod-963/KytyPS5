@@ -526,6 +526,17 @@ TextureViewInfo(const ShaderRecompiler::IR::ImageResource& resource,
 	return view;
 }
 
+// The short name of a shader stage in log lines.
+static const char* ReportStageName(ShaderType stage) {
+	switch (stage) {
+		case ShaderType::Vertex: return "VS";
+		case ShaderType::Pixel: return "PS";
+		case ShaderType::Compute: return "CS";
+		case ShaderType::Mesh: return "MS";
+		default: return "shader";
+	}
+}
+
 static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, bool metadata,
                                   uint32_t view_levels, uint32_t& base_level) {
 	if (!info.IsTiled()) {
@@ -1064,6 +1075,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	m_context.GetSelectionFeedback().PrepareStage(program, snapshot, m_selection_words,
 	                                              m_demoted_images);
 	for (uint32_t i = 0; i < image_count; i++) {
+		// Texture cache lines about this resolution name the binding.
+		const ExtentReport::SourceScope source_scope({ReportStageName(program.stage),
+		                                              program.shader_hash, i,
+		                                              static_cast<uint32_t>(image_count)});
 		auto&       binding  = prepared.images[i];
 		const auto& resource = program.info.images[i];
 		const auto& value    = snapshot.images[i];
@@ -1251,6 +1266,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
+		const ExtentReport::SourceScope source_scope(
+		    {ReportStageName(program.stage), program.shader_hash, i,
+		     static_cast<uint32_t>(program.info.images.size())});
 		auto& old_image = texture_cache.m_slot_images[images[i].image_id];
 		if (!old_image.registered || old_image.binding.needs_rebind) {
 			old_image.binding = {};
@@ -1459,8 +1477,10 @@ uint32_t RenderExecutor::ResolveBindlessKey(uint32_t                            
 		}
 		return BindlessPlaceholder(BindlessPlaceholderReason::UnsupportedTsharp);
 	}
-	auto& cache   = m_context.GetTextureCache();
-	auto  binding = ResolveTexture(m_bindless_resources[heap], value, TextureSource::Optional);
+	auto&                           cache = m_context.GetTextureCache();
+	const ExtentReport::SourceScope source_scope(
+	    {nullptr, 0, static_cast<uint32_t>(heap), 0, true});
+	auto binding = ResolveTexture(m_bindless_resources[heap], value, TextureSource::Optional);
 	if (!binding.image_id) {
 		static uint32_t reported = 0;
 		if (reported++ < 8u) {

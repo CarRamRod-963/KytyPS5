@@ -464,11 +464,10 @@ private:
 	LayoutChangeLog                                   m_layout_log;
 	uint64_t                                          m_deletion_epoch     = 0;
 	uint64_t                                          m_total_used_memory  = 0;
-	// Replaced images whose GPU-written contents were lost (ReplaceOverlappedImage); the first
-	// MaxReplaceReports are logged.
-	static constexpr uint32_t MaxReplaceReports = 16;
-	uint32_t                  m_replace_losses  = 0;
-	ExtentReport::Reporter    m_extent_reporter;
+	// Replaced images whose GPU-written contents were lost (ReplaceOverlappedImage): each distinct
+	// case is logged once, up to ExtentReport::Cases' limit.
+	ExtentReport::Cases<ExtentReport::LostKey> m_replace_reporter;
+	ExtentReport::Reporter                     m_extent_reporter;
 	// GPU-written images deleted over the limit are written back to guest memory first (a GPU copy
 	// each, landing when it completes); at most this many bytes per collection.
 	uint64_t m_over_limit_write_back_bytes = 256ull << 20u;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -227,6 +228,59 @@ void TestEpisodes() {
         "no episode begins past the bound");
 }
 
+// The shader binding a request came from: named while a scope is open, restored
+// when it closes, and "no shader binding" outside any.
+void TestRequestSource() {
+  namespace Report = Libs::Graphics::ExtentReport;
+  char text[96];
+  Report::FormatSource(Report::t_request_source, text, sizeof(text));
+  Check(std::strcmp(text, "from no shader binding (a target, copy or other "
+                          "path)") == 0,
+        "no source outside a scope");
+  {
+    const Report::SourceScope outer({"PS", 0x7464a9b4435b277eull, 3, 12});
+    Report::FormatSource(Report::t_request_source, text, sizeof(text));
+    Check(std::strcmp(text, "from PS 7464a9b4435b277e image 3 of 12") == 0,
+          "a shader binding names stage, hash and image");
+    {
+      const Report::SourceScope inner({nullptr, 0, 2, 0, true});
+      Report::FormatSource(Report::t_request_source, text, sizeof(text));
+      Check(std::strcmp(text, "from a bindless key (heap 2)") == 0,
+            "a bindless key names its heap");
+    }
+    Report::FormatSource(Report::t_request_source, text, sizeof(text));
+    Check(std::strcmp(text, "from PS 7464a9b4435b277e image 3 of 12") == 0,
+          "an inner scope restores the outer source");
+  }
+  Check(Report::t_request_source == Report::RequestSource{},
+        "the source is cleared after the scope");
+  char small[8];
+  Report::FormatSource({"CS", 1, 0, 1}, small, sizeof(small));
+  Check(std::strlen(small) == sizeof(small) - 1, "a short buffer is cut");
+}
+
+// Images replaced without their GPU contents: once per case, up to the limit.
+void TestLostCases() {
+  using Libs::Graphics::ExtentReport::Cases;
+  using Libs::Graphics::ExtentReport::LostKey;
+  Cases<LostKey> cases;
+  const LostKey first{0x3000, {334, 200, 1}, true};
+  Check(cases.Note(first) == Decision::Report, "a lost image is reported");
+  Check(cases.Note(first) == Decision::Repeat, "the same one once");
+  LostKey other = first;
+  other.shared = false;
+  Check(cases.Note(other) == Decision::Report,
+        "another reason is another case");
+  for (uint64_t i = 2; i < Cases<LostKey>::Limit; i++) {
+    Check(cases.Note({0x10000 * i, {267, 200, 1}, true}) == Decision::Report,
+          "cases up to the limit");
+  }
+  Check(cases.Note({0xf0000000, {267, 200, 1}, true}) == Decision::Closing,
+        "past the limit: the closing line");
+  Check(cases.Note({0xf1000000, {267, 200, 1}, true}) == Decision::Silent,
+        "then silence");
+}
+
 } // namespace
 
 int main() {
@@ -235,6 +289,8 @@ int main() {
   TestLimit();
   TestUnboundBindingCases();
   TestEpisodes();
+  TestRequestSource();
+  TestLostCases();
   std::printf("ExtentReportTests: ok\n");
   return 0;
 }

@@ -1220,6 +1220,8 @@ void TextureCache::NoteServedExtent(const ImageDesc& desc, const Image& image, i
 	if (decision != ExtentReport::Decision::Report) {
 		return;
 	}
+	char source[96];
+	ExtentReport::FormatSource(ExtentReport::t_request_source, source, sizeof(source));
 	const char* binding = "texture";
 	switch (desc.type) {
 		case BindingType::Texture: binding = "texture"; break;
@@ -1240,7 +1242,7 @@ void TextureCache::NoteServedExtent(const ImageDesc& desc, const Image& image, i
 	LOGF("TextureCache: %s request at 0x%016" PRIx64
 	     " served by an image of another extent: requested %ux%ux%u, image %ux%ux%u (view mip %d), "
 	     "pitch %u/%u, format %s/%s (guest %u/%u), levels %u/%u, layers %u/%u, size 0x%" PRIx64
-	     "/0x%" PRIx64 ", type %u/%u, tile %u/%u, via %s, %zu overlapping image(s)\n",
+	     "/0x%" PRIx64 ", type %u/%u, tile %u/%u, via %s, %zu overlapping image(s), %s\n",
 	     binding, requested.data.address, requested.extent.width, requested.extent.height,
 	     requested.extent.depth, cached.extent.width, cached.extent.height, cached.extent.depth,
 	     view_mip, requested.pitch, cached.pitch, vk::to_string(requested.pixel_format).c_str(),
@@ -1249,7 +1251,7 @@ void TextureCache::NoteServedExtent(const ImageDesc& desc, const Image& image, i
 	     cached.resources.levels, requested.resources.layers, cached.resources.layers,
 	     requested.data.size, cached.data.size, static_cast<uint32_t>(requested.type),
 	     static_cast<uint32_t>(cached.type), static_cast<uint32_t>(requested.tile_mode),
-	     static_cast<uint32_t>(cached.tile_mode), via, candidates);
+	     static_cast<uint32_t>(cached.tile_mode), via, candidates, source);
 }
 
 void TextureCache::MarkDisplaced(ImageId id) {
@@ -1326,13 +1328,24 @@ ImageId TextureCache::ReplaceOverlappedImage(ImageId cached_id, ImageId merged_i
 	const bool published = contents && !shared && BcAlias::Publish(*this, cached);
 	if (contents && !published) {
 		ExtentReport::Add(ExtentReport::Count::ReplacedWithoutContents);
-	}
-	if (contents && !published && m_replace_losses++ < MaxReplaceReports) {
-		LOGF_COLOR(Log::Color::BrightYellow,
-		           "TextureCache: replaced image 0x%016" PRIx64 " (%ux%ux%u) without its GPU "
-		           "contents (%s)\n",
-		           cached.info.data.address, cached.info.extent.width, cached.info.extent.height,
-		           cached.info.extent.depth, shared ? "memory shared" : "not downloadable");
+		const auto decision = m_replace_reporter.Note(
+		    {cached.info.data.address,
+		     {cached.info.extent.width, cached.info.extent.height, cached.info.extent.depth},
+		     shared});
+		if (decision == ExtentReport::Decision::Closing) {
+			LOGF("TextureCache: further images replaced without their GPU contents are not "
+			     "reported (%zu shown; the GpuTiming line counts them)\n",
+			     ExtentReport::Cases<ExtentReport::LostKey>::Limit);
+		} else if (decision == ExtentReport::Decision::Report) {
+			char source[96];
+			ExtentReport::FormatSource(ExtentReport::t_request_source, source, sizeof(source));
+			LOGF_COLOR(Log::Color::BrightYellow,
+			           "TextureCache: replaced image 0x%016" PRIx64 " (%ux%ux%u) without its GPU "
+			           "contents (%s), request %s\n",
+			           cached.info.data.address, cached.info.extent.width,
+			           cached.info.extent.height, cached.info.extent.depth,
+			           shared ? "memory shared" : "not downloadable", source);
+		}
 	}
 	if (merged_id) {
 		// The request already resolved to an image: it keeps its own contents where both
