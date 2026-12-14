@@ -5,12 +5,16 @@
 static constexpr QLatin1StringView LEGACY_OCCLUSION_QUERIES_KEY("occlusion_queries_enabled");
 static constexpr QLatin1StringView LEGACY_NARROW_READBACKS_KEY("narrow_readbacks");
 static constexpr QLatin1StringView LEGACY_GUEST_THREAD_READBACKS_KEY("guest_thread_readbacks");
+// The Windows red zone box passed --redzone, which made every start minutes longer while the
+// emulator protects red zones by itself. The box is gone; its stored value is neither read nor
+// kept.
+static constexpr QLatin1StringView LEGACY_RED_ZONE_KEY("red_zone_protection_enabled");
 
-// Keys of settings whose default changed under a new key: exports that hold them still load, and
-// their values are not used (ReadGameSettingsValues says why).
+// Keys of settings whose default changed under a new key or that were removed: exports that hold
+// them still load, and their values are not used (ReadGameSettingsValues says why).
 static bool IsLegacyKey(const QString& key) {
 	return key == LEGACY_OCCLUSION_QUERIES_KEY || key == LEGACY_NARROW_READBACKS_KEY ||
-	       key == LEGACY_GUEST_THREAD_READBACKS_KEY;
+	       key == LEGACY_GUEST_THREAD_READBACKS_KEY || key == LEGACY_RED_ZONE_KEY;
 }
 
 QString Configuration::NormalizeResolution(const QString& text) {
@@ -87,9 +91,6 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(fsr_folder);
 	KYTY_CFG_SET(amd_cpu_enabled);
 	KYTY_CFG_SET(guest_tsc_enabled);
-#if defined(_WIN32)
-	KYTY_CFG_SET(red_zone_protection_enabled);
-#endif
 	KYTY_CFG_SET(elf);
 #undef KYTY_CFG_SET
 	return values;
@@ -194,10 +195,6 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(fsr_folder);
 	pro_enabled     = s.value("pro_enabled", false).toBool();
 	amd_cpu_enabled = s.value("amd_cpu_enabled", false).toBool();
-#if defined(_WIN32)
-	red_zone_protection_enabled =
-	    s.value("red_zone_protection_enabled", red_zone_protection_enabled).toBool();
-#endif
 	elf = s.value("elf", elf).toString();
 #undef KYTY_CFG_GET
 }
@@ -207,6 +204,7 @@ void Configuration::WriteSettings(QSettings* s) const {
 	for (auto it = values.constBegin(); it != values.constEnd(); ++it) {
 		s->setValue(it.key(), it.value());
 	}
+	s->remove(LEGACY_RED_ZONE_KEY);
 	s->setValue("name", name);
 	s->setValue("basedir", basedir);
 	s->setValue("game_path", game_path);

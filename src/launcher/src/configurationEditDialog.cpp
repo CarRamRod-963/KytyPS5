@@ -357,11 +357,6 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 #if defined(__APPLE__)
 	m_ui->checkBox_amd_cpu->setVisible(false);
 #endif
-#if defined(_WIN32)
-	m_ui->checkBox_red_zone_protection->setChecked(info.red_zone_protection_enabled);
-#else
-	m_ui->checkBox_red_zone_protection->setVisible(false);
-#endif
 	ListInit(m_ui->comboBox_shader_log_direction, info.shader_log_direction);
 	m_ui->lineEdit_shader_log_folder->setText(info.shader_log_folder);
 	m_ui->lineEdit_shader_log_folder->setEnabled(info.shader_log_direction ==
@@ -608,9 +603,6 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.fsr_folder                = ui.lineEdit_fsr_folder->text();
 	info.amd_cpu_enabled           = ui.checkBox_amd_cpu->isChecked();
 	info.guest_tsc_enabled         = ui.checkBox_guest_tsc->isChecked();
-#if defined(_WIN32)
-	info.red_zone_protection_enabled = ui.checkBox_red_zone_protection->isChecked();
-#endif
 	info.shader_log_direction = TextToEnum<Configuration::LogDirection>(
 	    ui.comboBox_shader_log_direction->currentText());
 	info.shader_log_folder           = ui.lineEdit_shader_log_folder->text();

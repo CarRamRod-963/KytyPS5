@@ -172,6 +172,37 @@ TEST_F(LauncherConfigurationTests, StoredValuesReadBackUnchanged) {
   }
 }
 
+// The Windows red zone box is gone: a value earlier launchers stored is not
+// read (so it cannot pass --redzone), is dropped when the section is written
+// again, and exports that hold it still load.
+TEST_F(LauncherConfigurationTests, TheRedZoneBoxKeyIsDropped) {
+  const auto read =
+      ReadSection({{QStringLiteral("red_zone_protection_enabled"), true}});
+  EXPECT_FALSE(read.contains("red_zone_protection_enabled"));
+
+  {
+    auto s = Settings();
+    s->beginGroup(GROUP);
+    Configuration configuration;
+    configuration.ReadSettings(s.get());
+    configuration.WriteSettings(s.get());
+    s->endGroup();
+  }
+  auto s = Settings();
+  s->beginGroup(GROUP);
+  EXPECT_FALSE(s->contains(QStringLiteral("red_zone_protection_enabled")));
+  s->endGroup();
+
+  Configuration imported;
+  QString error;
+  EXPECT_TRUE(imported.SetGameSettings(
+      QJsonObject{{QStringLiteral("red_zone_protection_enabled"),
+                   QStringLiteral("true")}},
+      error))
+      << error.toStdString();
+  EXPECT_FALSE(imported.GameSettings().contains("red_zone_protection_enabled"));
+}
+
 // Where the settings live: a Kyty.ini in the directory, else a portable one
 // created there when the marker asks for it, else the shared file.
 TEST(LauncherSettingsLocation, ChoiceFollowsTheFilesInTheDirectory) {

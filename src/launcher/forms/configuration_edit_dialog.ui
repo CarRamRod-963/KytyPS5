@@ -448,12 +448,6 @@
               <property name="text"><string>PS5 TSC rate (experimental)</string></property>
              </widget>
             </item>
-            <item>
-             <widget class="QCheckBox" name="checkBox_red_zone_protection">
-              <property name="toolTip"><string>Helps prevent crashes in some games on Windows</string></property>
-              <property name="text"><string>Windows SysV red zone crash protection (experimental)</string></property>
-             </widget>
-            </item>
            </layout>
           </widget>
          </item>
