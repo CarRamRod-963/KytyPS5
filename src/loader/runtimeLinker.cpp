@@ -1014,13 +1014,18 @@ static void ReportGuestFaultMemory(const Common::HostException::ExceptionInfo& i
 	report.store_ticks_per_us = Common::GuestStoreClockTicksPerUs();
 	report.stores_total       = ring.Count();
 	report.stores = {s->stores, ring.Snapshot(s->stores, Common::GuestStoreRing::Capacity)};
+	// With no readable memory at the faulting address the registers rank before the resolved
+	// faults in every capped section.
+	report.kind_order   = GuestFaultKindOrderFor(s->registers[0]);
 	const auto interest = CollectGuestFaultInterest(
 	    info.access_violation_vaddr, s->registers, s->stack, report.indirect, &g_handled_faults,
-	    s->interest, [](uint64_t address) {
+	    s->interest,
+	    [](uint64_t address) {
 		    const auto granule = address & ~(GuestFaultStoreGranule - 1);
 		    return Libs::LibKernel::Memory::BackingRunEnd(address,
 		                                                  granule + GuestFaultPointerReach);
-	    });
+	    },
+	    report.kind_order);
 	report.interest               = {s->interest, interest.count};
 	report.interest_dropped       = interest.dropped;
 	report.interest_dropped_kinds = interest.dropped_kinds;
@@ -1032,7 +1037,7 @@ static void ReportGuestFaultMemory(const Common::HostException::ExceptionInfo& i
 	    [](uint64_t begin, uint64_t end, Common::FaultReportLines* lines) {
 		    Libs::LibKernel::Memory::DescribeGpuResources(begin, end, lines);
 	    },
-	    &cache_lines, &report.cache_ranges_left_out);
+	    &cache_lines, &report.cache_ranges_left_out, report.kind_order);
 	report.cache_lines         = cache_lines.Lines();
 	report.cache_lines_dropped = cache_lines.Dropped();
 	// The last store the emulator made into each granule around the fault, the registers and the
@@ -1052,7 +1057,8 @@ static void ReportGuestFaultMemory(const Common::HostException::ExceptionInfo& i
 	    },
 	    [&last_stores](uint64_t granule, Common::GuestStoreLast* store) {
 		    return last_stores.Read(granule, store);
-	    });
+	    },
+	    report.kind_order);
 	report.last_writes         = {s->last_writes, last_writes.count};
 	report.last_writes_dropped       = last_writes.dropped;
 	report.last_writes_dropped_kinds = last_writes.dropped_kinds;

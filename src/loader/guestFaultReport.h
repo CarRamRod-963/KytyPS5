@@ -223,16 +223,63 @@ constexpr size_t GuestFaultInterestKind(uint8_t reasons) {
 	return reasons == 0 ? GuestFaultNoInterest : static_cast<size_t>(std::countr_zero(reasons));
 }
 
-// The first kind a list with room for `budget` entries cannot keep whole, and how many of that
-// kind it keeps: every entry of the kinds before it, none of the kinds after it.
+// The order a report ranks the kinds in. FaultFirst is the order of the reason bits. A faulting
+// address with no readable memory (non-canonical, unmapped or protected) gives nothing to rank
+// first; then the registers are the link to the data the faulting code used, so RegistersFirst
+// ranks them before the faults the thread had resolved (the rest stays in bit order).
+enum class GuestFaultKindOrder : uint8_t {
+	FaultFirst,
+	RegistersFirst,
+};
+
+// The order of a report whose faulting address has the dump fault_window (the "fault address"
+// register): RegistersFirst when no row of it could be read.
+inline GuestFaultKindOrder GuestFaultKindOrderFor(const GuestFaultMemory& fault_window) {
+	return fault_window.readable_rows == 0 ? GuestFaultKindOrder::RegistersFirst
+	                                       : GuestFaultKindOrder::FaultFirst;
+}
+
+// The rank of a kind in an order. Swapping two kinds is its own inverse, so this is also the kind
+// of a rank.
+constexpr size_t GuestFaultKindRank(size_t kind, GuestFaultKindOrder order) {
+	constexpr size_t resolved = 1; // GuestFaultNearResolvedFault
+	constexpr size_t reg      = 2; // GuestFaultNearRegister
+	if (order == GuestFaultKindOrder::RegistersFirst && (kind == resolved || kind == reg)) {
+		return kind == resolved ? reg : resolved;
+	}
+	return kind;
+}
+
+// The kind of a reasons mask in an order: its reason of the lowest rank.
+constexpr size_t GuestFaultInterestKind(uint8_t reasons, GuestFaultKindOrder order) {
+	if (order == GuestFaultKindOrder::FaultFirst) {
+		return GuestFaultInterestKind(reasons);
+	}
+	// Swap the resolved-fault and register bits, take the lowest one, map the rank back.
+	const auto swapped = static_cast<uint8_t>((reasons & ~0x6u) | ((reasons & 0x2u) << 1u) |
+	                                          ((reasons & 0x4u) >> 1u));
+	return GuestFaultKindRank(GuestFaultInterestKind(swapped), order);
+}
+
+// Whether kind a comes before kind b in an order.
+constexpr bool GuestFaultKindBefore(size_t a, size_t b, GuestFaultKindOrder order) {
+	return GuestFaultKindRank(a, order) < GuestFaultKindRank(b, order);
+}
+
+// The first kind (in `order`) a list with room for `budget` entries cannot keep whole, and how
+// many of that kind it keeps: every entry of the kinds before it, none of the kinds after it.
+// counts are by kind.
 struct GuestFaultKindCut {
 	size_t kind  = GuestFaultInterestKinds + 1; // past the last kind: nothing is cut
 	size_t quota = 0;
 };
 
-inline GuestFaultKindCut CutGuestFaultKinds(const GuestFaultKindCounts& counts, size_t budget) {
+inline GuestFaultKindCut
+CutGuestFaultKinds(const GuestFaultKindCounts& counts, size_t budget,
+                   GuestFaultKindOrder order = GuestFaultKindOrder::FaultFirst) {
 	size_t kept = 0;
-	for (size_t kind = 0; kind < counts.size(); kind++) {
+	for (size_t rank = 0; rank < counts.size(); rank++) {
+		const auto kind = GuestFaultKindRank(rank, order);
 		if (kept + counts[kind] > budget) {
 			return {.kind = kind, .quota = budget - kept};
 		}
@@ -430,14 +477,15 @@ enum class GuestFaultInterestPass : uint8_t {
 // these too); of the deeper dumps (and the second level's own pointers); then the dumped ranges.
 // Expansions: for the same register values and pointers in the same order, the memory after the
 // granule up to mapping_end(value) (the end of the guest mapping holding it, 0 when it is not
-// known), at most GuestFaultPointerReach from the granule: the array a pointer points to.
+// known), at most GuestFaultPointerReach from the granule: the array a pointer points to. In the
+// RegistersFirst order the register values come before the resolved faults.
 template <typename MappingEnd, typename F>
-inline void ForEachGuestFaultInterest(GuestFaultInterestPass pass, uint64_t fault_address,
-                                      std::span<const GuestFaultMemory> registers,
-                                      std::span<const GuestFaultMemory> stack,
-                                      std::span<const GuestFaultMemory> indirect,
-                                      const HandledFaultRing* handled, MappingEnd&& mapping_end,
-                                      F&& f) {
+inline void
+ForEachGuestFaultInterest(GuestFaultInterestPass pass, GuestFaultKindOrder order,
+                          uint64_t fault_address, std::span<const GuestFaultMemory> registers,
+                          std::span<const GuestFaultMemory> stack,
+                          std::span<const GuestFaultMemory> indirect,
+                          const HandledFaultRing* handled, MappingEnd&& mapping_end, F&& f) {
 	const bool expand = pass == GuestFaultInterestPass::Expansions;
 	auto valid = [](uint64_t value) { return value >= 0x10000 && value <= 0x00007fffffffffffull; };
 	auto granule = [&](uint64_t value, uint8_t reason) {
@@ -478,6 +526,15 @@ inline void ForEachGuestFaultInterest(GuestFaultInterestPass pass, uint64_t faul
 	};
 	auto deeper = [](const GuestFaultMemory& window) { return window.level >= 2; };
 	granule(fault_address, GuestFaultNearFault);
+	const bool registers_first = order == GuestFaultKindOrder::RegistersFirst;
+	auto       register_values = [&] {
+		for (const auto& window: registers) {
+			pointer(window.value, GuestFaultNearRegister);
+		}
+	};
+	if (registers_first) {
+		register_values();
+	}
 	if (handled != nullptr) {
 		for (size_t i = handled->Size(); i > 0; i--) {
 			const auto& fault = handled->At(i - 1);
@@ -486,8 +543,8 @@ inline void ForEachGuestFaultInterest(GuestFaultInterestPass pass, uint64_t faul
 			}
 		}
 	}
-	for (const auto& window: registers) {
-		pointer(window.value, GuestFaultNearRegister);
+	if (!registers_first) {
+		register_values();
 	}
 	for (const auto& window: stack) {
 		pointers(window, GuestFaultNearStackPointer);
@@ -535,7 +592,8 @@ template <typename MappingEnd>
 inline GuestFaultInterestSet CollectGuestFaultInterest(
     uint64_t fault_address, std::span<const GuestFaultMemory> registers,
     std::span<const GuestFaultMemory> stack, std::span<const GuestFaultMemory> indirect,
-    const HandledFaultRing* handled, std::span<GuestFaultInterest> out, MappingEnd&& mapping_end) {
+    const HandledFaultRing* handled, std::span<GuestFaultInterest> out, MappingEnd&& mapping_end,
+    GuestFaultKindOrder order = GuestFaultKindOrder::FaultFirst) {
 	GuestFaultInterestSet set;
 	auto                  add = [&](uint64_t begin, uint64_t end, uint8_t reason) {
 		if (end <= begin) {
@@ -559,21 +617,22 @@ inline GuestFaultInterestSet CollectGuestFaultInterest(
 		out[set.count++] = {begin, end, reason};
 	};
 	for (const auto pass: {GuestFaultInterestPass::Granules, GuestFaultInterestPass::Expansions}) {
-		ForEachGuestFaultInterest(pass, fault_address, registers, stack, indirect, handled,
+		ForEachGuestFaultInterest(pass, order, fault_address, registers, stack, indirect, handled,
 		                          mapping_end, add);
 	}
 	set.count = MergeGuestFaultInterest(out, set.count);
 	return set;
 }
 
-inline GuestFaultInterestSet CollectGuestFaultInterest(uint64_t fault_address,
-                                                       std::span<const GuestFaultMemory> registers,
-                                                       std::span<const GuestFaultMemory> stack,
-                                                       std::span<const GuestFaultMemory> indirect,
-                                                       const HandledFaultRing*           handled,
-                                                       std::span<GuestFaultInterest>     out) {
-	return CollectGuestFaultInterest(fault_address, registers, stack, indirect, handled, out,
-	                                 [](uint64_t) { return uint64_t {0}; });
+inline GuestFaultInterestSet
+CollectGuestFaultInterest(uint64_t fault_address, std::span<const GuestFaultMemory> registers,
+                          std::span<const GuestFaultMemory> stack,
+                          std::span<const GuestFaultMemory> indirect,
+                          const HandledFaultRing* handled, std::span<GuestFaultInterest> out,
+                          GuestFaultKindOrder order = GuestFaultKindOrder::FaultFirst) {
+	return CollectGuestFaultInterest(
+	    fault_address, registers, stack, indirect, handled, out,
+	    [](uint64_t) { return uint64_t {0}; }, order);
 }
 
 // The end (exclusive) of the run of resolved faults that starts at entry i: one kind, pc, rsp and
@@ -642,30 +701,36 @@ inline constexpr size_t GuestFaultCacheLines  = 64;
 // the registers, the pointers on the stack, in the register dumps and in the deeper dumps; ranges
 // that are only dumps or expansions are left out), in address order within a kind: a line naming
 // the range, then what describe(begin, end, lines) says about it. Returns how many ranges it
-// described; left_out, when given, counts by kind the ranges the caps left out.
+// described; left_out, when given, counts by kind the ranges the caps left out. In the
+// RegistersFirst order the registers come before the resolved faults.
 template <typename Describe>
-inline size_t CollectGuestFaultCacheLines(std::span<const GuestFaultInterest> ranges,
-                                          size_t max_ranges, Describe&& describe,
-                                          GuestFaultLineCollector* lines,
-                                          GuestFaultKindCounts*    left_out = nullptr) {
+inline size_t
+CollectGuestFaultCacheLines(std::span<const GuestFaultInterest> ranges, size_t max_ranges,
+                            Describe&& describe, GuestFaultLineCollector* lines,
+                            GuestFaultKindCounts* left_out = nullptr,
+                            GuestFaultKindOrder   order    = GuestFaultKindOrder::FaultFirst) {
+	// The dumps and the expansions rank last in both orders.
 	constexpr size_t kinds = GuestFaultInterestKind(GuestFaultNearDump);
-	// Counts the ranges from range `first` of `kind` on as left out.
+	// Counts the ranges from range `first` of `kind` on (in the order) as left out.
 	auto stop = [&](size_t kind, size_t first) {
 		if (left_out == nullptr) {
 			return;
 		}
+		const auto rank = GuestFaultKindRank(kind, order);
 		for (size_t i = 0; i < ranges.size(); i++) {
-			const auto k = GuestFaultInterestKind(ranges[i].reasons);
-			if (k < kinds && (k > kind || (k == kind && i >= first))) {
+			const auto k = GuestFaultInterestKind(ranges[i].reasons, order);
+			const auto r = GuestFaultKindRank(k, order);
+			if (r < kinds && (r > rank || (r == rank && i >= first))) {
 				(*left_out)[k]++;
 			}
 		}
 	};
 	size_t described = 0;
-	for (size_t kind = 0; kind < kinds; kind++) {
+	for (size_t rank = 0; rank < kinds; rank++) {
+		const auto kind = GuestFaultKindRank(rank, order);
 		for (size_t i = 0; i < ranges.size(); i++) {
 			const auto& range = ranges[i];
-			if (GuestFaultInterestKind(range.reasons) != kind) {
+			if (GuestFaultInterestKind(range.reasons, order) != kind) {
 				continue;
 			}
 			if (described == max_ranges ||
@@ -728,15 +793,15 @@ inline constexpr size_t   GuestFaultLastWriteLinesMax = 192;
 // expansions (the memory after a register's or a pointer's granule up to the end of that mapping).
 // A granule keeps the kind it was first added for. mapping(address) returns the [begin, end) of
 // the guest mapping around `address` within the reach (begin == end when it is not mapped);
-// read(granule, &store) reads the last-write table. The result is sorted by kind, then by address.
+// read(granule, &store) reads the last-write table. The result is sorted by kind (in `order`), then
+// by address.
 // No allocation: the handler of a fatal fault calls it.
 template <typename Mapping, typename Read>
-inline GuestFaultLastWriteSet
-CollectGuestFaultLastWrites(uint64_t fault_address, std::span<const GuestFaultMemory> registers,
-                            std::span<const GuestFaultMemory> stack,
-                            std::span<const GuestFaultMemory> indirect,
-                            const HandledFaultRing* handled, std::span<GuestFaultLastWrite> out,
-                            Mapping&& mapping, Read&& read) {
+inline GuestFaultLastWriteSet CollectGuestFaultLastWrites(
+    uint64_t fault_address, std::span<const GuestFaultMemory> registers,
+    std::span<const GuestFaultMemory> stack, std::span<const GuestFaultMemory> indirect,
+    const HandledFaultRing* handled, std::span<GuestFaultLastWrite> out, Mapping&& mapping,
+    Read&& read, GuestFaultKindOrder order = GuestFaultKindOrder::FaultFirst) {
 	constexpr uint64_t     granule_size = Common::GuestStoreLastWrites::GranuleSize;
 	GuestFaultLastWriteSet set;
 	auto                   valid = [](uint64_t value) {
@@ -782,7 +847,7 @@ CollectGuestFaultLastWrites(uint64_t fault_address, std::span<const GuestFaultMe
 		}
 	};
 	ForEachGuestFaultInterest(
-	    GuestFaultInterestPass::Granules, fault_address, registers, stack, indirect, handled,
+	    GuestFaultInterestPass::Granules, order, fault_address, registers, stack, indirect, handled,
 	    [](uint64_t) { return uint64_t {0}; },
 	    [&](uint64_t begin, uint64_t end, uint8_t reason) {
 		    if (valid(begin) || valid(end - 1)) {
@@ -794,8 +859,8 @@ CollectGuestFaultLastWrites(uint64_t fault_address, std::span<const GuestFaultMe
 		around(window.value);
 	}
 	ForEachGuestFaultInterest(
-	    GuestFaultInterestPass::Expansions, fault_address, registers, stack, indirect, handled,
-	    [&](uint64_t value) { return mapping(value).second; },
+	    GuestFaultInterestPass::Expansions, order, fault_address, registers, stack, indirect,
+	    handled, [&](uint64_t value) { return mapping(value).second; },
 	    [&](uint64_t begin, uint64_t end, uint8_t reason) {
 		    for (uint64_t granule = begin & ~(granule_size - 1); granule < end;
 		         granule += granule_size) {
@@ -809,10 +874,12 @@ CollectGuestFaultLastWrites(uint64_t fault_address, std::span<const GuestFaultMe
 		    }
 	    });
 	std::sort(out.begin(), out.begin() + static_cast<ptrdiff_t>(set.count),
-	          [](const GuestFaultLastWrite& a, const GuestFaultLastWrite& b) {
-		          const auto kind_a = GuestFaultInterestKind(a.reasons);
-		          const auto kind_b = GuestFaultInterestKind(b.reasons);
-		          return kind_a != kind_b ? kind_a < kind_b : a.granule < b.granule;
+	          [order](const GuestFaultLastWrite& a, const GuestFaultLastWrite& b) {
+		          const auto rank_a =
+		              GuestFaultKindRank(GuestFaultInterestKind(a.reasons, order), order);
+		          const auto rank_b =
+		              GuestFaultKindRank(GuestFaultInterestKind(b.reasons, order), order);
+		          return rank_a != rank_b ? rank_a < rank_b : a.granule < b.granule;
 	          });
 	for (size_t i = 0; i < set.count; i++) {
 		out[i].state = read(out[i].granule, &out[i].store);
@@ -856,6 +923,8 @@ struct GuestFaultMemoryReport {
 	size_t                               last_writes_dropped = 0;
 	GuestFaultKindCounts                 last_writes_dropped_kinds {};
 	uint64_t                             last_writes_lost = 0;
+	// The order the capped sections rank the kinds in (GuestFaultKindOrderFor).
+	GuestFaultKindOrder kind_order = GuestFaultKindOrder::FaultFirst;
 };
 
 // Room for every dump, every thread and the store lists at their limits (TestMemoryReportFits).
@@ -989,13 +1058,13 @@ inline void AppendGuestStoreGranules(const GuestFaultMemoryReport& report, Text*
 	GuestFaultKindCounts left_out_kinds {};
 	for (size_t i = 0; i < granules.size();) {
 		const auto& entry   = granules[i];
-		const auto  kind    = GuestFaultInterestKind(entry.reasons);
+		const auto  kind    = GuestFaultInterestKind(entry.reasons, report.kind_order);
 		size_t      end     = i + 1;
 		uint8_t     reasons = entry.reasons;
 		if (entry.state == Common::GuestStoreLastState::None) {
 			while (end < granules.size() &&
 			       granules[end].state == Common::GuestStoreLastState::None &&
-			       GuestFaultInterestKind(granules[end].reasons) == kind &&
+			       GuestFaultInterestKind(granules[end].reasons, report.kind_order) == kind &&
 			       granules[end].granule ==
 			           granules[end - 1].granule + Common::GuestStoreLastWrites::GranuleSize) {
 				reasons |= granules[end].reasons;
@@ -1078,15 +1147,16 @@ inline void AppendResolvedFaultMark(const HandledFaultRing& ring, size_t first, 
 // The kind of a store: of the interest ranges it touches, the most telling (GuestFaultNoInterest
 // for none).
 inline size_t GuestStoreKind(std::span<const GuestFaultInterest> ranges,
-                             const Common::GuestStore&           store) {
-	return GuestFaultInterestKind(GuestStoreInterest(ranges, store));
+                             const Common::GuestStore& store, GuestFaultKindOrder order) {
+	return GuestFaultInterestKind(GuestStoreInterest(ranges, store), order);
 }
 
 // Every store between the oldest fault the thread had resolved and the fault, with the resolved
 // faults at their place among them. When there were more than GuestFaultStoresWindow, it keeps the
 // stores kind by kind (those near the fault address first, then the resolved faults, the registers,
-// ...; those near none of the interest ranges last), and of the first kind it cannot keep whole the
-// first and the last half of what is left; the rest is counted where it was left out and by kind.
+// ... (in the RegistersFirst order the registers before the resolved faults); those near none of
+// the interest ranges last), and of the first kind it cannot keep whole the first and the last half
+// of what is left; the rest is counted where it was left out and by kind.
 template <typename Text>
 inline void AppendGuestStoreWindow(const GuestFaultMemoryReport& report, Text* out) {
 	const auto* ring = report.handled;
@@ -1112,9 +1182,9 @@ inline void AppendGuestStoreWindow(const GuestFaultMemoryReport& report, Text* o
 	}
 	GuestFaultKindCounts counts {};
 	for (size_t i = first; i < report.stores.size(); i++) {
-		counts[GuestStoreKind(report.interest, report.stores[i])]++;
+		counts[GuestStoreKind(report.interest, report.stores[i], report.kind_order)]++;
 	}
-	const auto   cut       = CutGuestFaultKinds(counts, GuestFaultStoresWindow);
+	const auto   cut       = CutGuestFaultKinds(counts, GuestFaultStoresWindow, report.kind_order);
 	const size_t cut_first = cut.quota / 2; // the first ones of that kind kept
 	// The rest of that kind kept: the last ones, from this one of them on.
 	const size_t cut_from =
@@ -1137,8 +1207,8 @@ inline void AppendGuestStoreWindow(const GuestFaultMemoryReport& report, Text* o
 			AppendResolvedFaultMark(*ring, next, end, report.modules, out);
 			next = end;
 		}
-		const auto kind = GuestStoreKind(report.interest, store);
-		bool       keep = kind < cut.kind;
+		const auto kind = GuestStoreKind(report.interest, store, report.kind_order);
+		bool       keep = GuestFaultKindBefore(kind, cut.kind, report.kind_order);
 		if (kind == cut.kind) {
 			keep = cut_seen < cut_first || cut_seen >= cut_from;
 			cut_seen++;
@@ -1174,7 +1244,7 @@ inline void AppendGuestStores(const GuestFaultMemoryReport& report, Text* out) {
 	}
 	GuestFaultKindCounts counts {};
 	for (const auto& store: report.stores) {
-		counts[GuestStoreKind(report.interest, store)]++;
+		counts[GuestStoreKind(report.interest, store, report.kind_order)]++;
 	}
 	const size_t matched = report.stores.size() - counts[GuestFaultNoInterest];
 	out->Append("--- The emulator's own stores into guest memory near this fault ({} of the last "
@@ -1186,17 +1256,18 @@ inline void AppendGuestStores(const GuestFaultMemoryReport& report, Text* out) {
 	}
 	out->Append(") ---\n");
 	counts[GuestFaultNoInterest] = 0;
-	const auto           cut     = CutGuestFaultKinds(counts, GuestFaultStoresNear);
+	const auto           cut = CutGuestFaultKinds(counts, GuestFaultStoresNear, report.kind_order);
 	const size_t         skip    = cut.kind < counts.size() ? counts[cut.kind] - cut.quota : 0;
 	size_t               skipped = 0;
 	GuestFaultKindCounts left_out {};
 	for (const auto& store: report.stores) {
-		const auto kind = GuestStoreKind(report.interest, store);
+		const auto kind = GuestStoreKind(report.interest, store, report.kind_order);
 		if (kind == GuestFaultNoInterest) {
 			continue;
 		}
 		// Of the kind the list cannot keep whole, the oldest are left out.
-		if (kind > cut.kind || (kind == cut.kind && skipped++ < skip)) {
+		if (GuestFaultKindBefore(cut.kind, kind, report.kind_order) ||
+		    (kind == cut.kind && skipped++ < skip)) {
 			left_out[kind]++;
 			continue;
 		}

@@ -1771,6 +1771,230 @@ void TestKindOrderedCaps() {
                  "store since the start\n"),
         "granules: runs stay within a kind");
 }
+
+// A fault at an address with no memory (the libc trap of run ab-rf1: address
+// -1): the registers are the link to the data, so every capped section ranks
+// them before the faults the thread had resolved.
+void TestUnusableFaultAddress() {
+  using Path = Common::GuestStorePath;
+  using Order = Loader::GuestFaultKindOrder;
+  constexpr uint64_t fault = ~uint64_t{0};
+  constexpr uint64_t buffers = 0x3300000000ull, low = 0x100000000ull;
+  constexpr uint64_t resolved = 0x2000000000ull;
+  constexpr size_t register_count = 5, resolved_count = 40;
+
+  std::array<uint8_t, PointerBytes> fault_bytes{};
+  const auto fault_window =
+      MakeWindow("fault address", fault, 0, fault_bytes, 0);
+  std::array<uint8_t, PointerBytes> readable_bytes{};
+  Check(Loader::GuestFaultKindOrderFor(fault_window) == Order::RegistersFirst &&
+            Loader::GuestFaultKindOrderFor(
+                MakeWindow("fault address", 0x3191022650ull, 16, readable_bytes,
+                           PointerRows)) == Order::FaultFirst &&
+            Loader::GuestFaultKindOrderFor(MakeWindow(
+                "fault address", 0x3191022650ull, 16, readable_bytes, 2)) ==
+                Order::FaultFirst,
+        "order: registers first only when no byte at the fault address is "
+        "readable");
+  Check(
+      Loader::GuestFaultInterestKind(Loader::GuestFaultNearResolvedFault |
+                                         Loader::GuestFaultNearRegister,
+                                     Order::RegistersFirst) ==
+              Loader::GuestFaultInterestKind(Loader::GuestFaultNearRegister) &&
+          Loader::GuestFaultInterestKind(Loader::GuestFaultNearFault |
+                                             Loader::GuestFaultNearRegister,
+                                         Order::RegistersFirst) ==
+              Loader::GuestFaultInterestKind(Loader::GuestFaultNearFault) &&
+          Loader::GuestFaultInterestKind(Loader::GuestFaultNearResolvedFault |
+                                             Loader::GuestFaultNearDump,
+                                         Order::RegistersFirst) ==
+              Loader::GuestFaultInterestKind(
+                  Loader::GuestFaultNearResolvedFault),
+      "order: the kind of a mask is its reason of the lowest rank");
+
+  // The fault address's own (unreadable) window, then five registers pointing
+  // into buffers.
+  static std::array<std::array<uint8_t, PointerBytes>, register_count>
+      register_bytes{};
+  static std::array<Loader::GuestFaultMemory, register_count + 1> registers{};
+  registers[0] = fault_window;
+  constexpr std::array<std::string_view, register_count> names{
+      "rax", "rbx", "rcx", "rdx", "rsi"};
+  for (size_t i = 0; i < register_count; i++) {
+    registers[i + 1] = MakeWindow(names[i], buffers + i * 0x1000000 + 0x40, 16,
+                                  register_bytes[i], PointerRows);
+    std::memset(register_bytes[i].data(), 0, register_bytes[i].size());
+  }
+  const auto order = Loader::GuestFaultKindOrderFor(registers[0]);
+  // 64 dumps of pointers to distinct low granules (more than every table).
+  static std::array<std::array<uint8_t, 0x110>, Loader::GuestFaultIndirectMax>
+      indirect_bytes{};
+  static std::array<Loader::GuestFaultMemory, Loader::GuestFaultIndirectMax>
+      indirect{};
+  uint64_t next = low;
+  for (size_t i = 0; i < indirect.size(); i++) {
+    indirect[i] = MakeWindow("[rax+0x0]", 0x7ff700000000ull + i * 0x1000, 0,
+                             indirect_bytes[i], 0x1ffff);
+    indirect[i].level = 1;
+    for (size_t at = 0; at + 8 <= indirect_bytes[i].size(); at += 8) {
+      std::memcpy(indirect_bytes[i].data() + at, &next, sizeof(next));
+      next += 2 * Loader::GuestFaultStoreGranule;
+    }
+  }
+  // More resolved faults than the cache section has ranges.
+  Loader::HandledFaultRing ring;
+  for (uint64_t i = 0; i < resolved_count; i++) {
+    ring.Record({.address = resolved + i * 0x100000,
+                 .pc = 0x910003bb6ull,
+                 .rsp = 0x7ec1c4000ull + i * 0x100,
+                 .kind = Loader::HandledFaultKind::Write,
+                 .stores = 100});
+  }
+
+  static std::array<Loader::GuestFaultInterest, Loader::GuestFaultInterestMax>
+      interest{};
+  const auto set = Loader::CollectGuestFaultInterest(
+      fault, registers, {}, indirect, &ring, interest,
+      [](uint64_t) { return uint64_t{0}; }, order);
+  const std::span<const Loader::GuestFaultInterest> ranges{interest.data(),
+                                                           set.count};
+  Check(set.dropped != 0 &&
+            set.dropped == set.dropped_kinds[Loader::GuestFaultInterestKind(
+                               Loader::GuestFaultNearIndirectPointer)],
+        "registers first: a full interest table leaves out only the least "
+        "telling kind");
+
+  static Common::GuestStoreLastWrites table;
+  static std::array<Loader::GuestFaultLastWrite,
+                    Loader::GuestFaultLastWritesMax>
+      last_writes{};
+  const auto last_set = Loader::CollectGuestFaultLastWrites(
+      fault, registers, {}, indirect, &ring, last_writes,
+      [](uint64_t) { return std::pair<uint64_t, uint64_t>{0, 0}; },
+      [](uint64_t granule, Common::GuestStoreLast *store) {
+        return table.Read(granule, store);
+      },
+      order);
+  bool registers_lead = last_set.count == Loader::GuestFaultLastWritesMax;
+  for (size_t i = 0; i < register_count && registers_lead; i++) {
+    registers_lead = last_writes[i].granule == buffers + i * 0x1000000;
+  }
+  Check(registers_lead && last_writes[register_count].granule == resolved &&
+            last_writes[register_count + resolved_count - 1].granule ==
+                resolved + (resolved_count - 1) * 0x100000,
+        "registers first: the registers' granules before the resolved faults'");
+
+  // Stores: 398 into the resolved faults' granules, two into the registers'
+  // buffers (old ones), 600 near deeper pointers.
+  static std::array<Common::GuestStore, 1000> stores{};
+  for (size_t i = 0; i < stores.size(); i++) {
+    const uint64_t address =
+        i < 400 ? resolved + (i % resolved_count) * 0x100000 + 0x80
+                : low + (i % 500) * 2 * Loader::GuestFaultStoreGranule;
+    stores[i] = {.sequence = 1000 + i,
+                 .tsc = 1000 + i,
+                 .address = address,
+                 .size = 8,
+                 .thread = 3,
+                 .path = i < 400 ? Path::Label : Path::AsyncReadback};
+  }
+  stores[10].address = buffers + 2 * 0x1000000 + 0x40;
+  stores[10].path = Path::GuestThreadReadback;
+  stores[20].address = buffers + 4 * 0x1000000 + 0x80;
+  stores[20].path = Path::BufferReadback;
+
+  // The GPU caches: three lines a range, so the lines run out after 16 ranges.
+  std::vector<uint64_t> asked;
+  auto describe = [&](uint64_t begin, uint64_t,
+                      Common::FaultReportLines *lines) {
+    asked.push_back(begin);
+    (void)lines->Format("    buffer 0x{:x}", begin);
+    (void)lines->Format("    pages 0x{:x}", begin);
+    (void)lines->Format("    image 0x{:x}", begin);
+  };
+  static std::array<Loader::GuestFaultLine, Loader::GuestFaultCacheLines>
+      line_storage{};
+  Loader::GuestFaultLineCollector cache_lines(line_storage);
+  Loader::GuestFaultKindCounts cache_left_out{};
+  const auto described = Loader::CollectGuestFaultCacheLines(
+      ranges, Loader::GuestFaultCacheRanges, describe, &cache_lines,
+      &cache_left_out, order);
+  bool registers_asked = described == 16 && asked.size() == 16;
+  for (size_t i = 0; i < register_count && registers_asked; i++) {
+    registers_asked = asked[i] == buffers + i * 0x1000000;
+  }
+  Check(registers_asked && asked[register_count] == resolved &&
+            asked[15] == resolved + 10 * 0x100000,
+        "registers first: caches over the registers' ranges first");
+  Check(cache_left_out[Loader::GuestFaultInterestKind(
+            Loader::GuestFaultNearRegister)] == 0 &&
+            cache_left_out[Loader::GuestFaultInterestKind(
+                Loader::GuestFaultNearResolvedFault)] == 29 &&
+            cache_left_out[Loader::GuestFaultInterestKind(
+                Loader::GuestFaultNearDumpPointer)] == 1,
+        "registers first: the cache ranges left out, by kind");
+
+  Common::HostException::ExceptionInfo info;
+  info.exception_address = 0x910003bb6ull;
+  info.access_violation_vaddr = fault;
+  Loader::HandledFaultRing window_ring;
+  window_ring.Record({.address = resolved,
+                      .kind = Loader::HandledFaultKind::Write,
+                      .stores = 999});
+  Loader::GuestFaultMemoryReport report;
+  report.info = &info;
+  report.handled = &window_ring;
+  report.stores = stores;
+  report.stores_total = 1999;
+  report.store_tsc_now = 2000;
+  report.store_ticks_per_us = 1;
+  report.interest = ranges;
+  report.interest_dropped = set.dropped;
+  report.interest_dropped_kinds = set.dropped_kinds;
+  report.cache_lines = cache_lines.Lines();
+  report.cache_ranges = described;
+  report.cache_lines_dropped = cache_lines.Dropped();
+  report.cache_ranges_left_out = cache_left_out;
+  report.last_writes = {last_writes.data(), last_set.count};
+  report.last_writes_dropped = last_set.dropped;
+  report.last_writes_dropped_kinds = last_set.dropped_kinds;
+  report.kind_order = order;
+  static Loader::GuestFaultMemoryText out;
+  Loader::FormatGuestFaultMemory(report, &out);
+  const std::string text(out.View());
+
+  const auto register_line = text.find(
+      "  0x0000003300000000 (register, dump): no emulator store since the "
+      "start\n");
+  const auto resolved_line = text.find(
+      "  0x0000002000000000 (resolved fault): no emulator store since the "
+      "start\n");
+  Check(register_line != std::string::npos &&
+            resolved_line != std::string::npos && register_line < resolved_line,
+        "registers first: the registers' granule lines come first");
+  Check(Contains(text, "  #1010 990 us before: guest-thread readback "
+                       "0x0000003302000040 size 0x8 first 0000000000000000 "
+                       "thread 3 (near: register, dump)\n") &&
+            Contains(text, "  #1020 980 us before: buffer readback "
+                           "0x0000003304000080 size 0x8 first "
+                           "0000000000000000 thread 3 (near: register, "
+                           "dump)\n") &&
+            Contains(text, "  (904 older stores left out: 304 resolved fault, "
+                           "600 pointer in a deeper dump)\n"),
+        "registers first: near keeps the registers' stores, the cut by kind");
+  const auto window = text.find("--- The emulator's stores since the oldest");
+  Check(window != std::string::npos &&
+            text.find("  #1010 ", window) != std::string::npos &&
+            text.find("  #1020 ", window) != std::string::npos &&
+            Contains(text, "  (744 stores left out: 144 resolved fault, 600 "
+                           "pointer in a deeper dump)\n"),
+        "registers first: the window keeps the registers' stores");
+  Check(Contains(text, "--- GPU caches over 16 of those ranges") &&
+            Contains(text, "more ranges left out: 29 resolved fault, 1 "
+                           "pointer in a register's dump, ") &&
+            Contains(text, "  0x0000003300000000-0x0000003300010000:\n"),
+        "registers first: the caches' cut, by kind");
+}
 } // namespace
 
 int main() {
@@ -1796,6 +2020,7 @@ int main() {
   TestGuestStoreLastWrites();
   TestLastWriteReport();
   TestKindOrderedCaps();
+  TestUnusableFaultAddress();
   TestHostFrames();
   std::printf("GuestFaultReportTests: all cases passed\n");
   return 0;
