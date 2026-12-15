@@ -233,7 +233,8 @@ inline constexpr uint64_t ResizeHoldFrames  = 64;
 // texture requests given an image of their own beside a texture of another layout that holds
 // nothing but the same guest bytes (TextureCache::SharesGuestBytes). And images an overlapping
 // request replaced although their GPU-written contents could not be kept (the texture cache logs
-// the first ones).
+// the first ones). And narrower storage or integer texture requests bound to the wider image of
+// their layout the GPU wrote.
 enum class Count : uint8_t {
 	OtherExtent,
 	OwnImageCopied,
@@ -244,6 +245,7 @@ enum class Count : uint8_t {
 	ResizeHeldBack,
 	BesideGuestTexture,
 	ReplacedWithoutContents,
+	NarrowerBound,
 	Total
 };
 
@@ -257,6 +259,7 @@ struct Counts {
 	uint64_t resize_held_back     = 0;
 	uint64_t beside_guest_texture = 0;
 	uint64_t replaced_lost        = 0;
+	uint64_t narrower_bound       = 0;
 };
 
 [[nodiscard]] inline std::array<std::atomic<uint64_t>, static_cast<size_t>(Count::Total)>&
@@ -280,7 +283,8 @@ inline void Add(Count count) noexcept {
 	    slots[static_cast<size_t>(Count::RecreatedAgain)].load(std::memory_order_relaxed),
 	    slots[static_cast<size_t>(Count::ResizeHeldBack)].load(std::memory_order_relaxed),
 	    slots[static_cast<size_t>(Count::BesideGuestTexture)].load(std::memory_order_relaxed),
-	    slots[static_cast<size_t>(Count::ReplacedWithoutContents)].load(std::memory_order_relaxed)};
+	    slots[static_cast<size_t>(Count::ReplacedWithoutContents)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::NarrowerBound)].load(std::memory_order_relaxed)};
 }
 
 } // namespace Libs::Graphics::ExtentReport

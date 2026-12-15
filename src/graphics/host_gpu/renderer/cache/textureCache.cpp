@@ -1018,13 +1018,39 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (requested.IsBlock() && !cached.info.IsBlock()) {
 			return {ExpandImage(requested, cached_id)};
 		}
+		// A narrower storage request, or a narrower texture request of an integer format, with the
+		// layout of an image the GPU wrote binds that image: on the console both widths are views
+		// of one memory, so the narrower pass writes and reads the texels of the wider one at the
+		// same places, and nothing is filtered across the request's edge. Taking the image over
+		// (below) re-created it whenever the two widths alternated, and the guard against that
+		// then served the wider request by the narrower image, whose writes past its edge were
+		// lost (Saros writes a water tile mask 11 and 9 texels wide each frame: the water went
+		// missing in rectangles). Filtered textures keep the take-over: a view of the wider image
+		// would filter texels past their edge into the picture (the bloom chain below). Bytes
+		// buffer writes produced since the image's last native write are newer than the image;
+		// such a request still takes the image over through guest memory.
+		if (!merged_id &&
+		    (binding == BindingType::Storage ||
+		     (binding == BindingType::Texture && IsIntegerFormat(requested.pixel_format))) &&
+		    cached.IsGpuModified() && cached.BufferWrittenRange().size == 0 &&
+		    requested.type == cached.info.type &&
+		    requested.pixel_format == cached.info.pixel_format &&
+		    requested.resources == cached.info.resources &&
+		    requested.data.size == cached.info.data.size &&
+		    requested.extent.width < cached.info.extent.width &&
+		    requested.extent.height == cached.info.extent.height &&
+		    requested.extent.depth == cached.info.extent.depth) {
+			ExtentReport::Add(ExtentReport::Count::NarrowerBound);
+			return {cached_id, -1, -1, OverlapResult::Served::Reuse};
+		}
 		// Requests that alternate between a smaller and a larger extent of one layout re-create the
 		// image each time (a smaller request takes it over below, a larger one takes it back). Once
 		// that went on for a chain of re-creations, the smaller image serves the larger request: it
 		// holds no texels the larger request did not write, while serving a smaller request from
 		// the larger image would show it texels past its edge (Saros' bloom chain alternates
-		// between 808 and 800 texels wide for a while; read at 808 it held Inf).
-		if (!merged_id && requested.type == cached.info.type &&
+		// between 808 and 800 texels wide for a while; read at 808 it held Inf). Never for a
+		// storage request: its writes past the smaller image's edge would be lost.
+		if (!merged_id && binding != BindingType::Storage && requested.type == cached.info.type &&
 		    requested.pixel_format == cached.info.pixel_format &&
 		    requested.resources == cached.info.resources &&
 		    requested.extent != cached.info.extent &&
@@ -1177,6 +1203,11 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 	}
 	return {merged_id};
+}
+
+bool TextureCache::IsIntegerFormat(vk::Format format) {
+	const std::string_view numeric = vk::componentNumericFormat(format, 0);
+	return numeric == "UINT" || numeric == "SINT";
 }
 
 bool TextureCache::SharesGuestBytes(BindingType binding, const Image& cached) {

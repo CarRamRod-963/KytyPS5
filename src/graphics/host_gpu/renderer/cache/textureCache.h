@@ -384,6 +384,8 @@ private:
 	// A texture request of another layout over `cached` reads the bytes `cached` reads: guest
 	// memory's, which no GPU write to the image replaced. Both can be images at once.
 	[[nodiscard]] static bool SharesGuestBytes(BindingType binding, const Image& cached);
+	// Formats whose texels are integers (sampling them filters nothing across a view's edge).
+	[[nodiscard]] static bool IsIntegerFormat(vk::Format format);
 	// Frees `cached` for a request at its address that cannot take it over; the request is
 	// inserted afresh and uploads from the buffer cache, where the cached image's GPU-written
 	// contents go first. Returns `merged`.
