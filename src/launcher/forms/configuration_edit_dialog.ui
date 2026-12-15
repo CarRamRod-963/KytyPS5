@@ -121,23 +121,23 @@
          </item>
          <item row="3" column="0">
           <widget class="QGroupBox" name="intel_cpu_group">
-           <property name="title"><string>Intel CPU options</string></property>
+           <property name="title"><string>CPU options</string></property>
            <layout class="QVBoxLayout" name="intelCpuLayout">
             <item>
              <widget class="QLabel" name="label_intel_cpu_hint">
-              <property name="text"><string>Try these if the game runs slowly on an Intel CPU. Leave them off when you make a log for a report, unless we ask.</string></property>
+              <property name="text"><string>Keep these as they are when you make a log for a report, unless we ask.</string></property>
               <property name="wordWrap"><bool>true</bool></property>
              </widget>
             </item>
             <item>
              <widget class="QCheckBox" name="checkBox_gpu_thread_priority">
-              <property name="toolTip"><string>Run the emulator's graphics thread above normal priority. Helps on CPUs with slow and fast cores, where Windows may move it to a slow core.</string></property>
+              <property name="toolTip"><string>Run the emulator's graphics thread, and the second recording thread, at the highest normal priority. May help on CPUs with fast and slow cores (most recent Intel CPUs), where Windows can move it to a slow core. Off by default.</string></property>
               <property name="text"><string>Run the GPU thread at higher priority</string></property>
              </widget>
             </item>
             <item>
              <widget class="QCheckBox" name="checkBox_recording_thread">
-              <property name="toolTip"><string>Make the graphics driver's command recording calls on a second thread, so the emulator's graphics thread has less to do: faster in fights and busy scenes. Uses about half a CPU core more. Untick it on CPUs with few cores or if the game crashes.</string></property>
+              <property name="toolTip"><string>Make the graphics driver's command recording calls on a second thread, so the emulator's graphics thread has less to do: faster in fights and busy scenes on any CPU. On by default. Uses about half a CPU core more. Untick it on CPUs with few cores or if the game crashes.</string></property>
               <property name="text"><string>Record GPU commands on a second thread (faster)</string></property>
              </widget>
             </item>
