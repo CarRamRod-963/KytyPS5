@@ -973,6 +973,57 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 
 	const uint32_t requested_block = requested.bytes_per_block * requested.samples;
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
+	// A request with the layout of an image the GPU wrote (the same address, format, pitch, tile
+	// mode, data size and mip placement) at another extent is a view of the same memory: on the
+	// console both extents address the texels of one surface at the same places. Taking the image
+	// over, or displacing it for a request of another height, re-created it whenever two extents
+	// alternated and lost the GPU contents the other extent wrote (Saros writes a water tile mask
+	// 11 and 9 texels wide each frame: the water went missing in rectangles; its dynamic resolution
+	// also binds 8x5 and 5x7 tiles, and 334x223, 324x223, 334x200 and 267x200 intermediates of one
+	// layout).
+	// - A storage request, or a texture request of an integer format (nothing is filtered across
+	//   its edge), inside the image's extent binds the image, whatever buffer writes overlapped it
+	//   since: an exact request binds it then too. One the image does not contain grows the image
+	//   to the extent that contains both, so each later one is inside it.
+	// - A filtered texture request inside the image's extent reads a copy of its texels kept beside
+	//   it (CopyTextureBeside): a view of the larger image would filter texels past its edge into
+	//   the picture (the bloom chain below). The image stays for the other bindings, and the copy
+	//   takes the texels again after each newer native write (RefreshTextureCopy).
+	const bool views_texels =
+	    binding == BindingType::Storage ||
+	    (binding == BindingType::Texture && IsIntegerFormat(requested.pixel_format));
+	const bool filtered_view = binding == BindingType::Texture && !views_texels &&
+	                           !requested.IsVolume() && cached.info.samples == 1 &&
+	                           !cached.depth_id && !cached.info.IsDepth() && !cached.displaced;
+	// GPU contents a partial buffer write published into the buffer cache (the image is refreshed
+	// from there at its next use) count as well: replacing the image through guest memory there
+	// re-created it every frame.
+	const bool gpu_contents = cached.IsGpuModified() || cached.IsBufferModified();
+	if (!merged_id && (views_texels || filtered_view) && gpu_contents &&
+	    requested.data.address == cached.info.data.address && requested_block == cached_block &&
+	    requested.type == cached.info.type && requested.pixel_format == cached.info.pixel_format &&
+	    requested.resources == cached.info.resources &&
+	    requested.data.size == cached.info.data.size && requested.pitch == cached.info.pitch &&
+	    requested.tile_mode == cached.info.tile_mode && requested.extent != cached.info.extent &&
+	    std::equal(requested.mip_layout.begin(),
+	               requested.mip_layout.begin() + requested.resources.levels,
+	               cached.info.mip_layout.begin())) {
+		const bool inside = requested.extent.width <= cached.info.extent.width &&
+		                    requested.extent.height <= cached.info.extent.height &&
+		                    requested.extent.depth <= cached.info.extent.depth;
+		if (filtered_view) {
+			if (inside) {
+				ExtentReport::Add(ExtentReport::Count::TextureCopied);
+				return {CopyTextureBeside(requested, cached_id)};
+			}
+		} else if (inside) {
+			ExtentReport::Add(ExtentReport::Count::NarrowerBound);
+			return {cached_id, -1, -1, OverlapResult::Served::Reuse};
+		} else if (const auto grown = UnionExtent(cached.info, requested)) {
+			ExtentReport::Add(ExtentReport::Count::UnionGrown);
+			return {ExpandImage(*grown, cached_id)};
+		}
+	}
 	if (requested.data.address == cached.info.data.address &&
 	    requested.BlockExtent() == cached.info.BlockExtent() && requested_block == cached_block) {
 		if (const auto depth_id = ResolveDepthOverlap(requested, binding, cached_id)) {
@@ -1021,31 +1072,6 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		if (requested.IsBlock() && !cached.info.IsBlock()) {
 			return {ExpandImage(requested, cached_id)};
-		}
-		// A narrower storage request, or a narrower texture request of an integer format, with the
-		// layout of an image the GPU wrote binds that image: on the console both widths are views
-		// of one memory, so the narrower pass writes and reads the texels of the wider one at the
-		// same places, and nothing is filtered across the request's edge. Taking the image over
-		// (below) re-created it whenever the two widths alternated, and the guard against that
-		// then served the wider request by the narrower image, whose writes past its edge were
-		// lost (Saros writes a water tile mask 11 and 9 texels wide each frame: the water went
-		// missing in rectangles). Filtered textures keep the take-over: a view of the wider image
-		// would filter texels past their edge into the picture (the bloom chain below). Bytes
-		// buffer writes produced since the image's last native write are newer than the image;
-		// such a request still takes the image over through guest memory.
-		if (!merged_id &&
-		    (binding == BindingType::Storage ||
-		     (binding == BindingType::Texture && IsIntegerFormat(requested.pixel_format))) &&
-		    cached.IsGpuModified() && cached.BufferWrittenRange().size == 0 &&
-		    requested.type == cached.info.type &&
-		    requested.pixel_format == cached.info.pixel_format &&
-		    requested.resources == cached.info.resources &&
-		    requested.data.size == cached.info.data.size &&
-		    requested.extent.width < cached.info.extent.width &&
-		    requested.extent.height == cached.info.extent.height &&
-		    requested.extent.depth == cached.info.extent.depth) {
-			ExtentReport::Add(ExtentReport::Count::NarrowerBound);
-			return {cached_id, -1, -1, OverlapResult::Served::Reuse};
 		}
 		// Requests that alternate between a smaller and a larger extent of one layout re-create the
 		// image each time (a smaller request takes it over below, a larger one takes it back). Once
@@ -1396,6 +1422,94 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	}
 	FreeImage(source_id);
 	return expanded_id;
+}
+
+std::optional<ImageInfo> TextureCache::UnionExtent(const ImageInfo& cached,
+                                                   const ImageInfo& requested) {
+	auto grown        = cached;
+	grown.extent      = {std::max(cached.extent.width, requested.extent.width),
+	                     std::max(cached.extent.height, requested.extent.height),
+	                     std::max(cached.extent.depth, requested.extent.depth)};
+	grown.pitch       = 0;
+	grown.data.size   = 0;
+	const auto levels = cached.resources.levels;
+	if (grown.TryUpdateSize() != nullptr || grown.data.size != cached.data.size ||
+	    grown.pitch != cached.pitch || levels > grown.mip_layout.size() ||
+	    !std::equal(cached.mip_layout.begin(), cached.mip_layout.begin() + levels,
+	                grown.mip_layout.begin())) {
+		return std::nullopt;
+	}
+	return grown;
+}
+
+ImageId TextureCache::CopyTextureBeside(const ImageInfo& info, ImageId source_id) {
+	NoteLayoutChange(info.data.address, info.data.size);
+	const auto copy_id = InsertImage(info, MemoryPriority::Class::Cache);
+	auto&      copy    = m_slot_images[copy_id];
+	copy.texture_copy  = true;
+	// Not yet copied: RefreshTextureCopy copies whatever the source last wrote.
+	copy.copied_write_sequence = ~m_slot_images[source_id].native_write_sequence;
+	RefreshTextureCopy(copy_id);
+	return copy_id;
+}
+
+ImageId TextureCache::TextureCopySource(ImageId copy_id) {
+	const auto& copy = m_slot_images[copy_id];
+	ImageId     source {};
+	uint64_t    newest = 0;
+	// The walk only reads images, as ForEachImageInRegion requires.
+	ForEachImageInRegion(
+	    copy.info.data.address, copy.info.data.size, [&](ImageId id, const Image& image) {
+		    if (id == copy_id || !image.registered || image.texture_copy || image.displaced ||
+		        image.depth_id || image.info.data != copy.info.data ||
+		        image.info.type != copy.info.type ||
+		        image.info.pixel_format != copy.info.pixel_format ||
+		        image.info.resources != copy.info.resources ||
+		        image.info.tile_mode != copy.info.tile_mode ||
+		        image.info.pitch != copy.info.pitch ||
+		        image.info.extent.width < copy.info.extent.width ||
+		        image.info.extent.height < copy.info.extent.height ||
+		        image.info.extent.depth < copy.info.extent.depth) {
+			    return;
+		    }
+		    if (!source || image.native_write_sequence >= newest) {
+			    source = id;
+			    newest = image.native_write_sequence;
+		    }
+	    });
+	return source;
+}
+
+void TextureCache::RefreshTextureCopy(ImageId copy_id) {
+	const auto source_id = TextureCopySource(copy_id);
+	if (!source_id) {
+		// The source went away: the copy is an ordinary image now and reads guest memory, where
+		// the source's write-back went (InitializeImage waits for it).
+		m_slot_images[copy_id].texture_copy = false;
+		m_slot_images[copy_id].MarkCpuDirty();
+		return;
+	}
+	auto& copy = m_slot_images[copy_id];
+	const auto& current = m_slot_images[source_id];
+	if (copy.copied_write_sequence == current.native_write_sequence && !copy.IsCpuDirty() &&
+	    !copy.IsBufferModified() && !current.IsCpuDirty() && !current.IsBufferModified()) {
+		return;
+	}
+	const bool again =
+	    copy.copied_write_sequence != ~m_slot_images[source_id].native_write_sequence;
+	RefreshCopySource(source_id);
+	auto& source = m_slot_images[source_id];
+	auto& target = m_slot_images[copy_id];
+	TrackImage(copy_id);
+	target.RefreshComplete();
+	target.ClearBufferModified();
+	target.CopyImage(source);
+	// The texels are the source's: the copy is never downloaded nor counted as holding them.
+	target.ClearGpuModified();
+	target.copied_write_sequence = source.native_write_sequence;
+	if (again) {
+		ExtentReport::Add(ExtentReport::Count::TextureCopyRefreshed);
+	}
 }
 
 ImageId TextureCache::ReplaceOverlappedImage(ImageId cached_id, ImageId merged_id) {
@@ -1938,6 +2052,9 @@ void TextureCache::ExpandDccConstantSlice(ImageId id, const ImageDesc& desc,
 }
 
 void TextureCache::RefreshImage(ImageId id) {
+	if (m_slot_images[id].texture_copy) {
+		RefreshTextureCopy(id);
+	}
 	auto& image = m_slot_images[id];
 	if (image.depth_id &&
 	    (m_slot_images[image.depth_id].info.metadata.stencil_compressed ||
@@ -2070,6 +2187,23 @@ ImageId TextureCache::LookupImage(ImageDesc& desc, bool exact_format, bool* sole
 		Common::SmallVector<ImageId, 8> candidates;
 		ForEachImageInRegion(desc.info.data.address, desc.info.data.size,
 		                     [&](ImageId id, Image&) { candidates.push_back(id); });
+		// A texture copy serves texture bindings only; others reach the image it copies. One whose
+		// source went away is an ordinary image.
+		const auto candidate_count = candidates.size();
+		if (desc.type != BindingType::Texture) {
+			for (auto it = candidates.begin(); it != candidates.end();) {
+				auto& image = m_slot_images[*it];
+				if (image.texture_copy && TextureCopySource(*it)) {
+					candidates.erase(it);
+					continue;
+				}
+				if (image.texture_copy) {
+					image.texture_copy = false;
+					image.MarkCpuDirty();
+				}
+				++it;
+			}
+		}
 		bool block_alias = false;
 
 		for (const auto id: candidates) {
@@ -2096,7 +2230,7 @@ ImageId TextureCache::LookupImage(ImageDesc& desc, bool exact_format, bool* sole
 			}
 		}
 		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result);
-		const ImageId matched = block_alias || candidates.size() != 1 ? ImageId {} : result;
+		const ImageId matched = block_alias || candidate_count != 1 ? ImageId {} : result;
 
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;

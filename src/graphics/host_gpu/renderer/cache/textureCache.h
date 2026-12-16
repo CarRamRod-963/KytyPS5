@@ -392,6 +392,19 @@ private:
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
 	                                                ImageId cached);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
+	// The layout of `cached` with the extent that contains both its own and `requested`'s, if the
+	// larger extent keeps that layout (the same data size, pitch and mip placement).
+	[[nodiscard]] static std::optional<ImageInfo> UnionExtent(const ImageInfo& cached,
+	                                                          const ImageInfo& requested);
+	// An image of `info` beside `source`, a GPU-written image of the same layout that contains
+	// its extent, holding a copy of its texels (Image::texture_copy).
+	[[nodiscard]] ImageId CopyTextureBeside(const ImageInfo& info, ImageId source);
+	// The GPU-written image a texture copy reads its texels from (the one of its layout written
+	// natively last), or none.
+	[[nodiscard]] ImageId TextureCopySource(ImageId copy);
+	// Copies the texels of the copy's source into it again if the source was written natively
+	// since, or the copy lost them. A copy whose source went away becomes an ordinary image.
+	void RefreshTextureCopy(ImageId copy);
 	// A texture request of another layout over `cached` reads the bytes `cached` reads: guest
 	// memory's, which no GPU write to the image replaced. Both can be images at once.
 	[[nodiscard]] static bool SharesGuestBytes(BindingType binding, const Image& cached);

@@ -267,6 +267,11 @@ public:
 	// Kept unused past the frame age because it holds or held GPU-written contents
 	// (TextureCache::KeepsUnusedGpuContents).
 	UnusedLayoutHold::ImageState layout_hold;
+	// A copy a smaller texture request reads beside the GPU-written image of its layout
+	// (TextureCache::CopyTextureBeside): it holds no GPU contents of its own, serves only texture
+	// bindings while that image exists, and takes its texels again after each newer native write.
+	bool     texture_copy          = false;
+	uint64_t copied_write_sequence = 0;
 	// TextureCache::ExpandImage: the collector tick (frame) of the last re-creation of this
 	// memory in a chain of re-creations at most ExtentReport::ResizeChainFrames apart, and the
 	// chain's length.

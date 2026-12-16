@@ -233,8 +233,10 @@ inline constexpr uint64_t ResizeHoldFrames  = 64;
 // texture requests given an image of their own beside a texture of another layout that holds
 // nothing but the same guest bytes (TextureCache::SharesGuestBytes). And images an overlapping
 // request replaced although their GPU-written contents could not be kept (the texture cache logs
-// the first ones). And narrower storage or integer texture requests bound to the wider image of
-// their layout the GPU wrote.
+// the first ones). And storage or integer texture requests bound to the larger image of their
+// layout the GPU wrote, and such requests the image grew for to the extent containing both. And
+// smaller texture requests given a copy beside the GPU-written image of their layout, and copies
+// that took its texels again after a newer native write.
 enum class Count : uint8_t {
 	OtherExtent,
 	OwnImageCopied,
@@ -246,6 +248,9 @@ enum class Count : uint8_t {
 	BesideGuestTexture,
 	ReplacedWithoutContents,
 	NarrowerBound,
+	UnionGrown,
+	TextureCopied,
+	TextureCopyRefreshed,
 	Total
 };
 
@@ -260,6 +265,9 @@ struct Counts {
 	uint64_t beside_guest_texture = 0;
 	uint64_t replaced_lost        = 0;
 	uint64_t narrower_bound       = 0;
+	uint64_t union_grown          = 0;
+	uint64_t texture_copied       = 0;
+	uint64_t texture_refreshed    = 0;
 };
 
 [[nodiscard]] inline std::array<std::atomic<uint64_t>, static_cast<size_t>(Count::Total)>&
@@ -284,7 +292,10 @@ inline void Add(Count count) noexcept {
 	    slots[static_cast<size_t>(Count::ResizeHeldBack)].load(std::memory_order_relaxed),
 	    slots[static_cast<size_t>(Count::BesideGuestTexture)].load(std::memory_order_relaxed),
 	    slots[static_cast<size_t>(Count::ReplacedWithoutContents)].load(std::memory_order_relaxed),
-	    slots[static_cast<size_t>(Count::NarrowerBound)].load(std::memory_order_relaxed)};
+	    slots[static_cast<size_t>(Count::NarrowerBound)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::UnionGrown)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::TextureCopied)].load(std::memory_order_relaxed),
+	    slots[static_cast<size_t>(Count::TextureCopyRefreshed)].load(std::memory_order_relaxed)};
 }
 
 } // namespace Libs::Graphics::ExtentReport

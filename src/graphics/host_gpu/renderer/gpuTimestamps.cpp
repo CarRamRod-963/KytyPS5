@@ -336,7 +336,7 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			line += watchers;
 			// Session counts; the texture cache logs the first cases of the former.
 			const auto extents = ExtentReport::Totals();
-			char       extent_counts[640];
+			char       extent_counts[896];
 			std::snprintf(
 			    extent_counts, sizeof(extent_counts),
 			    ", texture lookups served by another extent %" PRIu64
@@ -346,12 +346,16 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			    ", images re-created within %" PRIu64 " frames %" PRIu64 " (%" PRIu64
 			    " held back), texture requests given an image beside a guest texture of another "
 			    "layout %" PRIu64 ", images replaced without their GPU contents %" PRIu64
-			    ", narrower requests bound to the wider GPU-written image %" PRIu64,
+			    ", narrower requests bound to the wider GPU-written image %" PRIu64
+			    ", GPU-written images grown to contain a request %" PRIu64
+			    ", smaller textures given a copy beside the GPU-written image %" PRIu64 " (%" PRIu64
+			    " copied again)",
 			    extents.other_extent, extents.own_image_copied + extents.own_image_replaced,
 			    extents.own_image_replaced, extents.own_image_shallower,
 			    extents.larger_other_format, ExtentReport::ResizeChainFrames,
 			    extents.recreated_again, extents.resize_held_back, extents.beside_guest_texture,
-			    extents.replaced_lost, extents.narrower_bound);
+			    extents.replaced_lost, extents.narrower_bound, extents.union_grown,
+			    extents.texture_copied, extents.texture_refreshed);
 			line += extent_counts;
 			const auto holds = UnusedLayoutHold::Totals();
 			char       hold_counts[256];
