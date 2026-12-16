@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -27,6 +28,12 @@ void Check(bool value, const char *text) {
 
 bool Contains(const std::string &text, const char *part) {
   return text.find(part) != std::string::npos;
+}
+
+// A memory report text is 384 KiB: several on the stack of one test can
+// overflow the default 1 MiB stack once the tests are inlined into main.
+std::unique_ptr<Loader::GuestFaultMemoryText> NewMemoryText() {
+  return std::make_unique<Loader::GuestFaultMemoryText>();
 }
 
 // Host frames name the module (either path separator) and the offset in it;
@@ -188,7 +195,8 @@ void TestMemoryWindows() {
   report.registers = registers;
   report.stack = stack;
   report.modules = &modules;
-  Loader::GuestFaultMemoryText out;
+  const auto out_text = NewMemoryText();
+  auto &out = *out_text;
   Loader::FormatGuestFaultMemory(report, &out);
   const std::string text(out.View());
 
@@ -274,7 +282,8 @@ void TestIndirectAndThreads() {
   report.modules = &modules;
   report.threads = threads;
   report.threads_total = 4;
-  Loader::GuestFaultMemoryText out;
+  const auto out_text = NewMemoryText();
+  auto &out = *out_text;
   Loader::FormatGuestFaultMemory(report, &out);
   const std::string text(out.View());
   Check(Contains(text, "--- Memory the pointers in those dumps point to ---\n"
@@ -442,7 +451,8 @@ void TestHandledFaultReport() {
   report.handled = &ring;
   report.modules = &modules;
   report.now_ns = 1'000'000 + n * 1000;
-  Loader::GuestFaultMemoryText out;
+  const auto out_text = NewMemoryText();
+  auto &out = *out_text;
   Loader::FormatGuestFaultMemory(report, &out);
   const std::string text(out.View());
   Check(Contains(text, "--- Faults this thread had resolved before (newest "
@@ -487,7 +497,8 @@ void TestHandledFaultReport() {
                .stores = 10});
   report.handled = &runs;
   report.now_ns = 1'100'000;
-  Loader::GuestFaultMemoryText run_out;
+  const auto run_out_text = NewMemoryText();
+  auto &run_out = *run_out_text;
   Loader::FormatGuestFaultMemory(report, &run_out);
   const std::string run_text(run_out.View());
   Check(Contains(
@@ -839,7 +850,8 @@ void TestStoreReport() {
   report.store_tsc_now = 5000;
   report.store_ticks_per_us = 10;
   report.interest = {interest.data(), interest_count};
-  Loader::GuestFaultMemoryText out;
+  const auto out_text = NewMemoryText();
+  auto &out = *out_text;
   Loader::FormatGuestFaultMemory(report, &out);
   const std::string text(out.View());
   Check(Contains(text, " after store #42\n"),
@@ -1023,7 +1035,8 @@ void TestStoreInterestDeep() {
   report.store_tsc_now = 105;
   report.store_ticks_per_us = 1;
   report.interest = ranges;
-  Loader::GuestFaultMemoryText out;
+  const auto out_text = NewMemoryText();
+  auto &out = *out_text;
   Loader::FormatGuestFaultMemory(report, &out);
   const std::string text(out.View());
   Check(Contains(text, "near this fault (2 of the last 5; 104 recorded; "),
@@ -1108,7 +1121,8 @@ void TestStoreInterestOverflow() {
   report.interest = {interest.data(), set.count};
   report.interest_dropped = set.dropped;
   report.interest_dropped_kinds = set.dropped_kinds;
-  Loader::GuestFaultMemoryText out;
+  const auto out_text = NewMemoryText();
+  auto &out = *out_text;
   Loader::FormatGuestFaultMemory(report, &out);
   Check(Contains(std::string(out.View()),
                  "(1 of the last 1; 1 recorded; 4 ranges, 34 more left out: 34 "
@@ -1223,7 +1237,8 @@ void TestCacheLines() {
   report.cache_lines = few.Lines();
   report.cache_ranges = 2;
   report.cache_lines_dropped = few.Dropped();
-  Loader::GuestFaultMemoryText out;
+  const auto out_text = NewMemoryText();
+  auto &out = *out_text;
   Loader::FormatGuestFaultMemory(report, &out);
   Check(Contains(std::string(out.View()),
                  "--- GPU caches over 2 of those ranges (buffers, tracked "
@@ -1460,7 +1475,8 @@ void TestLastWriteReport() {
   report.last_writes = {out.data(), set.count};
   report.store_tsc_now = 10000;
   report.store_ticks_per_us = 1;
-  Loader::GuestFaultMemoryText text_out;
+  const auto text_out_text = NewMemoryText();
+  auto &text_out = *text_out_text;
   Loader::FormatGuestFaultMemory(report, &text_out);
   const std::string text(text_out.View());
   Check(Contains(text, "--- The emulator's last store into each 64 KiB granule "
@@ -1761,7 +1777,8 @@ void TestKindOrderedCaps() {
       });
   Loader::GuestFaultMemoryReport pair_report;
   pair_report.last_writes = {pair.data(), pair_set.count};
-  Loader::GuestFaultMemoryText pair_out;
+  const auto pair_out_text = NewMemoryText();
+  auto &pair_out = *pair_out_text;
   Loader::FormatGuestFaultMemory(pair_report, &pair_out);
   const std::string pair_text(pair_out.View());
   Check(Contains(pair_text,
