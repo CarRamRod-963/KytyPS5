@@ -546,6 +546,10 @@ struct TextureCacheTestAccess {
     cache.m_trigger_gc_memory = 0;
     cache.m_pressure_gc_memory = pressure;
     cache.m_critical_gc_memory = UINT64_MAX;
+    // These cases test the collector's own rules: no image is kept past the
+    // frame age for an unused layout (UnusedLayoutHold, see
+    // CheckUnusedLayoutHold).
+    cache.m_layout_holds.SetCap(0);
     cache.m_gc_tick = tick;
     std::vector<ImageId> live;
     cache.m_lru_cache = {};
@@ -602,6 +606,19 @@ struct TextureCacheTestAccess {
 
   static uint64_t AccountedSize(TextureCache &cache, ImageId id) {
     return cache.m_slot_images[id].AccountedSize();
+  }
+
+  // Pins all three collection marks.
+  static void SetCollectionMarks(TextureCache &cache, uint64_t trigger,
+                                 uint64_t pressure, uint64_t critical) {
+    cache.m_gc_marks_pinned = true;
+    cache.m_trigger_gc_memory = trigger;
+    cache.m_pressure_gc_memory = pressure;
+    cache.m_critical_gc_memory = critical;
+  }
+
+  static void SetLayoutHoldCap(TextureCache &cache, uint64_t bytes) {
+    cache.m_layout_holds.SetCap(bytes);
   }
 
   // Returns the previous pressure mark.
@@ -16174,6 +16191,204 @@ public:
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(
                 direct_offset, allocation_size) == 0,
             "pressure-retired direct-memory release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A title may alternate between placements of its transient frame
+  // resources in one heap (Saros switches between two every few to a few
+  // hundred frames). Images that hold or held GPU-written contents outlive the
+  // 16-frame age by up to UnusedLayoutHold::HoldFrames frames, at most
+  // UnusedLayoutHold::CapBytes of them (oldest released first), and only while
+  // device memory is not short; created again from older bytes, the first
+  // frame back showed those bytes.
+  void CheckUnusedLayoutHold() {
+    constexpr const char *name = "UnusedLayoutHold";
+    constexpr uintptr_t base = 0x000000020d000000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint32_t width = 64;
+    constexpr uint32_t height = 16;
+    constexpr uint64_t image_size = uint64_t{width} * height * 4u;
+    constexpr uint32_t written = 0x5eed1234u;
+    namespace Hold = Libs::Graphics::UnusedLayoutHold;
+    EnsureRuntimeContext();
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &direct_offset) == 0,
+            "unused-layout direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "unused-layout fixed mapping failed");
+    std::memset(mapped, 0x5a, allocation_size);
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    {
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      // The collector runs every frame; memory is not short.
+      TextureCacheTestAccess::SetCollectionMarks(cache, 0, UINT64_MAX,
+                                                 UINT64_MAX);
+      const auto describe = [&](uint64_t address) {
+        auto desc = MakeLinearDesc(address, image_size, vk::Format::eR32Uint,
+                                   Prospero::BufferFormat::k32UInt,
+                                   Prospero::ImageType::kColor2D,
+                                   {width, height, 1}, 1, 4, 1);
+        desc.type = BindingType::Storage;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        return desc;
+      };
+      // The GPU fills the image; `dirty` adds a 4-byte CPU store into it, which
+      // marks all of it CPU-dirty (the collector frees such images at once).
+      const auto gpu_image = [&](uint64_t address, bool dirty) {
+        auto desc = describe(address);
+        const auto id = cache.FindImage(desc);
+        (void)cache.FindTexture(id, desc);
+        vk::ClearValue clear{};
+        clear.color.uint32[0] = written;
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        cache.MarkGpuWritten(id);
+        if (dirty) {
+          cache.InvalidateMemory(address + image_size / 2, 4);
+        }
+        return id;
+      };
+      const auto frames = [&](uint64_t count) {
+        for (uint64_t frame = 0; frame < count; frame++) {
+          cache.RunGarbageCollector();
+          scheduler.Finish();
+        }
+      };
+      const auto before = Hold::Totals();
+
+      // (a) The other layout's image over the first one's second half, 40
+      // frames later: the old image stays and keeps what the GPU wrote.
+      auto a_desc = describe(base);
+      const auto a = gpu_image(base, false);
+      frames(40);
+      auto b_desc = describe(base + image_size / 2);
+      const auto b = cache.FindImage(b_desc);
+      (void)cache.FindTexture(b, b_desc);
+      Require(name, "unused GPU-written image kept",
+              b != a && TextureCacheTestAccess::Contains(cache, a) &&
+                  Hold::Totals().kept == before.kept + 1,
+              "an overlap freed a GPU-written image unused for 40 frames");
+      const auto again = cache.FindImage(a_desc);
+      (void)cache.FindTexture(again, a_desc);
+      Require(name, "returning layout keeps GPU bytes",
+              again == a && ReadCachedTexel(name, context, again) ==
+                                std::vector<u32>{written},
+              "the image of the returning layout was created again");
+
+      // (b) Unused past the hold: the overlap frees it, as before.
+      frames(Hold::HoldFrames + 2);
+      auto c_desc = describe(base + image_size / 4);
+      const auto c = cache.FindImage(c_desc);
+      (void)cache.FindTexture(c, c_desc);
+      Require(name, "image past the hold freed",
+              c != a && !TextureCacheTestAccess::Contains(cache, a),
+              "an overlap kept a GPU-written image past the hold age");
+
+      // (c) The collector keeps a GPU-written image a CPU store marked dirty,
+      // and frees it once unused past the hold.
+      const auto d = gpu_image(base + 0x10000, true);
+      const auto accounted = TextureCacheTestAccess::AccountedSize(cache, d);
+      frames(40);
+      Require(name, "collector keeps a dirty GPU-written image",
+              TextureCacheTestAccess::Contains(cache, d),
+              "the collector freed a GPU-written image unused for 40 frames");
+      frames(Hold::HoldFrames);
+      Require(name, "collector frees it past the hold",
+              !TextureCacheTestAccess::Contains(cache, d),
+              "the collector kept an image past the hold age");
+
+      // (d) The cap: the newer hold releases the oldest, which the collector
+      // then frees.
+      TextureCacheTestAccess::SetLayoutHoldCap(cache,
+                                               accounted + accounted / 2);
+      const auto e = gpu_image(base + 0x20000, true);
+      frames(5);
+      const auto f = gpu_image(base + 0x30000, true);
+      frames(16);
+      Require(name, "older image held",
+              TextureCacheTestAccess::Contains(cache, e) &&
+                  TextureCacheTestAccess::Contains(cache, f),
+              "the collector freed the image the hold keeps");
+      frames(8);
+      Require(name, "cap released the oldest",
+              !TextureCacheTestAccess::Contains(cache, e) &&
+                  TextureCacheTestAccess::Contains(cache, f) &&
+                  Hold::Totals().released_cap == before.released_cap + 1,
+              "the cap did not release the oldest hold first");
+      TextureCacheTestAccess::SetLayoutHoldCap(cache, Hold::CapBytes);
+
+      // (e) Under memory pressure a displaced image goes after a frame unused,
+      // except while the hold keeps it.
+      const auto g = gpu_image(base + 0x40000, true);
+      TextureCacheTestAccess::MarkDisplaced(cache, g);
+      TextureCacheTestAccess::SetCollectionMarks(cache, 0, 0, UINT64_MAX);
+      frames(4);
+      Require(name, "displaced image held under pressure",
+              TextureCacheTestAccess::Contains(cache, g),
+              "a displaced GPU-written image was released under pressure "
+              "while memory was not short");
+
+      // (f) Memory short (the critical mark): the hold yields at once and
+      // holds nothing new.
+      TextureCacheTestAccess::SetCollectionMarks(cache, 0, UINT64_MAX, 0);
+      frames(2);
+      const auto h = gpu_image(base + 0x50000, true);
+      frames(20);
+      Require(name, "hold yields when memory is short",
+              !TextureCacheTestAccess::Contains(cache, g) &&
+                  !TextureCacheTestAccess::Contains(cache, h) &&
+                  Hold::Totals().released_short > before.released_short,
+              "the hold kept images while device memory was short");
+
+      // (g) Memory not short, but less than UnusedLayoutHold::HeadroomBytes
+      // left below the critical mark: nothing is held either.
+      TextureCacheTestAccess::SetCollectionMarks(
+          cache, 0, UINT64_MAX,
+          TextureCacheTestAccess::UsedMemory(cache) + (192ull << 20u));
+      const auto kept_before_room = Hold::Totals().kept;
+      const auto i = gpu_image(base + 0x60000, true);
+      frames(20);
+      Require(name, "hold uses only the room below the critical mark",
+              !TextureCacheTestAccess::Contains(cache, i) &&
+                  Hold::Totals().kept == kept_before_room,
+              "the hold kept an image without room below the critical mark");
+
+      for (const auto id : {b, c, f}) {
+        if (TextureCacheTestAccess::Contains(cache, id)) {
+          TextureCacheTestAccess::DeleteImage(cache, id);
+        }
+      }
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "unused-layout fixed mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "unused-layout direct-memory release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -75824,6 +76039,7 @@ int main(int argc, char **argv) {
     vulkan.CheckBgra16Readback();
     vulkan.CheckTransientAliasReuse();
     vulkan.CheckPressureRetiredContents();
+    vulkan.CheckUnusedLayoutHold();
     vulkan.CheckOverLimitCollection();
     vulkan.CheckWrittenBackBufferCopy();
     return 0;
@@ -75832,6 +76048,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckTransientAliasReuse();
     vulkan.CheckPressureRetiredContents();
+    vulkan.CheckUnusedLayoutHold();
     vulkan.CheckOverLimitCollection();
     vulkan.CheckWrittenBackBufferCopy();
     return 0;

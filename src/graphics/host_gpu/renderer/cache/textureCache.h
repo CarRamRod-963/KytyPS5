@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/cache/layoutChangeLog.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
+#include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
@@ -340,6 +341,16 @@ private:
 	[[nodiscard]] static bool HoldsGpuContents(const Image& image);
 	// Frames (collector ticks) since the image was last looked up or bound.
 	[[nodiscard]] uint64_t FramesUnused(const Image& image) const noexcept;
+	// The frame (collector tick) of the image's last lookup or bind.
+	[[nodiscard]] uint64_t LastUsedFrame(const Image& image) const noexcept;
+	// Asked where a frame-age rule would free an image: whether the image holds or held GPU-written
+	// contents and the hold of unused layouts (m_layout_holds) keeps it a while longer.
+	[[nodiscard]] bool KeepsUnusedGpuContents(ImageId id, Image& image);
+	// Once a frame, after the device memory usage was sampled: starts the hold's frame.
+	void UpdateLayoutHolds(uint64_t usage_limit);
+	// The hold state and last-use frame of a held image, or a null state once it is gone.
+	[[nodiscard]] std::pair<UnusedLayoutHold::ImageState*, uint64_t>
+	LayoutHoldState(ImageId id, uint64_t serial);
 	// Whether requests that keep alternating between two extents of the image's memory made it
 	// be re-created ExtentReport::ResizeChainLimit times in a row, ExtentReport::ResizeHoldFrames
 	// ago at most: a larger request is then served by the image instead of re-creating it again.
@@ -477,6 +488,8 @@ private:
 	std::atomic<uint64_t> m_release_pending {0};
 	// Displaced images in the order they were displaced, with their serial (ids are reused).
 	std::vector<std::pair<ImageId, uint64_t>>         m_displaced_images;
+	// GPU-written images of an unused transient layout kept past the frame age.
+	UnusedLayoutHold::Holds<ImageId> m_layout_holds;
 	// GraphicContext::UpdateCacheMarks generation the marks were taken from.
 	uint64_t m_gc_marks_generation = 0;
 	// Set by tests that configure the marks themselves.

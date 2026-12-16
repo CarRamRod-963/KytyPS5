@@ -961,11 +961,15 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	// (Saros' 64x64x64 translucency lighting volumes alias a 2304x1296 target bound over their
 	// tail; recreated from guest memory every frame, they lit dust particles with NaN). It stays
 	// displaced, as below the pressure mark, until it ages out; the collector keeps or downloads
-	// GPU-written images as before.
-	const bool safe_to_delete =
+	// GPU-written images as before. An image that holds or held GPU-written contents is kept a
+	// while longer (KeepsUnusedGpuContents): the title may return to its layout.
+	const bool deletable =
 	    (aged && unreferenced) ||
 	    (displaceable && m_total_used_memory >= m_pressure_gc_memory &&
 	     frames_unused > NumFramesBeforePressureRemoval && !HoldsGpuContents(cached));
+	const auto safe_to_delete = [&] {
+		return deletable && !KeepsUnusedGpuContents(cached_id, m_slot_images[cached_id]);
+	};
 
 	const uint32_t requested_block = requested.bytes_per_block * requested.samples;
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
@@ -988,7 +992,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		    (compare_mips && !std::equal(requested.mip_layout.begin(),
 		                                 requested.mip_layout.begin() + shared_levels,
 		                                 cached.info.mip_layout.begin()))) {
-			if (safe_to_delete) {
+			if (safe_to_delete()) {
 				FreeImage(cached_id);
 			} else if (displaceable) {
 				MarkDisplaced(cached_id);
@@ -1005,7 +1009,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		// descriptor that names it, as any image an overlapping one may displace.
 		const auto beside_guest_texture = [&]() -> OverlapResult {
 			ExtentReport::Add(ExtentReport::Count::BesideGuestTexture);
-			if (safe_to_delete) {
+			if (safe_to_delete()) {
 				FreeImage(cached_id);
 			} else if (displaceable) {
 				MarkDisplaced(cached_id);
@@ -1196,7 +1200,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		return {merged_id};
 	}
 	if (requested.data.address >= cached.info.data.address) {
-		if (safe_to_delete) {
+		if (safe_to_delete()) {
 			FreeImage(cached_id);
 		} else if (displaceable) {
 			MarkDisplaced(cached_id);
@@ -1226,12 +1230,55 @@ bool TextureCache::ResizesHeldBack(const Image& image) const noexcept {
 	       m_gc_tick - std::min(m_gc_tick, image.resize_gc_tick) <= ExtentReport::ResizeHoldFrames;
 }
 
-uint64_t TextureCache::FramesUnused(const Image& image) const noexcept {
+uint64_t TextureCache::LastUsedFrame(const Image& image) const noexcept {
 	// A lookup (tick_accessed_last) or any bind, render targets included (TouchImage).
-	const auto last_frame = image.touched_tick == UINT64_MAX
-	                            ? image.tick_accessed_last
-	                            : std::max(image.tick_accessed_last, image.touched_tick);
-	return m_gc_tick - std::min(m_gc_tick, last_frame);
+	return image.touched_tick == UINT64_MAX
+	           ? image.tick_accessed_last
+	           : std::max(image.tick_accessed_last, image.touched_tick);
+}
+
+uint64_t TextureCache::FramesUnused(const Image& image) const noexcept {
+	return m_gc_tick - std::min(m_gc_tick, LastUsedFrame(image));
+}
+
+bool TextureCache::KeepsUnusedGpuContents(ImageId id, Image& image) {
+	// Holds or held: a CPU store into part of a GPU-written image marks all of it dirty, and a
+	// buffer write over it marks it buffer-modified, while the rest of it still holds what the GPU
+	// wrote and the title reads next time.
+	if (!image.IsGpuModified() && !image.IsBufferModified()) {
+		return false;
+	}
+	return m_layout_holds.Keep(
+	    image.layout_hold, id, image.serial, LastUsedFrame(image), m_gc_tick, image.AccountedSize(),
+	    [this](ImageId held, uint64_t serial) { return LayoutHoldState(held, serial); });
+}
+
+std::pair<UnusedLayoutHold::ImageState*, uint64_t> TextureCache::LayoutHoldState(ImageId  id,
+                                                                                 uint64_t serial) {
+	auto* owner = m_slot_images.try_get(id);
+	if (owner == nullptr || !owner->registered || owner->serial != serial) {
+		return {nullptr, 0};
+	}
+	return {&owner->layout_hold, LastUsedFrame(*owner)};
+}
+
+void TextureCache::UpdateLayoutHolds(uint64_t usage_limit) {
+	// Memory is short at the critical mark, where the collector starts deleting in earnest, or at
+	// the usage limit, where the over-limit pass gives memory back at once: the marks selection
+	// feedback starts binding null at. There the hold yields, and below it the hold uses only what
+	// is left above HeadroomBytes under that point, so cards with little memory keep what they
+	// keep today.
+	const auto short_at =
+	    usage_limit == 0 ? m_critical_gc_memory : std::min(m_critical_gc_memory, usage_limit);
+	const bool active = m_total_used_memory < short_at;
+	const auto rest =
+	    m_total_used_memory - std::min(m_total_used_memory, m_layout_holds.HeldBytes());
+	const auto room = short_at > rest + UnusedLayoutHold::HeadroomBytes
+	                      ? short_at - rest - UnusedLayoutHold::HeadroomBytes
+	                      : 0;
+	m_layout_holds.Update(m_gc_tick, active, room, [this](ImageId held, uint64_t serial) {
+		return LayoutHoldState(held, serial);
+	});
 }
 
 void TextureCache::NoteServedExtent(const ImageDesc& desc, const Image& image, int32_t view_mip,
@@ -1310,7 +1357,8 @@ void TextureCache::ReleaseDisplaced(bool pressured) {
 		}
 		if (pressured && m_total_used_memory >= m_pressure_gc_memory && !image->depth_id &&
 		    FramesUnused(*image) > NumFramesBeforePressureRemoval && !HoldsGpuContents(*image) &&
-		    image->heap_refs.load(std::memory_order_relaxed) == 0u) {
+		    image->heap_refs.load(std::memory_order_relaxed) == 0u &&
+		    !KeepsUnusedGpuContents(id, *image)) {
 			FreeImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			continue;
@@ -3207,6 +3255,8 @@ void TextureCache::RunGarbageCollector() {
 		UpdateGcMarks();
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
+	const auto heaps = m_graphics.SampleMemoryHeaps();
+	UpdateLayoutHolds(heaps.device.budget != 0 ? MemoryBudget::UsageLimit(heaps.device.budget) : 0);
 	ReleaseDisplaced(m_total_used_memory >= m_pressure_gc_memory);
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
@@ -3260,6 +3310,11 @@ void TextureCache::RunGarbageCollector() {
 				TouchImage(*owner);
 				continue;
 			}
+			// Kept while it holds GPU-written contents (written back under pressure) or held them.
+			const bool kept = owner->SafeToDownload() && !(pressured && !owner->info.HasStencil());
+			if (!kept && KeepsUnusedGpuContents(id, *owner)) {
+				continue;
+			}
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
 			if (owner->SafeToDownload()) {
@@ -3286,7 +3341,7 @@ void TextureCache::RunGarbageCollector() {
 	if (m_total_used_memory >= m_critical_gc_memory) {
 		collect(true);
 	}
-	if (const auto heaps = m_graphics.SampleMemoryHeaps(); heaps.device.budget != 0) {
+	if (heaps.device.budget != 0) {
 		evicted += CollectOverLimit(tick, MemoryBudget::UsageLimit(heaps.device.budget));
 	}
 	m_gc_evicted += evicted;

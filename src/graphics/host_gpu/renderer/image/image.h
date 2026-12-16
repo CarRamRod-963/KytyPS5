@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
 #include <algorithm>
@@ -263,6 +264,9 @@ public:
 	bool displaced = false;
 	// In TextureCache::m_displaced_images.
 	bool displaced_listed = false;
+	// Kept unused past the frame age because it holds or held GPU-written contents
+	// (TextureCache::KeepsUnusedGpuContents).
+	UnusedLayoutHold::ImageState layout_hold;
 	// TextureCache::ExpandImage: the collector tick (frame) of the last re-creation of this
 	// memory in a chain of re-creations at most ExtentReport::ResizeChainFrames apart, and the
 	// chain's length.

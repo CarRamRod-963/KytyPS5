@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
+#include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/pipeline/unboundBindingReport.h"
 
 #include <chrono>
@@ -6,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -281,6 +284,115 @@ void TestLostCases() {
         "then silence");
 }
 
+// The hold of GPU-written images of an unused layout (UnusedLayoutHold::Holds):
+// a fake image table with a last-use frame and a serial per image.
+struct FakeImage {
+  Libs::Graphics::UnusedLayoutHold::ImageState state;
+  uint64_t last_use = 0;
+  uint64_t serial = 0;
+  uint64_t bytes = 0;
+  bool live = true;
+};
+
+struct FakeTable {
+  std::vector<FakeImage> images;
+  auto Lookup() {
+    return [this](uint32_t id, uint64_t serial) {
+      auto &image = images[id];
+      return image.live && image.serial == serial
+                 ? std::pair{&image.state, image.last_use}
+                 : std::pair<Libs::Graphics::UnusedLayoutHold::ImageState *,
+                             uint64_t>{nullptr, 0};
+    };
+  }
+};
+
+void TestLayoutHold() {
+  namespace Hold = Libs::Graphics::UnusedLayoutHold;
+  constexpr uint64_t MiB = 1ull << 20u;
+  FakeTable table;
+  for (uint32_t i = 0; i < 4; i++) {
+    table.images.push_back({{}, 0, 100u + i, 200 * MiB, true});
+  }
+  Hold::Holds<uint32_t> holds;
+  auto lookup = table.Lookup();
+  const auto keep = [&](uint32_t id, uint64_t frame) {
+    auto &image = table.images[id];
+    return holds.Keep(image.state, id, image.serial, image.last_use, frame,
+                      image.bytes, lookup);
+  };
+  const auto before = Hold::Totals();
+
+  Check(!keep(0, 20), "no hold before the first frame update");
+  holds.Update(20, true, UINT64_MAX, lookup);
+  Check(keep(0, 20), "an image unused 20 frames is kept");
+  Check(keep(0, 21) && holds.HeldCount() == 1 && holds.HeldBytes() == 200 * MiB,
+        "a held image is counted once");
+  Check(keep(1, 21) && holds.HeldBytes() == 400 * MiB, "second hold");
+
+  // A third hold passes the cap: the oldest hold is released, for this
+  // unused period only.
+  Check(keep(2, 22), "third hold kept");
+  Check(holds.HeldBytes() == 400 * MiB && holds.HeldCount() == 2,
+        "the cap released one hold");
+  Check(!keep(0, 22), "the released (oldest) image is no longer kept");
+  Check(keep(1, 22) && keep(2, 22), "the newer holds stay");
+  Check(Hold::Totals().released_cap == before.released_cap + 1,
+        "cap release counted");
+
+  // Used again: its hold ends at the next update and a new period starts.
+  table.images[0].last_use = 30;
+  table.images[1].last_use = 30;
+  holds.Update(31, true, UINT64_MAX, lookup);
+  Check(holds.HeldCount() == 1 && holds.HeldBytes() == 200 * MiB,
+        "images used again leave the hold");
+  Check(keep(0, 60), "a released image is kept again after a new use");
+
+  // Past HoldFrames unused: not kept, and dropped from the hold.
+  Check(!keep(2, Hold::HoldFrames + 1), "an image past the hold age is freed");
+  holds.Update(Hold::HoldFrames + 1, true, UINT64_MAX, lookup);
+  Check(holds.HeldCount() == 1, "an expired hold leaves the list");
+
+  // A freed image leaves the hold; its id may be reused under another serial.
+  table.images[0].live = false;
+  holds.Update(Hold::HoldFrames + 2, true, UINT64_MAX, lookup);
+  Check(holds.HeldCount() == 0 && holds.HeldBytes() == 0,
+        "a freed image leaves the hold");
+
+  // Memory short: every hold is released and nothing new is held.
+  table.images[3].last_use = 200;
+  holds.Update(220, true, UINT64_MAX, lookup);
+  Check(keep(3, 220), "held before memory ran short");
+  holds.Update(221, false, UINT64_MAX, lookup);
+  Check(holds.HeldCount() == 0 && !keep(3, 221) && !keep(1, 221),
+        "nothing is held while memory is short");
+  Check(Hold::Totals().released_short == before.released_short + 1,
+        "release for short memory counted");
+  holds.Update(222, true, UINT64_MAX, lookup);
+  Check(!keep(3, 222), "released when memory was short: not held again");
+
+  // The room below the point where memory is short limits the hold like the
+  // cap: a smaller room releases the oldest holds at the next update.
+  table.images[0] = {{}, 230, 300, 200 * MiB, true};
+  table.images[2].last_use = 230;
+  holds.Update(240, true, UINT64_MAX, lookup);
+  Check(keep(0, 240) && keep(2, 240) && holds.HeldBytes() == 400 * MiB,
+        "two holds with room");
+  holds.Update(241, true, 300 * MiB, lookup);
+  Check(holds.HeldBytes() == 200 * MiB && !keep(0, 241) && keep(2, 241),
+        "less room released the oldest hold");
+  holds.Update(242, true, 0, lookup);
+  Check(holds.HeldCount() == 0 && !keep(2, 242), "no room: nothing is held");
+  holds.Update(243, true, UINT64_MAX, lookup);
+
+  // An image larger than the cap is never held.
+  holds.SetCap(100 * MiB);
+  table.images[1].last_use = 300;
+  Check(!keep(1, 320), "an image larger than the cap is not held");
+  Check(Hold::Totals().kept == before.kept + 7, "holds started counted");
+  Check(Hold::Totals().held_bytes == 0, "held bytes published");
+}
+
 } // namespace
 
 int main() {
@@ -291,6 +403,7 @@ int main() {
   TestEpisodes();
   TestRequestSource();
   TestLostCases();
+  TestLayoutHold();
   std::printf("ExtentReportTests: ok\n");
   return 0;
 }

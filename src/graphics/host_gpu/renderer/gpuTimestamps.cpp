@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
+#include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include <chrono>
@@ -352,6 +353,14 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			    extents.recreated_again, extents.resize_held_back, extents.beside_guest_texture,
 			    extents.replaced_lost, extents.narrower_bound);
 			line += extent_counts;
+			const auto holds = UnusedLayoutHold::Totals();
+			char       hold_counts[256];
+			std::snprintf(
+			    hold_counts, sizeof(hold_counts),
+			    ", GPU-written images of unused layouts kept %" PRIu64 " (%" PRIu64
+			    " MiB now, %" PRIu64 " released by the cap, %" PRIu64 " when memory was short)",
+			    holds.kept, holds.held_bytes >> 20u, holds.released_cap, holds.released_short);
+			line += hold_counts;
 			// Every scheduler's upload scatters since the last line, and the largest one.
 			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());
 		}
