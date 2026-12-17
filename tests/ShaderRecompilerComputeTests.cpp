@@ -24538,12 +24538,19 @@ public:
       processor->BufferInit();
       write_label(label, 0x4d4du, 0);
     });
+    // The completion thread counts a direct label right after its store: wait
+    // for the count too, not only for the stored value.
     Require(name, "direct after the GPU thread",
-            wait_for([&] { return backing(label) == 0x4d4du; }) &&
-                Common::GpuTiming::Sync()
-                        .Snapshot()
-                        .Since(before_direct)
-                        .labels_direct == 1u,
+            wait_for([&] {
+              return backing(label) == 0x4d4du &&
+                     Common::GpuTiming::Sync()
+                             .Snapshot()
+                             .Since(before_direct)
+                             .labels_direct == 1u;
+            }) && Common::GpuTiming::Sync()
+                          .Snapshot()
+                          .Since(before_direct)
+                          .labels_gpu_thread == 0u,
             "labels stayed on the GPU thread");
 
     // A label behind work while the GPU still runs an earlier submission rides
