@@ -491,6 +491,9 @@ private:
 	                                               uint32_t color_count, RenderDepthInfo& depth,
 	                                               vk::ImageAspectFlags& feedback_aspects,
 	                                               std::span<PreparedBindings* const> stages = {});
+	// Before a draw that writes or clears its depth target: that target's guest HTile reads
+	// "expanded" (TextureCache::ExpandHtile). Called before the draw's buffers are bound.
+	void                      ExpandDepthMetadata(const RenderDepthInfo& depth);
 	[[nodiscard]] bool        ResolveColorTargets(CommandBuffer& buffer);
 	[[nodiscard]] bool        ConsumeMetadataColorOperation(CommandBuffer& buffer);
 	void                      BindImage(ImageId id, bool storage);

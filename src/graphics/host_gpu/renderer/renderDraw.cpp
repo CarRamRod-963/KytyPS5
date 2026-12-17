@@ -591,6 +591,15 @@ enum class CbColorMode : uint8_t {
 	DccDecompress      = 6,
 };
 
+void RenderExecutor::ExpandDepthMetadata(const RenderDepthInfo& depth) {
+	if (!depth.image_id || depth.desc.info.metadata.kind != ImageMetadataKind::Htile ||
+	    (!depth.AttachmentWriteAspects() && !depth.depth_clear_enable &&
+	     !depth.stencil_clear_enable)) {
+		return;
+	}
+	m_context.GetTextureCache().ExpandHtile(depth.desc);
+}
+
 bool RenderExecutor::ConsumeMetadataColorOperation(CommandBuffer& buffer) {
 	const auto& ctx  = buffer.GetRegisters();
 	const auto  mode = ctx.GetColorControl().mode;
@@ -1200,6 +1209,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			return;
 		}
 	}
+
+	// Writes buffers of its own: before the draw's buffers are found and bound.
+	ExpandDepthMetadata(state.depth_info);
 
 	// Mesh shaders read the original guest indices in whole DWORDs by device address. Their buffer
 	// exists before the descriptors bind, so creating it merges no buffer this draw binds.

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
+#include "graphics/host_gpu/renderer/cache/htileExpansion.h"
 #include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/pipeline/unboundBindingReport.h"
 
@@ -393,6 +394,30 @@ void TestLayoutHold() {
   Check(Hold::Totals().held_bytes == 0, "held bytes published");
 }
 
+// Expanded HTile ranges stay until a write, a clear or an unmap overlaps them.
+void TestExpandedHtiles() {
+  using Libs::Graphics::ExpandedHtiles;
+  using Libs::Graphics::ExpandedHtileWord;
+  Check(ExpandedHtileWord(false) == 0xfffc000fu &&
+            ExpandedHtileWord(true) == 0xfffff3ffu,
+        "expanded words: ZMask 15, widest Z range, uncompressed stencil");
+  ExpandedHtiles htiles;
+  htiles.Note(0x10000, 0x1000);
+  htiles.Note(0x20000, 0x8000);
+  Check(htiles.Covers(0x10000, 0x1000) && !htiles.Covers(0x10000, 0x2000) &&
+            !htiles.Covers(0x11000, 0x1000),
+        "a noted range covers itself only");
+  htiles.Forget(0x11000, 0x1000);
+  htiles.Forget(0x1f000, 0x1000);
+  Check(htiles.Covers(0x10000, 0x1000) && htiles.Covers(0x20000, 0x8000),
+        "writes next to a range leave it");
+  htiles.Forget(0x27ffc, 4);
+  Check(!htiles.Covers(0x20000, 0x8000) && htiles.Covers(0x10000, 0x1000),
+        "a write into the end of a range forgets that range only");
+  htiles.Forget(0x0, 0x10001);
+  Check(htiles.Size() == 0, "a write over the start of a range forgets it");
+}
+
 } // namespace
 
 int main() {
@@ -404,6 +429,7 @@ int main() {
   TestRequestSource();
   TestLostCases();
   TestLayoutHold();
+  TestExpandedHtiles();
   std::printf("ExtentReportTests: ok\n");
   return 0;
 }

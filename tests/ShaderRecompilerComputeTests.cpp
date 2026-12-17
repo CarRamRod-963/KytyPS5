@@ -753,6 +753,11 @@ struct RenderExecutorTestAccess {
     return executor.TryConsumeComputeFill(input, command, x, y, z, mode);
   }
 
+  static void ExpandDepthMetadata(RenderExecutor &executor,
+                                  const RenderDepthInfo &depth) {
+    executor.ExpandDepthMetadata(depth);
+  }
+
   static bool TryConsumeComputeMetaClear(RenderExecutor &executor,
                                          const ShaderComputeInputInfo &input,
                                          const CommandBuffer &buffer) {
@@ -23022,6 +23027,307 @@ public:
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(
                 direct_offset, allocation_size) == 0,
             "scalar walk allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // Native depth rendering keeps depth in host images and never updates the
+  // guest HTile, which a game may read as memory: Saros' Nanite depth merge
+  // skips the depth test on tiles that read "cleared" and overwrote the
+  // prepass depth of grass and characters with farther depth. A depth pass
+  // that writes its target first writes the target's HTile as expanded (ZMask
+  // 15, widest Z range), once until the memory is written or cleared again.
+  void CheckNativeDepthHtile() {
+    constexpr const char *name = "NativeDepthHtile";
+    constexpr uintptr_t base = 0x0000000209c00000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t depth_address = base + 0x10000;
+    constexpr uint64_t htile_address = base + 0x40000;
+    constexpr uint64_t stencil_depth_address = base + 0x50000;
+    constexpr uint64_t stencil_address = base + 0x60000;
+    constexpr uint64_t stencil_htile_address = base + 0x70000;
+    constexpr uint64_t read_only_depth_address = base + 0x90000;
+    constexpr uint64_t read_only_htile_address = base + 0xb0000;
+    constexpr uint64_t output = base + 0xc0000;
+    constexpr uint32_t sentinel = 0xa5a5a5a5u;
+    constexpr uint32_t reused_value = 0x11111111u;
+    constexpr uint32_t merged_value = 0x00000005u;
+
+    // s[0:3] = HTile V#, s[4:7] = output V# (dword elements), s8 = workgroup
+    // ID X: each group copies the HTile word of its index.
+    std::vector<u32> reader{
+        EncodeVop1(0x01, 2, 8), // v_mov_b32 v2, s8
+        EncodeMubuf0(0x0cu, 0, true, false),
+        EncodeMubuf1(1, 0, 2), // buffer_load_dword v1, v2, s[0:3] idxen
+        EncodeSopp(0x0c, 0),   // s_waitcnt
+        EncodeMubuf0(0x1cu, 0, true, false),
+        EncodeMubuf1(1, 1, 2)}; // buffer_store_dword v1, v2, s[4:7] idxen
+    AppendEnd(&reader);
+    // s[0:3] = V# (dword elements), s4 = value, s5 = workgroup ID X: each group
+    // stores the value at its index, as the game's own HTile writes do.
+    std::vector<u32> writer{
+        EncodeVop1(0x01, 1, 4), // v_mov_b32 v1, s4
+        EncodeVop1(0x01, 2, 5), // v_mov_b32 v2, s5
+        EncodeMubuf0(0x1cu, 0, true, false),
+        EncodeMubuf1(1, 0, 2)}; // buffer_store_dword v1, v2, s[0:3] idxen
+    AppendEnd(&writer);
+    for (const auto *code : {&reader, &writer}) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<uint32_t>(
+                             code->size() * sizeof(u32))});
+    }
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, 0x10000, 0, &direct_offset) == 0,
+            "native depth HTile allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, 0x10000) ==
+                    0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "native depth HTile mapping failed");
+    // Every tile of every HTile below reads "cleared" (ZMask 0).
+    std::memset(mapped, 0, allocation_size);
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      auto &texture_cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      auto &registers = processor.GetCtx();
+      auto &shaders = processor.GetShCtx();
+      context.MapMemory(base, allocation_size);
+
+      const auto set_buffer = [&](u32 sgpr, uint64_t address, u32 words) {
+        ShaderBufferResource descriptor{};
+        descriptor.UpdateAddress48(address);
+        descriptor.fields[1] |= 4u << 16u;
+        descriptor.fields[2] = words;
+        descriptor.fields[3] =
+            DstSel(4, 5, 6, 7) |
+            (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+        for (u32 i = 0; i < 4; i++) {
+          shaders.SetCsUserSgpr(sgpr + i, descriptor.fields[i]);
+        }
+      };
+      // What a compute shader reads from the HTile memory.
+      const auto read_htile = [&](uint64_t address, uint64_t size) {
+        const auto words = static_cast<u32>(size / sizeof(u32));
+        cache.FillBuffer(output, size, sentinel, false);
+        shaders.SetCsShader(
+            {.data_addr = reinterpret_cast<uint64_t>(reader.data()),
+             .num_thread_x = 1,
+             .num_thread_y = 1,
+             .num_thread_z = 1,
+             .wave_size = 64,
+             .user_sgpr = 8,
+             .tgid_x_en = true});
+        set_buffer(0, address, words);
+        set_buffer(4, output, words);
+        processor.DispatchDirect(words, 1, 1, 0x41u);
+        cache.ReadMemory(output, size);
+        std::vector<u32> actual(words);
+        Require(name, "HTile readback",
+                LibKernel::Memory::TryReadBacking(output, actual.data(), size),
+                "the shader's copy of the HTile could not be read back");
+        return actual;
+      };
+      // A compute shader stores `value` over the first `words` words.
+      const auto write_words = [&](uint64_t address, u32 words, u32 value) {
+        shaders.SetCsShader(
+            {.data_addr = reinterpret_cast<uint64_t>(writer.data()),
+             .num_thread_x = 1,
+             .num_thread_y = 1,
+             .num_thread_z = 1,
+             .wave_size = 64,
+             .user_sgpr = 5,
+             .tgid_x_en = true});
+        set_buffer(0, address, words);
+        shaders.SetCsUserSgpr(4, value);
+        processor.DispatchDirect(words, 1, 1, 0x41u);
+      };
+      const auto split = [](const std::vector<u32> &words, size_t first,
+                            u32 head, u32 tail) {
+        return std::all_of(words.begin(), words.begin() + first,
+                           [&](u32 w) { return w == head; }) &&
+               std::all_of(words.begin() + first, words.end(),
+                           [&](u32 w) { return w == tail; });
+      };
+      const auto all = [](const std::vector<u32> &words, u32 value) {
+        return std::ranges::all_of(words, [&](u32 w) { return w == value; });
+      };
+      // Discovers the depth target as a draw does and prepares its pass.
+      const auto pass = [&](const HW::DepthRenderTarget &target, bool write) {
+        registers.SetDepthRenderTarget(target);
+        HW::DepthControl control{};
+        control.z_enable = true;
+        control.z_write_enable = write;
+        control.zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways);
+        registers.SetDepthControl(control);
+        registers.SetRenderControl({});
+        RenderDepthInfo depth{};
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(
+            executor, scheduler.Current(), depth);
+        RenderExecutorTestAccess::ExpandDepthMetadata(executor, depth);
+        RenderColorInfo no_color{};
+        (void)RenderExecutorTestAccess::AcquireRenderTargets(
+            executor, scheduler.Current(), &no_color, 0, depth);
+        RenderExecutorTestAccess::ResetBindings(executor);
+        return depth;
+      };
+
+      HW::DepthRenderTarget target{};
+      target.z_info = HW::DepthZInfo::Decode(0x22900983u);
+      target.stencil_info = HW::DepthStencilInfo::Decode(0x00100980u);
+      target.z_read_base_addr = target.z_write_base_addr = depth_address;
+      target.htile_data_base_addr = htile_address;
+      target.size = {63, 63, true};
+      const auto depth = pass(target, true);
+      const auto htile = depth.desc.info.metadata.range;
+      Require(name, "depth-only HTile target",
+              depth.image_id &&
+                  depth.desc.info.metadata.kind == ImageMetadataKind::Htile &&
+                  !depth.desc.info.metadata.stencil_compressed &&
+                  htile.address == htile_address && htile.size != 0 &&
+                  htile.End() <= stencil_depth_address,
+              "the test target lost its HTile or its layout");
+      const auto writes = HtileExpansion::Totals().writes;
+      Require(name, "pass writes expanded tiles",
+              all(read_htile(htile.address, htile.size), 0xfffc000fu) &&
+                  texture_cache.IsHtileExpanded(htile.address, htile.size),
+              "a shader read cleared tiles after a native depth pass wrote "
+              "the target");
+
+      (void)pass(target, true);
+      Require(name, "expanded once", HtileExpansion::Totals().writes == writes,
+              "a second pass wrote the HTile that still read expanded");
+
+      // Memory reused by the game, or its own HTile writes, is newer than the
+      // expanded tiles until the next pass writes the target again: a host fill
+      // (written on the CPU, nothing GPU-written in the range) ...
+      const uint64_t half = (htile.size / 2) & ~uint64_t{3};
+      const auto half_words = static_cast<u32>(half / sizeof(u32));
+      cache.FillBuffer(htile.address, half, reused_value, false);
+      Require(name, "later host write kept",
+              split(read_htile(htile.address, htile.size), half_words,
+                    reused_value, 0xfffc000fu) &&
+                  !texture_cache.IsHtileExpanded(htile.address, htile.size),
+              "a host write of the HTile memory was lost or left it expanded");
+      (void)pass(target, true);
+      Require(name, "pass after a host write",
+              all(read_htile(htile.address, htile.size), 0xfffc000fu) &&
+                  HtileExpansion::Totals().writes == writes + 1,
+              "a pass after a host write of the HTile left the write's values");
+      // ... and a shader's write (the HTile is GPU-written: the next pass
+      // writes it on the GPU too).
+      write_words(htile.address, half_words, merged_value);
+      Require(name, "later shader write kept",
+              split(read_htile(htile.address, htile.size), half_words,
+                    merged_value, 0xfffc000fu) &&
+                  cache.IsRegionGpuModified(htile.address, htile.size) &&
+                  !texture_cache.IsHtileExpanded(htile.address, htile.size),
+              "a shader write of the HTile memory was lost or left it "
+              "expanded");
+      (void)pass(target, true);
+      Require(name, "pass after a shader write",
+              all(read_htile(htile.address, htile.size), 0xfffc000fu) &&
+                  HtileExpansion::Totals().writes == writes + 2,
+              "a pass after a shader write of the HTile left the write's "
+              "values");
+
+      // A clear of the whole HTile, which the game runs as memory writes.
+      cache.FillBuffer(htile.address, htile.size, 0, false);
+      Require(name, "real clear lands",
+              all(read_htile(htile.address, htile.size), 0) &&
+                  texture_cache.IsMetaCleared(htile.address, 0),
+              "the HTile clear did not reach memory or the clear state");
+      (void)pass(target, true);
+      Require(name, "pass after a real clear",
+              all(read_htile(htile.address, htile.size), 0xfffc000fu) &&
+                  !texture_cache.IsMetaCleared(htile.address, 0) &&
+                  HtileExpansion::Totals().writes == writes + 3,
+              "a shader read cleared tiles after a pass drew the cleared "
+              "target");
+
+      // A clear consumed as clear state leaves the memory as it is; the pass
+      // that draws the target next writes it again.
+      Require(name, "consumed clear",
+              texture_cache.ClearMetaByWrite(htile.address, htile.size) &&
+                  !texture_cache.IsHtileExpanded(htile.address, htile.size),
+              "a consumed HTile clear left the memory marked expanded");
+      (void)pass(target, true);
+      Require(name, "pass after a consumed clear",
+              texture_cache.IsHtileExpanded(htile.address, htile.size) &&
+                  !texture_cache.IsMetaCleared(htile.address, 0) &&
+                  HtileExpansion::Totals().writes == writes + 4 &&
+                  all(read_htile(htile.address, htile.size), 0xfffc000fu),
+              "a pass after a consumed clear did not end with expanded "
+              "tiles");
+
+      // With compressed stencil the word also leaves stencil uncompressed.
+      auto stencil_target = target;
+      stencil_target.z_info.format = Prospero::DepthFormat::kZ32F;
+      stencil_target.stencil_info.format = Prospero::StencilFormat::k8UInt;
+      stencil_target.stencil_info.texture_compatibility =
+          Prospero::TextureCompatibleStencil::kEnable;
+      stencil_target.stencil_info.htile_stencil_disabled = false;
+      stencil_target.z_read_base_addr = stencil_target.z_write_base_addr =
+          stencil_depth_address;
+      stencil_target.stencil_read_base_addr =
+          stencil_target.stencil_write_base_addr = stencil_address;
+      stencil_target.htile_data_base_addr = stencil_htile_address;
+      const auto stencil_depth = pass(stencil_target, true);
+      const auto stencil_htile = stencil_depth.desc.info.metadata.range;
+      Require(name, "depth and stencil HTile",
+              stencil_depth.image_id &&
+                  stencil_depth.desc.info.metadata.stencil_compressed &&
+                  stencil_htile.address == stencil_htile_address &&
+                  stencil_htile.End() <= read_only_depth_address &&
+                  all(read_htile(stencil_htile.address, stencil_htile.size),
+                      0xfffff3ffu),
+              "compressed stencil HTile was not written uncompressed");
+
+      // A pass that neither writes nor clears its target leaves the memory.
+      auto read_only_target = target;
+      read_only_target.z_read_base_addr = read_only_target.z_write_base_addr =
+          read_only_depth_address;
+      read_only_target.htile_data_base_addr = read_only_htile_address;
+      const auto before = HtileExpansion::Totals().writes;
+      const auto read_only = pass(read_only_target, false);
+      const auto read_only_htile = read_only.desc.info.metadata.range;
+      Require(
+          name, "read-only pass",
+          read_only.image_id &&
+              read_only_htile.address == read_only_htile_address &&
+              HtileExpansion::Totals().writes == before &&
+              all(read_htile(read_only_htile.address, read_only_htile.size), 0),
+          "a pass without depth writes wrote the HTile");
+
+      context.UnmapMemory(base, allocation_size);
+      Require(name, "unmap forgets",
+              !texture_cache.IsHtileExpanded(htile.address, htile.size),
+              "an unmapped HTile stayed marked expanded");
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "native depth HTile mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "native depth HTile allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -76272,9 +76578,15 @@ int main(int argc, char **argv) {
     vulkan.CheckStencilPlaneStorage();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--native-depth-htile-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckNativeDepthHtile();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedTextureCacheFlow();
+    vulkan.CheckNativeDepthHtile();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--selection-feedback-only") == 0) {
@@ -76309,6 +76621,7 @@ int main(int argc, char **argv) {
     CheckPs5GameExampleImageClearRuntimeShape();
     VulkanHarness vulkan;
     vulkan.CheckComputeMetaClearClassification();
+    vulkan.CheckNativeDepthHtile();
     vulkan.CheckComputeDispatchLimits();
     vulkan.CheckCommandLog();
     vulkan.CheckNativeIndirectDispatch();
@@ -76691,6 +77004,7 @@ int main(int argc, char **argv) {
   vulkan.CheckScatteredUploads();
   vulkan.CheckLargeSparseImageUpload();
   vulkan.CheckUnifiedTextureCacheFlow();
+  vulkan.CheckNativeDepthHtile();
   vulkan.CheckSelectionFeedback();
   vulkan.CheckBindlessSlotImageReuse();
   vulkan.CheckBindlessIntegerTexels();

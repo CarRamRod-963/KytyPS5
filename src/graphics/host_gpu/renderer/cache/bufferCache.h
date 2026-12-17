@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/faultReportLines.h"
 #include "common/gpuTiming.h"
+#include "common/guestStoreRing.h"
 #include "common/lruCache.h"
 #include "common/rangeDirectory.h"
 #include "common/slotVector.h"
@@ -128,6 +129,10 @@ public:
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ReadGuestBytesForImage(uint64_t vaddr,
 	                                                                  uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+	// Fills guest memory as FillBuffer does, ordered with the commands recorded before it, for
+	// metadata the emulator writes on its own: it is no command of the guest, so no metadata
+	// clear is derived from its extent.
+	void FillMetadataMemory(uint64_t vaddr, uint64_t size, uint32_t value);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
@@ -243,6 +248,9 @@ public:
 	                            Download&& download);
 
 private:
+	// FillBuffer and FillMetadataMemory past their checks; `path` names the store of a CPU fill.
+	void FillGuestMemory(uint64_t vaddr, uint64_t size, uint32_t value,
+	                     Common::GuestStorePath path);
 	friend struct BufferCacheTestAccess;
 
 	bool IsBufferInvalid(BufferId id) const { return !id || m_slot_buffers[id].is_deleted; }

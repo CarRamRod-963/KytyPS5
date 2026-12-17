@@ -1764,6 +1764,34 @@ std::pair<Buffer*, uint64_t> BufferCache::ReadGuestBytesForImage(uint64_t vaddr,
 	});
 }
 
+void BufferCache::FillGuestMemory(uint64_t vaddr, uint64_t size, uint32_t value,
+                                  Common::GuestStorePath path) {
+	if (!IsRegionGpuModified(vaddr, size)) {
+		// What the write faults of the guest mapping would do, without taking one per page:
+		// cached buffers and images of the range are invalidated and stop watching it.
+		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
+		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
+		std::fill(destination, destination + size / sizeof(uint32_t), value);
+		const uint64_t pattern = value | (uint64_t {value} << 32u);
+		Common::RecordLastGuestStore(path, vaddr, size, &pattern);
+		return;
+	}
+
+	m_texture_cache.PrepareGpuBufferWrite(vaddr, size, TextureCache::BufferWriteExtent::Exact);
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+	dst->Fill(dst_offset, size, value);
+}
+
+void BufferCache::FillMetadataMemory(uint64_t vaddr, uint64_t size, uint32_t value) {
+	if (vaddr == 0 || (vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 ||
+	    size > UINT64_MAX - vaddr) {
+		EXIT("BufferCache: metadata fill range must be dword aligned\n");
+	}
+	LibKernel::Memory::SettleLabelAccess(vaddr, size);
+	FillGuestMemory(vaddr, size, value, Common::GuestStorePath::HtileExpand);
+}
+
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
@@ -1782,21 +1810,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
 	(void)m_texture_cache.ClearMetaByWrite(vaddr, size);
-	if (!IsRegionGpuModified(vaddr, size)) {
-		// What the write faults of the guest mapping would do, without taking one per page:
-		// cached buffers and images of the range are invalidated and stop watching it.
-		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
-		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
-		std::fill(destination, destination + size / sizeof(uint32_t), value);
-		const uint64_t pattern = value | (uint64_t {value} << 32u);
-		Common::RecordLastGuestStore(Common::GuestStorePath::CpHostFill, vaddr, size, &pattern);
-		return;
-	}
-
-	m_texture_cache.PrepareGpuBufferWrite(vaddr, size, TextureCache::BufferWriteExtent::Exact);
-	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
-	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
-	dst->Fill(dst_offset, size, value);
+	FillGuestMemory(vaddr, size, value, Common::GuestStorePath::CpHostFill);
 }
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,

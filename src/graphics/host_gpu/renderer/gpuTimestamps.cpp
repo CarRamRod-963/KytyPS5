@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
+#include "graphics/host_gpu/renderer/cache/htileExpansion.h"
 #include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
@@ -365,6 +366,13 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			    " MiB now, %" PRIu64 " released by the cap, %" PRIu64 " when memory was short)",
 			    holds.kept, holds.held_bytes >> 20u, holds.released_cap, holds.released_short);
 			line += hold_counts;
+			// Depth targets whose guest HTile was written as expanded before a native pass.
+			const auto htile = HtileExpansion::Totals();
+			char       htile_counts[96];
+			std::snprintf(htile_counts, sizeof(htile_counts),
+			              ", HTile ranges written as expanded %" PRIu64 " (%" PRIu64 " MiB)",
+			              htile.writes, htile.bytes >> 20u);
+			line += htile_counts;
 			// Every scheduler's upload scatters since the last line, and the largest one.
 			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());
 		}

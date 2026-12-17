@@ -52,6 +52,7 @@ enum class GuestStorePath : uint8_t {
 	CpEventResults,   // event results (always-visible occlusion counters)
 	CpGdsRead,        // GDS words a RELEASE_MEM copied
 	CpDccRetile,      // DCC keys retiled on the CPU in place of a dispatch
+	HtileExpand,      // the HTile of a natively drawn depth target written as expanded
 	Count,
 };
 
@@ -91,6 +92,7 @@ inline const char* GuestStorePathName(GuestStorePath path) {
 		case GuestStorePath::CpEventResults: return "CP event results";
 		case GuestStorePath::CpGdsRead: return "CP GDS read";
 		case GuestStorePath::CpDccRetile: return "CP DCC retile";
+		case GuestStorePath::HtileExpand: return "HTile expand";
 		case GuestStorePath::Count: break;
 	}
 	return "?";
