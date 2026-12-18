@@ -21,6 +21,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvSimplifiedStore.h"
 #include "graphics/shader/shader.h"
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -400,6 +401,11 @@ private:
 	std::atomic<uint64_t>                 m_list_cached {0};
 	std::atomic<uint64_t>                 m_list_skipped {0};
 	uint64_t                              m_list_already_built = 0;
+	// The shareable list kept next to the cache (<title>.share.kyplist) and the manifest sizes it
+	// was last written for.
+	std::filesystem::path                   m_share_path;
+	std::mutex                              m_share_mutex;
+	std::array<size_t, 3>                   m_share_written {};
 	std::unique_ptr<ProgramPrecompileQueue> m_precompile_queue;
 	PrecompileProgress                      m_precompile_progress;
 	// Set by precompile builds that added to the driver cache; the GPU thread checkpoints it.
@@ -534,6 +540,9 @@ private:
 	void UpdateListRun();
 	// A list build finished (worker thread).
 	void NoteListBuild(uint64_t key, PrecompileOutcome outcome);
+	// Writes <title>.share.kyplist when the manifests grew since it was written (cache writer
+	// thread, or at the end of the session).
+	void        WriteShareList();
 	void        SetCreatedCode(std::unique_ptr<ShaderCodeStore> store);
 	void        ReleasePrecompiledStages();
 	static bool TranslateRecordedStage(GraphicContext& graphics, const GraphicsStageRecord& record,

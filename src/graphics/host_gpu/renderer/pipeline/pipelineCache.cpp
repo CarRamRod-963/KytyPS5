@@ -2041,6 +2041,7 @@ void PipelineCache::InitializeDriverCache() {
 	m_coverage_path = DriverCacheCoverage::PathFor(directory, title_id);
 	m_cache_loaded  = !initial_data.empty();
 	m_listed_path   = DriverCacheListed::PathFor(directory, title_id);
+	m_share_path    = directory / (title_id + ".share.kyplist");
 	if (std::string version; Loader::SystemContentParamSfoGetString("APP_VER", &version)) {
 		m_game_version = version;
 	}
@@ -3141,6 +3142,7 @@ bool PipelineCache::Save() {
 	}
 	m_driver_cache_writer.Wait();
 	PersistStaleMisses();
+	WriteShareList();
 	{
 		std::lock_guard lock(m_list_mutex);
 		if (m_list_resolver != nullptr) {
@@ -3237,7 +3239,28 @@ bool PipelineCache::WriteDriverCache() {
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(payload.size()) / 1'000'000.0,
 	                 Common::PathToString(m_driver_cache_path));
+	WriteShareList();
 	return true;
+}
+
+void PipelineCache::WriteShareList() {
+	if (m_share_path.empty() || m_manifest == nullptr || m_pipeline_manifest == nullptr) {
+		return;
+	}
+	const std::array<size_t, 3> sizes = {m_manifest->Size(),
+	                                     m_created != nullptr ? m_created->Size() : 0,
+	                                     m_pipeline_manifest->Pipelines().size()};
+	std::lock_guard             lock(m_share_mutex);
+	if (sizes == m_share_written || sizes == std::array<size_t, 3> {}) {
+		return;
+	}
+	const auto contents = PipelineList::FromManifests(m_title_id, m_manifest.get(), m_created.get(),
+	                                                  m_pipeline_manifest.get(), m_game_version);
+	if (!PipelineList::Write(m_share_path, contents)) {
+		PipelineCacheLog("Pipeline list: failed to write {}", Common::PathToString(m_share_path));
+		return;
+	}
+	m_share_written = sizes;
 }
 
 void PipelineCache::WriteDriverHistory(const DriverCacheHistory& history,
