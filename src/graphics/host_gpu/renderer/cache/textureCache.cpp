@@ -280,6 +280,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, MemoryPriority::Class m
 	NoteLayoutChange(info.data.address, info.data.size);
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, memory_class);
 	RegisterImage(id);
+	NoteHoldReturn(m_slot_images[id]);
 	return id;
 }
 
@@ -356,6 +357,7 @@ void TextureCache::DeleteImage(ImageId id) {
 			m_surface_metas.erase(metadata);
 		}
 	}
+	NoteHoldRelease(image);
 	const auto released = image.AccountedSize();
 	UnregisterImage(id);
 	if (m_scheduler.Active()) {
@@ -1289,6 +1291,86 @@ std::pair<UnusedLayoutHold::ImageState*, uint64_t> TextureCache::LayoutHoldState
 	return {&owner->layout_hold, LastUsedFrame(*owner)};
 }
 
+UnusedLayoutHold::LayoutKey TextureCache::HoldLayoutKey(const ImageInfo& info) noexcept {
+	return {info.data.address,
+	        info.data.size,
+	        info.extent.width,
+	        info.extent.height,
+	        info.extent.depth,
+	        static_cast<uint32_t>(info.pixel_format),
+	        static_cast<uint32_t>(info.guest_format),
+	        info.resources.levels,
+	        info.resources.layers,
+	        static_cast<uint32_t>(info.type),
+	        static_cast<uint32_t>(info.tile_mode)};
+}
+
+void TextureCache::NoteHoldRelease(const Image& image) {
+	const auto& state = image.layout_hold;
+	if (!image.registered || state.reason == UnusedLayoutHold::ReleaseReason::None ||
+	    state.released == UnusedLayoutHold::None || state.released != LastUsedFrame(image)) {
+		return;
+	}
+	m_hold_returns.NoteFreed(
+	    {HoldLayoutKey(image.info), m_gc_tick, image.AccountedSize(), state.reason});
+}
+
+void TextureCache::NoteHoldReturn(Image& image) {
+	const auto release = m_hold_returns.TakeReturn(HoldLayoutKey(image.info), m_gc_tick);
+	if (!release) {
+		return;
+	}
+	UnusedLayoutHold::Add(UnusedLayoutHold::Count::Returned);
+	image.hold_return        = {release->reason, m_gc_tick - release->frame, release->bytes};
+	image.hold_return_source = ExtentReport::t_request_source;
+}
+
+void TextureCache::ReportHoldReturn(Image& image, const char* contents) {
+	const auto hold_return = std::exchange(image.hold_return, {});
+	if (hold_return.reason == UnusedLayoutHold::ReleaseReason::None ||
+	    !m_hold_return_reporter.Event(std::chrono::steady_clock::now())) {
+		return;
+	}
+	const auto& info = image.info;
+	if (m_hold_return_reporter.Started()) {
+		LOGF("TextureCache: images the layout hold released came back again after %.0f s without "
+		     "one: episode %u (%" PRIu64 " in episode %u)\n",
+		     std::chrono::duration<double>(m_hold_return_reporter.Quiet()).count(),
+		     m_hold_return_reporter.Episode(), m_hold_return_reporter.PreviousEvents(),
+		     m_hold_return_reporter.Episode() - 1);
+	}
+	const auto decision = m_hold_return_reporter.Note(HoldLayoutKey(info));
+	if (decision == ExtentReport::Decision::Closing) {
+		LOGF("TextureCache: further images the layout hold released that came back are not "
+		     "reported in episode %u (%zu shown; the GpuTiming line counts them)\n",
+		     m_hold_return_reporter.Episode(),
+		     ExtentReport::EpisodeCases<UnusedLayoutHold::LayoutKey>::Limit);
+		return;
+	}
+	if (decision != ExtentReport::Decision::Report) {
+		return;
+	}
+	char source[96];
+	ExtentReport::FormatSource(image.hold_return_source, source, sizeof(source));
+	const char* usage = info.IsDepth()              ? "depth"
+	                    : image.usage.render_target ? "render target"
+	                    : image.usage.video_out     ? "video out"
+	                                                : "texture or storage";
+	LOGF_COLOR(Log::Color::BrightYellow,
+	           "TextureCache: image the layout hold released came back after %" PRIu64
+	           " frames: 0x%016" PRIx64 " %ux%ux%u %s (guest %u), levels %u, layers %u, type %u, "
+	           "tile %u, size 0x%" PRIx64 ", %s, released %s, first contents from %s, request %s; "
+	           "episode %u\n",
+	           hold_return.frames, info.data.address, info.extent.width, info.extent.height,
+	           info.extent.depth, vk::to_string(info.pixel_format).c_str(),
+	           static_cast<uint32_t>(info.guest_format), info.resources.levels,
+	           info.resources.layers, static_cast<uint32_t>(info.type),
+	           static_cast<uint32_t>(info.tile_mode), info.data.size, usage,
+	           hold_return.reason == UnusedLayoutHold::ReleaseReason::Cap ? "by the cap"
+	                                                                      : "when memory was short",
+	           contents, source, m_hold_return_reporter.Episode());
+}
+
 void TextureCache::UpdateLayoutHolds(uint64_t usage_limit) {
 	// Memory is short at the critical mark, where the collector starts deleting in earnest, or at
 	// the usage limit, where the over-limit pass gives memory back at once: the marks selection
@@ -1645,13 +1727,18 @@ void TextureCache::InitializeImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	TrackImage(id);
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
+		ReportHoldReturn(image, "nothing (a compressed video out image)");
 		image.RefreshComplete();
 		return;
 	}
 	if (image.info.samples > 1) {
+		ReportHoldReturn(image, "nothing (a multisampled image)");
 		return;
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+	if (!upload) {
+		ReportHoldReturn(image, "nothing (no upload)");
+	}
 	if (upload) {
 		// An image created again over memory its write-back stored starts from the stored bytes
 		// (once they landed), as it does when no buffer holds the range: a buffer that does keeps
@@ -1662,6 +1749,13 @@ void TextureCache::InitializeImage(ImageId id) {
 		if (written_back) {
 			m_scheduler.Wait(*written_back);
 			m_scheduler.WaitPriorityOperations(*written_back);
+		}
+		if (image.hold_return.reason != UnusedLayoutHold::ReleaseReason::None) {
+			ReportHoldReturn(image, written_back ? "guest bytes of its write-back record"
+			                        : m_buffer_cache.IsRegionGpuModified(image.info.data.address,
+			                                                             image.info.data.size)
+			                            ? "the buffer cache, GPU-written bytes there"
+			                            : "the buffer cache, guest bytes");
 		}
 		const auto [source, source_offset] =
 		    written_back ? m_buffer_cache.ReadGuestBytesForImage(image.info.data.address,

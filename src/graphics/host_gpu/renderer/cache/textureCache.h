@@ -363,6 +363,16 @@ private:
 	// The hold state and last-use frame of a held image, or a null state once it is gone.
 	[[nodiscard]] std::pair<UnusedLayoutHold::ImageState*, uint64_t>
 	LayoutHoldState(ImageId id, uint64_t serial);
+	// The layout UnusedLayoutHold::Returns compares images by.
+	[[nodiscard]] static UnusedLayoutHold::LayoutKey HoldLayoutKey(const ImageInfo& info) noexcept;
+	// A deleted image the hold released in its current period: noted for HoldReturnOf.
+	void NoteHoldRelease(const Image& image);
+	// A new image at the address and layout of one noted by NoteHoldRelease: counted and marked
+	// (Image::hold_return).
+	void NoteHoldReturn(Image& image);
+	// The first contents of an image marked by NoteHoldReturn: one line per distinct case, in
+	// episodes (ExtentReport::EpisodeCases).
+	void ReportHoldReturn(Image& image, const char* contents);
 	// Whether requests that keep alternating between two extents of the image's memory made it
 	// be re-created ExtentReport::ResizeChainLimit times in a row, ExtentReport::ResizeHoldFrames
 	// ago at most: a larger request is then served by the image instead of re-creating it again.
@@ -520,6 +530,9 @@ private:
 	std::vector<std::pair<ImageId, uint64_t>>         m_displaced_images;
 	// GPU-written images of an unused transient layout kept past the frame age.
 	UnusedLayoutHold::Holds<ImageId> m_layout_holds;
+	// Images freed after the hold released them, and the lines about those that came back.
+	UnusedLayoutHold::Returns                               m_hold_returns;
+	ExtentReport::EpisodeCases<UnusedLayoutHold::LayoutKey> m_hold_return_reporter;
 	// GraphicContext::UpdateCacheMarks generation the marks were taken from.
 	uint64_t m_gc_marks_generation = 0;
 	// Set by tests that configure the marks themselves.

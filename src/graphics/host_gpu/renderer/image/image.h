@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
@@ -267,6 +268,11 @@ public:
 	// Kept unused past the frame age because it holds or held GPU-written contents
 	// (TextureCache::KeepsUnusedGpuContents).
 	UnusedLayoutHold::ImageState layout_hold;
+	// Created at the address and layout of an image freed after the hold released it, at most
+	// UnusedLayoutHold::Returns::ReturnFrames frames before, and not yet initialized: reported
+	// with its first contents (TextureCache::InitializeImage), with the shader binding that asked.
+	UnusedLayoutHold::Return    hold_return;
+	ExtentReport::RequestSource hold_return_source;
 	// A copy a smaller texture request reads beside the GPU-written image of its layout
 	// (TextureCache::CopyTextureBeside): it holds no GPU contents of its own, serves only texture
 	// bindings while that image exists, and takes its texels again after each newer native write.

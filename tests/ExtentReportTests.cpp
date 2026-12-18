@@ -396,6 +396,69 @@ void TestLayoutHold() {
   Check(Hold::Totals().held_bytes == 0, "held bytes published");
 }
 
+// The hold says why it released an image, and a new image of the same layout
+// at the address of a released and freed one, soon enough, came straight back.
+void TestHoldReturns() {
+  namespace Hold = Libs::Graphics::UnusedLayoutHold;
+  constexpr uint64_t MiB = 1ull << 20u;
+  FakeTable table;
+  for (uint32_t i = 0; i < 3; i++) {
+    table.images.push_back({{}, 0, 100u + i, 300 * MiB, true});
+  }
+  Hold::Holds<uint32_t> holds;
+  auto lookup = table.Lookup();
+  const auto keep = [&](uint32_t id, uint64_t frame) {
+    auto &image = table.images[id];
+    return holds.Keep(image.state, id, image.serial, image.last_use, frame,
+                      image.bytes, lookup);
+  };
+  holds.Update(10, true, UINT64_MAX, lookup);
+  Check(keep(0, 10) &&
+            table.images[0].state.reason == Hold::ReleaseReason::None,
+        "a held image has no release reason");
+  Check(keep(1, 11), "the second hold passes the cap");
+  Check(table.images[0].state.reason == Hold::ReleaseReason::Cap &&
+            table.images[0].state.released == 0,
+        "the cap released the oldest: reason Cap");
+  holds.SetCap(100 * MiB);
+  Check(!keep(2, 12) &&
+            table.images[2].state.reason == Hold::ReleaseReason::Cap,
+        "an image larger than the cap: released by the cap");
+  holds.SetCap(Hold::CapBytes);
+  holds.Update(13, false, UINT64_MAX, lookup);
+  Check(table.images[1].state.reason == Hold::ReleaseReason::Short,
+        "memory short: reason Short");
+
+  const Hold::LayoutKey key{0x30e5710000, 0x1000000, 2304, 1296, 1, 97,
+                            12,           1,         1,    1,    27};
+  auto other = key;
+  other.width = 2048;
+  Hold::Returns returns;
+  returns.NoteFreed({key, 100, 12 * MiB, Hold::ReleaseReason::None});
+  Check(!returns.TakeReturn(key, 100), "a free without a release is no return");
+  returns.NoteFreed({key, 100, 12 * MiB, Hold::ReleaseReason::Cap});
+  returns.NoteFreed({key, 100, 1, Hold::ReleaseReason::None});
+  Check(!returns.TakeReturn(other, 101),
+        "another layout at the address is no return");
+  Check(!returns.TakeReturn(key, 99), "an image created before the free");
+  const auto back = returns.TakeReturn(key, 100 + Hold::Returns::ReturnFrames);
+  Check(back && back->reason == Hold::ReleaseReason::Cap &&
+            back->bytes == 12 * MiB && back->frame == 100,
+        "the same layout within the window came back");
+  Check(!returns.TakeReturn(key, 101), "a release returns once");
+  returns.NoteFreed({key, 200, 12 * MiB, Hold::ReleaseReason::Short});
+  Check(!returns.TakeReturn(key, 201 + Hold::Returns::ReturnFrames),
+        "past the window: no return");
+  returns.NoteFreed({key, 300, 12 * MiB, Hold::ReleaseReason::Short});
+  auto later = key;
+  later.address += 0x1000000;
+  returns.NoteFreed({later, 301, 1, Hold::ReleaseReason::Cap});
+  const auto first = returns.TakeReturn(key, 305);
+  const auto second = returns.TakeReturn(later, 305);
+  Check(first && first->reason == Hold::ReleaseReason::Short && second,
+        "releases at two addresses are kept apart");
+}
+
 // Expanded HTile ranges stay until a write, a clear or an unmap overlaps them.
 void TestExpandedHtiles() {
   using Libs::Graphics::ExpandedHtiles;
@@ -471,6 +534,7 @@ int main() {
   TestRequestSource();
   TestLostCases();
   TestLayoutHold();
+  TestHoldReturns();
   TestExpandedHtiles();
   TestMetadataOwnership();
   std::printf("ExtentReportTests: ok\n");

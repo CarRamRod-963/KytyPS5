@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 
 // GPU-written images of a transient layout the title stopped using for a while. Titles place
 // their per-frame targets and volumes in one heap and may alternate between placements of the
@@ -33,6 +34,9 @@ constexpr uint64_t HeadroomBytes = 256ull << 20u;
 
 constexpr uint64_t None = UINT64_MAX;
 
+// Why the hold of an image was released.
+enum class ReleaseReason : uint8_t { None, Cap, Short };
+
 // Per image. Frames are the image's last-use frame of the period the state applies to: an image
 // used again starts a new period, so neither needs clearing.
 struct ImageState {
@@ -41,6 +45,8 @@ struct ImageState {
 	// The hold of this period was released (the cap, or memory ran short): not kept again until
 	// the image is used again.
 	uint64_t released = None;
+	// Why: the cap, or memory ran short. Kept for the report of images that came back (Returns).
+	ReleaseReason reason = ReleaseReason::None;
 };
 
 // Session counts and the current hold for the periodic GpuTiming line.
@@ -49,9 +55,10 @@ struct Counts {
 	uint64_t held_bytes     = 0;
 	uint64_t released_cap   = 0;
 	uint64_t released_short = 0;
+	uint64_t returned       = 0;
 };
 
-enum class Count : uint8_t { Kept, HeldBytes, ReleasedCap, ReleasedShort, Total };
+enum class Count : uint8_t { Kept, HeldBytes, ReleasedCap, ReleasedShort, Returned, Total };
 
 [[nodiscard]] inline std::array<std::atomic<uint64_t>, static_cast<size_t>(Count::Total)>&
 CountSlots() noexcept {
@@ -68,7 +75,8 @@ inline void Add(Count count) noexcept {
 	return {slots[static_cast<size_t>(Count::Kept)].load(std::memory_order_relaxed),
 	        slots[static_cast<size_t>(Count::HeldBytes)].load(std::memory_order_relaxed),
 	        slots[static_cast<size_t>(Count::ReleasedCap)].load(std::memory_order_relaxed),
-	        slots[static_cast<size_t>(Count::ReleasedShort)].load(std::memory_order_relaxed)};
+	        slots[static_cast<size_t>(Count::ReleasedShort)].load(std::memory_order_relaxed),
+	        slots[static_cast<size_t>(Count::Returned)].load(std::memory_order_relaxed)};
 }
 
 // The hold list of one cache. `Id` names an image; `lookup(id, serial)` returns the image's
@@ -125,6 +133,7 @@ public:
 		}
 		if (bytes > m_limit) {
 			state.released = last_use;
+			state.reason   = ReleaseReason::Cap;
 			Add(Count::ReleasedCap);
 			return false;
 		}
@@ -168,6 +177,8 @@ private:
 		    frame - last_use <= HoldFrames) {
 			state->held     = None;
 			state->released = entry.last_use;
+			state->reason =
+			    reason == Count::ReleasedCap ? ReleaseReason::Cap : ReleaseReason::Short;
 			Add(reason);
 		}
 	}
@@ -182,6 +193,75 @@ private:
 	uint64_t          m_cap    = CapBytes;
 	uint64_t          m_limit  = CapBytes;
 	bool              m_active = false;
+};
+
+// The layout of an image at its address, as far as Returns compares images.
+struct LayoutKey {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+	uint32_t width   = 0;
+	uint32_t height  = 0;
+	uint32_t depth   = 0;
+	uint32_t format  = 0; // the host format
+	uint32_t guest   = 0; // the guest format
+	uint32_t levels  = 0;
+	uint32_t layers  = 0;
+	uint32_t type    = 0;
+	uint32_t tile    = 0;
+
+	bool operator==(const LayoutKey& other) const = default;
+};
+
+// An image freed after the hold released it.
+struct Release {
+	LayoutKey     key;
+	uint64_t      frame  = 0; // when it was freed
+	uint64_t      bytes  = 0;
+	ReleaseReason reason = ReleaseReason::None;
+};
+
+// Images freed after the hold released them, by address: a new image of the same layout at the
+// address within ReturnFrames frames is one that came straight back (and starts from whatever its
+// memory holds, not from what the freed image held). Fixed size: a later release whose address
+// falls into the same slot replaces an earlier one, so the count is a lower bound. O(1) per
+// event; not thread-safe (the texture cache notes both under its lock).
+class Returns {
+public:
+	static constexpr size_t   Slots        = 256;
+	static constexpr uint64_t ReturnFrames = HoldFrames;
+
+	void NoteFreed(const Release& release) noexcept {
+		if (release.reason != ReleaseReason::None) {
+			m_slots[Slot(release.key.address)] = release;
+		}
+	}
+
+	// The release a new image of `key` created in `frame` returns from, taken from the table.
+	[[nodiscard]] std::optional<Release> TakeReturn(const LayoutKey& key, uint64_t frame) noexcept {
+		auto& slot = m_slots[Slot(key.address)];
+		if (slot.reason == ReleaseReason::None || slot.key != key || frame < slot.frame ||
+		    frame - slot.frame > ReturnFrames) {
+			return std::nullopt;
+		}
+		const auto release = slot;
+		slot               = {};
+		return release;
+	}
+
+private:
+	[[nodiscard]] static size_t Slot(uint64_t address) noexcept {
+		return static_cast<size_t>(((address >> 12u) * 0x9E3779B97F4A7C15ull) >> 56u) & (Slots - 1);
+	}
+
+	std::array<Release, Slots> m_slots {};
+};
+
+// A new image that came back after its hold was released (Image::hold_return): reported once
+// its first contents are known (TextureCache::InitializeImage).
+struct Return {
+	ReleaseReason reason = ReleaseReason::None;
+	uint64_t      frames = 0; // frames between the free and the new image
+	uint64_t      bytes  = 0;
 };
 
 } // namespace Libs::Graphics::UnusedLayoutHold

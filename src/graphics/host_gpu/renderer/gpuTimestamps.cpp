@@ -360,12 +360,15 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			    extents.texture_copied, extents.texture_refreshed);
 			line += extent_counts;
 			const auto holds = UnusedLayoutHold::Totals();
-			char       hold_counts[256];
-			std::snprintf(
-			    hold_counts, sizeof(hold_counts),
-			    ", GPU-written images of unused layouts kept %" PRIu64 " (%" PRIu64
-			    " MiB now, %" PRIu64 " released by the cap, %" PRIu64 " when memory was short)",
-			    holds.kept, holds.held_bytes >> 20u, holds.released_cap, holds.released_short);
+			char       hold_counts[320];
+			std::snprintf(hold_counts, sizeof(hold_counts),
+			              ", GPU-written images of unused layouts kept %" PRIu64 " (%" PRIu64
+			              " MiB now, %" PRIu64 " released by the cap, %" PRIu64
+			              " when memory was short, %" PRIu64
+			              " released ones came back within %" PRIu64 " frames)",
+			              holds.kept, holds.held_bytes >> 20u, holds.released_cap,
+			              holds.released_short, holds.returned,
+			              UnusedLayoutHold::Returns::ReturnFrames);
 			line += hold_counts;
 			// Depth targets whose guest HTile was written as expanded before a native pass.
 			const auto htile = HtileExpansion::Totals();
