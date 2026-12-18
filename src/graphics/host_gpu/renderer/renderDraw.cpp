@@ -13,6 +13,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -519,6 +520,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
 		const auto draw_writes = depth.AttachmentWriteAspects();
 		vk::ImageAspectFlags sampled_aspects;
+		uint64_t             feedback_shader = 0;
 		for (const auto* stage: stages) {
 			for (const auto& binding: stage->images) {
 				if (binding.image_id != depth.image_id ||
@@ -527,14 +529,21 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 				    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
 				EXIT_IF(native == image.views.end());
 				sampled_aspects |= native->info.aspect;
-				feedback_aspects |= DepthFeedbackAspects(draw_writes, depth.desc.view_info,
-				                                         native->info);
+				const auto aspects =
+				    DepthFeedbackAspects(draw_writes, depth.desc.view_info, native->info);
+				if (aspects && stage->runtime != nullptr && stage->runtime->program != nullptr) {
+					feedback_shader = stage->runtime->program->shader_hash;
+				}
+				feedback_aspects |= aspects;
 			}
 		}
 		if (feedback_aspects && !m_context.GetGraphics().attachment_feedback_loop_enabled) {
-			static std::atomic_bool logged = false;
-			if (!logged.exchange(true, std::memory_order_relaxed)) {
-				std::printf("depth attachment feedback loop is not supported by the host\n");
+			// The draw reads what it writes in the general layout: undefined on this device.
+			if (auto line = DeviceDiagnostics::DepthFeedbackDraws().Record(
+			        feedback_shader,
+			        static_cast<bool>(feedback_aspects & vk::ImageAspectFlagBits::eDepth),
+			        static_cast<bool>(feedback_aspects & vk::ImageAspectFlagBits::eStencil))) {
+				LOGF("%s\n", line->c_str());
 			}
 		}
 		auto layout = depth_attachment_layout(depth);

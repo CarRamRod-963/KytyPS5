@@ -349,6 +349,29 @@ void TestFormatRefusals() {
         "refusals past the limit counted");
 }
 
+// Depth feedback draws: one line per shader and aspects, every draw counted.
+void TestDepthFeedback() {
+  Diagnostics::DepthFeedback report;
+  Check(Diagnostics::FormatDepthFeedbackCounts(0, 0).empty(),
+        "no feedback draws, no text");
+  const auto line = report.Record(0xfeed, true, false);
+  Check(line.has_value() &&
+            *line == "Depth feedback without host support: shader "
+                     "000000000000feed samples the depth its draw renders to; "
+                     "bound in the general layout",
+        "feedback line");
+  Check(!report.Record(0xfeed, true, false).has_value(), "same draw again");
+  Check(report.Record(0xfeed, true, true).has_value(), "other aspects logged");
+  Check(report.Record(0xbeef, true, false).has_value(), "other shader logged");
+  // A case seen before, but not the last one, is not logged again.
+  Check(!report.Record(0xfeed, true, false).has_value(), "earlier case again");
+  Check(report.Draws() == 5 && report.Distinct() == 3, "feedback counts");
+  Check(Diagnostics::FormatDepthFeedbackCounts(report.Draws(),
+                                               report.Distinct()) ==
+            ", depth feedback draws without host support 5 (3 cases)",
+        "feedback count text");
+}
+
 } // namespace
 
 int main() {
@@ -361,6 +384,7 @@ int main() {
   TestLaneJudgement();
   TestLaneReport();
   TestFormatRefusals();
+  TestDepthFeedback();
   std::printf("SubgroupPlanTests: ok\n");
   return 0;
 }

@@ -378,6 +378,10 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());
 			// Images and views created without a use the device refuses for their format.
 			line += DeviceDiagnostics::FormatRefusalCounts(DeviceDiagnostics::Formats().Totals());
+			// Draws that read the depth they write where the device has no feedback loops.
+			line += DeviceDiagnostics::FormatDepthFeedbackCounts(
+			    DeviceDiagnostics::DepthFeedbackDraws().Draws(),
+			    DeviceDiagnostics::DepthFeedbackDraws().Distinct());
 			// --log-pipeline-executables: the lane widths the driver gave the guest stages.
 			if (DeviceDiagnostics::Lanes().Distinct() != 0u) {
 				line += DeviceDiagnostics::FormatLaneCounts(DeviceDiagnostics::Lanes().Snapshot());
