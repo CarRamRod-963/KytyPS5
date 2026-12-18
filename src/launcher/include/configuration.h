@@ -169,6 +169,7 @@ public:
 	LogDirection           printf_direction            = LogDirection::Silent;
 	QString                printf_output_file          = "_kyty.txt";
 	bool                   profiler_enabled            = false;
+	bool                   log_pipeline_executables    = false;
 	bool                   renderdoc_enabled           = false;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
@@ -229,6 +230,7 @@ public:
 		printf_direction            = other.printf_direction;
 		printf_output_file          = other.printf_output_file;
 		profiler_enabled            = other.profiler_enabled;
+		log_pipeline_executables    = other.log_pipeline_executables;
 		renderdoc_enabled           = other.renderdoc_enabled;
 		pro_enabled                 = other.pro_enabled;
 		pssr_upscaler               = other.pssr_upscaler;
