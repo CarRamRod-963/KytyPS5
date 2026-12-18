@@ -121,6 +121,9 @@ public:
 	void MarkGpuWritten(ImageId id);
 	// Advances with every deleted image; holders of image views revalidate when it changes.
 	[[nodiscard]] uint64_t DeletionEpoch() const noexcept { return m_deletion_epoch; }
+	// Texture copies beside GPU-written images taken since the last call (the marker and 30-s
+	// report lines, RenderExecutor::ReportBindlessImages).
+	[[nodiscard]] ExtentReport::CopyWindow::Taken TakeCopyWindow();
 	// The collection marks (device memory usage) above which GPU-written images are written back
 	// to be deleted (pressure) and the collectors free more per pass (critical). Updated by
 	// RunGarbageCollector; read on the GPU thread.
@@ -533,6 +536,9 @@ private:
 	// Images freed after the hold released them, and the lines about those that came back.
 	UnusedLayoutHold::Returns                               m_hold_returns;
 	ExtentReport::EpisodeCases<UnusedLayoutHold::LayoutKey> m_hold_return_reporter;
+	// Texture copies beside GPU-written images since the last report line.
+	std::mutex               m_copy_window_lock;
+	ExtentReport::CopyWindow m_copy_window;
 	// GraphicContext::UpdateCacheMarks generation the marks were taken from.
 	uint64_t m_gc_marks_generation = 0;
 	// Set by tests that configure the marks themselves.

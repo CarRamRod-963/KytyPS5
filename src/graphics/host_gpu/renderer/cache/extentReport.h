@@ -214,6 +214,81 @@ private:
 	bool              m_started        = false;
 };
 
+// Texture copies beside a GPU-written image (TextureCache::CopyTextureBeside) taken since the
+// last report line (RenderExecutor::ReportBindlessImages: after every marker key press and every
+// 30 s): how many, of how many distinct copies, and the first few by name. Each copy took the
+// GPU-written image's texels at that moment; a copy taken from an image a frame had not finished
+// would show stale texels. Fixed size, O(1) per copy; not thread-safe (the texture cache guards
+// it).
+struct CopyCase {
+	uint64_t      address = 0;
+	Extent        copy;       // the smaller texture request
+	Extent        source;     // the GPU-written image it copies
+	uint32_t      format = 0; // the host format
+	uint32_t      guest  = 0; // the guest format
+	RequestSource request;    // the shader binding that asked, if any
+};
+
+class CopyWindow {
+public:
+	static constexpr size_t Distinct = 64;
+	static constexpr size_t Named    = 4;
+
+	struct Taken {
+		uint64_t                    copies   = 0;
+		uint64_t                    again    = 0; // copies of a copy taken before
+		size_t                      distinct = 0;
+		bool                        full     = false; // more distinct copies than Distinct
+		std::array<CopyCase, Named> named {};
+		size_t                      named_count = 0;
+	};
+
+	void Note(const CopyCase& copy, bool again) noexcept {
+		m_taken.copies++;
+		m_taken.again += again ? 1u : 0u;
+		auto slot = Slot(copy.address, copy.copy);
+		for (size_t probe = 0; probe < Distinct; probe++, slot = (slot + 1) & (Distinct - 1)) {
+			auto& key = m_keys[slot];
+			if (!key.used) {
+				key = {copy.address, copy.copy, true};
+				m_taken.distinct++;
+				if (m_taken.named_count < Named) {
+					m_taken.named[m_taken.named_count++] = copy;
+				}
+				return;
+			}
+			if (key.address == copy.address && key.copy == copy.copy) {
+				return;
+			}
+		}
+		m_taken.full = true;
+	}
+
+	// The window since the last Take, and a new one.
+	[[nodiscard]] Taken Take() noexcept {
+		const auto taken = m_taken;
+		m_taken          = {};
+		m_keys           = {};
+		return taken;
+	}
+
+private:
+	struct DistinctKey {
+		uint64_t address = 0;
+		Extent   copy;
+		bool     used = false;
+	};
+
+	[[nodiscard]] static size_t Slot(uint64_t address, Extent copy) noexcept {
+		const auto mixed = (address >> 8u) ^ (uint64_t {copy.width} << 20u) ^
+		                   (uint64_t {copy.height} << 40u) ^ copy.depth;
+		return static_cast<size_t>((mixed * 0x9E3779B97F4A7C15ull) >> 58u) & (Distinct - 1);
+	}
+
+	Taken                             m_taken;
+	std::array<DistinctKey, Distinct> m_keys {};
+};
+
 // Re-creations of an image's memory (TextureCache::ExpandImage) at most ResizeChainFrames frames
 // apart form a chain. A larger request of the same layout does not re-create an image whose chain
 // reached ResizeChainLimit until ResizeHoldFrames frames after the chain's last re-creation:

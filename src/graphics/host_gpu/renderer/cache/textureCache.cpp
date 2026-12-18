@@ -1593,6 +1593,20 @@ void TextureCache::RefreshTextureCopy(ImageId copy_id) {
 	if (again) {
 		ExtentReport::Add(ExtentReport::Count::TextureCopyRefreshed);
 	}
+	const ExtentReport::CopyCase copied {
+	    target.info.data.address,
+	    {target.info.extent.width, target.info.extent.height, target.info.extent.depth},
+	    {source.info.extent.width, source.info.extent.height, source.info.extent.depth},
+	    static_cast<uint32_t>(target.info.pixel_format),
+	    static_cast<uint32_t>(target.info.guest_format),
+	    ExtentReport::t_request_source};
+	std::scoped_lock lock {m_copy_window_lock};
+	m_copy_window.Note(copied, again);
+}
+
+ExtentReport::CopyWindow::Taken TextureCache::TakeCopyWindow() {
+	std::scoped_lock lock {m_copy_window_lock};
+	return m_copy_window.Take();
 }
 
 ImageId TextureCache::ReplaceOverlappedImage(ImageId cached_id, ImageId merged_id) {

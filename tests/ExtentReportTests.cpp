@@ -459,6 +459,46 @@ void TestHoldReturns() {
         "releases at two addresses are kept apart");
 }
 
+// The copy window counts copies and distinct copies, names the first few and
+// starts again when taken.
+void TestCopyWindow() {
+  using Libs::Graphics::ExtentReport::CopyCase;
+  using Libs::Graphics::ExtentReport::CopyWindow;
+  CopyWindow window;
+  const auto copy = [](uint64_t address, uint32_t width) {
+    CopyCase c{};
+    c.address = address;
+    c.copy = {width, 200, 1};
+    c.source = {334, 200, 1};
+    c.format = 83;
+    return c;
+  };
+  Check(window.Take().copies == 0, "an empty window");
+  window.Note(copy(0x30e4000000, 267), false);
+  window.Note(copy(0x30e4000000, 267), true);
+  window.Note(copy(0x30e4000000, 267), true);
+  window.Note(copy(0x30e4000000, 248), false);
+  window.Note(copy(0x30e5000000, 267), false);
+  auto taken = window.Take();
+  Check(taken.copies == 5 && taken.again == 2, "copies and copies again");
+  Check(taken.distinct == 3 && !taken.full, "distinct by address and extent");
+  Check(taken.named_count == 3 && taken.named[0].copy.width == 267 &&
+            taken.named[1].copy.width == 248 &&
+            taken.named[2].address == 0x30e5000000,
+        "named in the order first seen");
+  Check(window.Take().copies == 0, "a taken window starts again");
+  window.Note(copy(0x30e4000000, 267), true);
+  Check(window.Take().distinct == 1, "a copy of the last window is new again");
+  for (uint32_t i = 0; i < CopyWindow::Distinct + 10; i++) {
+    window.Note(copy(0x30e4000000 + uint64_t{i} * 0x10000, 267), false);
+  }
+  taken = window.Take();
+  Check(taken.distinct == CopyWindow::Distinct && taken.full &&
+            taken.named_count == CopyWindow::Named &&
+            taken.copies == CopyWindow::Distinct + 10,
+        "past the table: counted as more");
+}
+
 // Expanded HTile ranges stay until a write, a clear or an unmap overlaps them.
 void TestExpandedHtiles() {
   using Libs::Graphics::ExpandedHtiles;
@@ -535,6 +575,7 @@ int main() {
   TestLostCases();
   TestLayoutHold();
   TestHoldReturns();
+  TestCopyWindow();
   TestExpandedHtiles();
   TestMetadataOwnership();
   std::printf("ExtentReportTests: ok\n");

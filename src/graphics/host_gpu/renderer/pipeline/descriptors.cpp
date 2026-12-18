@@ -1756,6 +1756,27 @@ void RenderExecutor::ReportBindlessImages(uint32_t marker) {
 			     at_marker.c_str(), counts.ended, counts.empty);
 		}
 	}
+	// Texture copies beside GPU-written images (TextureCache::CopyTextureBeside) since the last
+	// line: each took the image's texels when the copy's texture was looked up.
+	const auto copies = m_context.GetTextureCache().TakeCopyWindow();
+	if (copies.copies != 0 || marker != 0) {
+		std::string named;
+		for (size_t i = 0; i < copies.named_count; i++) {
+			const auto& copy = copies.named[i];
+			char        source[96];
+			ExtentReport::FormatSource(copy.request, source, sizeof(source));
+			named += fmt::format(
+			    "{}0x{:016x} {}x{}x{} copy of {}x{}x{} {} (guest {}) {}", i == 0 ? "; " : ", ",
+			    copy.address, copy.copy.width, copy.copy.height, copy.copy.depth, copy.source.width,
+			    copy.source.height, copy.source.depth,
+			    vk::to_string(static_cast<vk::Format>(copy.format)), copy.guest, source);
+		}
+		LOGF("Texture copies beside GPU-written images%s: %" PRIu64 " copies (%" PRIu64
+		     " of them again after a newer write) of %zu%s distinct images since the previous "
+		     "line%s\n",
+		     at_marker.c_str(), copies.copies, copies.again, copies.distinct,
+		     copies.full ? "+" : "", named.c_str());
+	}
 	report = {};
 }
 
