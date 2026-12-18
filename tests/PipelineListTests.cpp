@@ -11,6 +11,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <xxhash.h>
 
@@ -717,6 +718,258 @@ void TestListRoundTrip() {
   Check(!stats.valid && garbage.compute.empty(), "garbage is not a list");
 }
 
+// A list file of hand-made payloads in the list's framing.
+void WriteRawList(const std::filesystem::path &path, uint32_t version,
+                  const std::vector<std::vector<uint8_t>> &payloads) {
+  const Libs::Graphics::ManifestFormat::Magic magic = {'K', 'y', 'P', 'l',
+                                                       'L', 'i', 's', 't'};
+  Check(Libs::Graphics::ManifestFormat::WriteEntryFile(path, magic, version,
+                                                       payloads),
+        "a raw list is written");
+}
+
+std::vector<uint8_t> RawHeader(uint32_t version, const std::string &title,
+                               const std::string &game_version,
+                               uint32_t record_layout) {
+  std::vector<uint8_t> payload;
+  Libs::Graphics::ManifestFormat::Writer w(payload);
+  w.Put<uint8_t>(1);
+  if (version >= 2) {
+    w.Put<uint32_t>(1);
+  }
+  w.Put(static_cast<uint32_t>(title.size()));
+  for (const char c : title)
+    w.Put(c);
+  if (version >= 2) {
+    w.Put(static_cast<uint32_t>(game_version.size()));
+    for (const char c : game_version)
+      w.Put(c);
+  }
+  w.Put(ProgramManifest::FormatVersion);
+  w.Put(record_layout);
+  return payload;
+}
+
+void TestListVersionAndSources() {
+  ListFixture fixture;
+  auto contents = fixture.Contents();
+  contents.game_version = "01.005.002";
+  contents.compute[0].sources = 3;
+  contents.stage_sources = {2, 1, 1};
+  contents.pipeline_sources = {1, 4, 1};
+  const auto path = TempPath("version.plist");
+  Check(PipelineList::Write(path, contents), "the list is written");
+  PipelineList::ReadStats stats;
+  const auto read = PipelineList::Read(path, "", &stats);
+  Check(stats.valid && stats.title_matches &&
+            stats.refusal == PipelineList::Refusal::None &&
+            stats.title_id == "PPSA00001" &&
+            stats.game_version == "01.005.002" &&
+            read.game_version == "01.005.002",
+        "the game version reads back; an empty title takes the list's");
+  Check(read.compute[0].sources == 3 && read.compute[1].sources == 1 &&
+            read.StageSources(0) == 2 && read.PipelineSources(1) == 4 &&
+            read.PipelineSources(2) == 1,
+        "source counts read back");
+
+  // A version 1 list (no game version, no source counts) is still read.
+  const auto v1 = TempPath("v1.plist");
+  WriteRawList(
+      v1, 1,
+      {RawHeader(1, "PPSA00001", "",
+                 Libs::Graphics::PipelineRecordFormat::LayoutVersion)});
+  const auto old = PipelineList::Read(v1, "PPSA00001", &stats);
+  Check(stats.valid && stats.refusal == PipelineList::Refusal::None &&
+            old.game_version.empty() && old.Entries() == 0,
+        "a version 1 list is read");
+}
+
+void TestListRefusals() {
+  ListFixture fixture;
+  const auto path = TempPath("refusals.plist");
+  Check(PipelineList::Write(path, fixture.Contents()), "the list is written");
+  PipelineList::ReadStats stats;
+
+  auto read =
+      PipelineList::Read(TempPath("missing.plist"), "PPSA00001", &stats);
+  Check(stats.refusal == PipelineList::Refusal::Missing && read.Entries() == 0,
+        "a missing list is refused");
+
+  PipelineList::Limits small;
+  small.max_file_size = 64;
+  read = PipelineList::Read(path, "PPSA00001", &stats, small);
+  Check(stats.refusal == PipelineList::Refusal::TooLarge && read.Entries() == 0,
+        "a list larger than the limit is refused unread");
+
+  PipelineList::Limits few;
+  few.max_pipelines = 2;
+  read = PipelineList::Read(path, "PPSA00001", &stats, few);
+  Check(stats.refusal == PipelineList::Refusal::TooManyEntries &&
+            read.Entries() == 0 && read.stage_sources.empty(),
+        "a list with more entries than the limit is refused as a whole");
+  few = {};
+  few.max_compute = 1;
+  read = PipelineList::Read(path, "PPSA00001", &stats, few);
+  Check(stats.refusal == PipelineList::Refusal::TooManyEntries &&
+            read.Entries() == 0,
+        "the compute limit holds too");
+
+  read = PipelineList::Read(path, "PPSA00002", &stats);
+  Check(stats.valid && stats.refusal == PipelineList::Refusal::OtherTitle &&
+            stats.title_id == "PPSA00001" && read.Entries() == 0,
+        "the list of another title is refused");
+
+  const auto raw = TempPath("raw.plist");
+  WriteRawList(
+      raw, 99,
+      {RawHeader(2, "PPSA00001", "",
+                 Libs::Graphics::PipelineRecordFormat::LayoutVersion)});
+  read = PipelineList::Read(raw, "PPSA00001", &stats);
+  Check(!stats.valid && stats.refusal == PipelineList::Refusal::OtherFormat,
+        "an unknown format version is refused");
+
+  WriteRawList(
+      raw, 2,
+      {RawHeader(2, "PPSA00001", "",
+                 Libs::Graphics::PipelineRecordFormat::LayoutVersion + 1)});
+  read = PipelineList::Read(raw, "PPSA00001", &stats);
+  Check(stats.refusal == PipelineList::Refusal::OtherLayout &&
+            read.Entries() == 0,
+        "records of another layout are refused");
+
+  for (const auto &[title, version] :
+       {std::pair<std::string, std::string>{"../../x", ""},
+        {"PPSA 00001", ""},
+        {"", ""},
+        {std::string(65, 'A'), ""},
+        {"PPSA00001", "01.005.002\n"},
+        {"PPSA00001", std::string(33, '1')}}) {
+    WriteRawList(
+        raw, 2,
+        {RawHeader(2, title, version,
+                   Libs::Graphics::PipelineRecordFormat::LayoutVersion)});
+    read = PipelineList::Read(raw, "", &stats);
+    Check(!stats.valid && stats.refusal == PipelineList::Refusal::NotAList &&
+              read.Entries() == 0,
+          "a header with an invalid title or game version is refused");
+  }
+
+  // An entry with zero sources, or of an unknown kind, ends the readable part.
+  auto header = RawHeader(2, "PPSA00001", "",
+                          Libs::Graphics::PipelineRecordFormat::LayoutVersion);
+  const auto pipeline_entry = [&](uint32_t sources) {
+    std::vector<uint8_t> payload;
+    Libs::Graphics::ManifestFormat::Writer w(payload);
+    w.Put<uint8_t>(4);
+    w.Put(sources);
+    Libs::Graphics::PipelineRecordFormat::PutPipeline(
+        w, Pipeline(fixture.vs, &fixture.ps, 1));
+    return payload;
+  };
+  WriteRawList(raw, 2, {header, pipeline_entry(1)});
+  read = PipelineList::Read(raw, "PPSA00001", &stats);
+  Check(stats.refusal == PipelineList::Refusal::None &&
+            stats.dropped_bytes == 0 && read.pipelines.size() == 1,
+        "a hand-made pipeline entry reads");
+  std::vector<uint8_t> unknown_kind = {9, 1, 0, 0, 0};
+  for (const auto &bad : {pipeline_entry(0), unknown_kind}) {
+    WriteRawList(raw, 2, {header, bad});
+    read = PipelineList::Read(raw, "PPSA00001", &stats);
+    Check(stats.valid && stats.refusal == PipelineList::Refusal::None &&
+              stats.dropped_bytes != 0 && read.Entries() == 0,
+          "a malformed entry is dropped with what follows it");
+  }
+
+  // A truncated list keeps its intact entries.
+  const auto size = std::filesystem::file_size(path);
+  std::filesystem::resize_file(path, size - 5);
+  read = PipelineList::Read(path, "PPSA00001", &stats);
+  Check(stats.refusal == PipelineList::Refusal::None &&
+            stats.dropped_bytes != 0 && read.pipelines.size() == 2 &&
+            read.compute.size() == 2,
+        "a truncated list keeps its intact entries");
+  // So does a list cut inside its header: nothing.
+  std::filesystem::resize_file(path, 20);
+  read = PipelineList::Read(path, "PPSA00001", &stats);
+  Check(stats.refusal == PipelineList::Refusal::NotAList && read.Entries() == 0,
+        "a list cut inside its header is refused");
+}
+
+void TestListMerge() {
+  ListFixture fixture;
+  auto a = fixture.Contents();
+  a.game_version = "01.005.002";
+  // The second input lacks the second pipeline and has a compute entry of its
+  // own.
+  auto b = fixture.Contents();
+  b.game_version = "01.005.002";
+  b.pipelines.erase(b.pipelines.begin() + 1);
+  PipelineListContents::Compute extra = b.compute[0];
+  extra.record.push_data.begin = 9;
+  b.compute.insert(b.compute.begin(), extra);
+  // A third list, merged before: its entries count for what it says.
+  auto c = fixture.Contents();
+  c.game_version = "01.000.000";
+  for (auto &entry : c.compute)
+    entry.sources = 2;
+  c.stage_sources = {2, 2, 2};
+  c.pipeline_sources = {2, 2, 2};
+
+  std::vector<PipelineListContents> inputs = {a, b};
+  auto merged = PipelineList::Merge(inputs);
+  Check(merged.title_id == "PPSA00001" && merged.game_version == "01.005.002",
+        "inputs of one game version keep it");
+  Check(merged.compute.size() == 3 && merged.stages.size() == 3 &&
+            merged.pipelines.size() == 3,
+        "every entry is kept once");
+  Check(merged.compute[0].sources == 2 && merged.compute[1].sources == 1 &&
+            merged.compute[2].sources == 2,
+        "compute entries count their inputs, in first-seen order");
+  Check(merged.PipelineSources(0) == 2 && merged.PipelineSources(1) == 1 &&
+            merged.PipelineSources(2) == 2 && merged.StageSources(2) == 2,
+        "pipelines and stages count their inputs");
+  Check(merged.compute[1].record.push_data.begin == 9,
+        "an entry first seen early in its input sorts early");
+
+  // A list counts an entry once however often it repeats it.
+  inputs = {a, a};
+  inputs[1].compute.push_back(inputs[1].compute[0]);
+  merged = PipelineList::Merge(inputs);
+  Check(merged.compute.size() == 2 && merged.compute[0].sources == 2,
+        "a repeated entry counts once per input");
+
+  inputs = {a, b, c};
+  merged = PipelineList::Merge(inputs);
+  Check(merged.game_version.empty() && merged.compute[0].sources == 4,
+        "merged lists add their counts; mixed versions give none");
+
+  inputs = {a, b};
+  merged = PipelineList::Merge(inputs);
+  PipelineList::KeepSeenIn(merged, 2);
+  Check(merged.compute.size() == 2 && merged.pipelines.size() == 2 &&
+            merged.stages.size() == 2 && merged.pipeline_sources.size() == 2 &&
+            merged.stage_sources.size() == 2,
+        "entries one input held go, with the stages no pipeline uses");
+  for (const auto &pipeline : merged.pipelines) {
+    Check(pipeline.pixel_stage != fixture.ps2.Key(),
+          "the pipeline only one input held is gone");
+  }
+
+  // A merged list survives the file with its counts.
+  const auto path = TempPath("merged.plist");
+  Check(PipelineList::Write(path, merged), "the merged list is written");
+  PipelineList::ReadStats stats;
+  const auto read = PipelineList::Read(path, "PPSA00001", &stats);
+  Check(read.compute.size() == 2 && read.compute[0].sources == 2 &&
+            read.PipelineSources(0) == 2,
+        "the merged list reads back with its counts");
+  Check(PipelineList::ComputeKey(read.compute[0]) ==
+                PipelineList::ComputeKey(merged.compute[0]) &&
+            PipelineList::ComputeKey(read.compute[0]) !=
+                PipelineList::ComputeKey(read.compute[1]),
+        "compute keys identify entries without their code");
+}
+
 void TestResolver() {
   ListFixture fixture;
   PipelineListResolver resolver(fixture.Contents());
@@ -851,6 +1104,9 @@ int main() {
   TestFieldValidation();
   TestCodeStore();
   TestListRoundTrip();
+  TestListVersionAndSources();
+  TestListRefusals();
+  TestListMerge();
   TestResolver();
   TestAttempts();
   std::printf("PipelineListTests: all tests passed\n");

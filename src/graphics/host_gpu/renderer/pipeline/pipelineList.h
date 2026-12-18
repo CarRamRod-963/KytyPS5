@@ -21,45 +21,108 @@ namespace Libs::Graphics {
 // A shareable list of the pipelines a title needs: the records of the program and pipeline
 // manifests with every shader named by its content (ShaderCodeId) instead of its code, so that it
 // holds no game code. A player's emulator resolves the names against the shaders its own game
-// created (ShaderCodeStore) or that earlier sessions recorded, and precompiles what resolves
-// (--import-pipeline-list). Entries are checksummed like the manifests; a damaged list is read
-// up to its last intact entry.
+// created (ShaderCodeStore) or that earlier sessions recorded, and precompiles what resolves (a
+// list shipped next to the emulator, or --import-pipeline-list). Entries are checksummed like the
+// manifests; a damaged list is read up to its last intact entry. Lists come from other people:
+// every field is validated, and a list beyond PipelineList::Limits is refused as a whole.
 struct PipelineListContents {
 	struct Compute {
 		ShaderCodeId         code;
 		ComputeProgramRecord record; // code is null
 		// A created shader without a recorded program: built for its code-only specialization.
 		bool code_only = false;
+		// How many independent lists held the entry (PipelineList::Merge); 1 in a recorded list.
+		uint32_t sources = 1;
 	};
-	std::string          title_id;
+	std::string title_id;
+	// The version of the game the entries were recorded with (its param.json appVersion or
+	// contentVersion); empty when unknown. Entries are named by shader content, so the entries of
+	// another version that the game does not create simply never resolve.
+	std::string          game_version;
 	std::vector<Compute> compute;
 	// Code ids set, code null.
 	std::vector<GraphicsStageRecord>    stages;
 	std::vector<GraphicsPipelineRecord> pipelines;
+	// Per stage and per pipeline: like Compute::sources. Empty, or as long as `stages` and
+	// `pipelines`.
+	std::vector<uint32_t> stage_sources;
+	std::vector<uint32_t> pipeline_sources;
+
+	[[nodiscard]] uint32_t StageSources(size_t index) const {
+		return index < stage_sources.size() ? stage_sources[index] : 1u;
+	}
+	[[nodiscard]] uint32_t PipelineSources(size_t index) const {
+		return index < pipeline_sources.size() ? pipeline_sources[index] : 1u;
+	}
+	[[nodiscard]] size_t Entries() const {
+		return compute.size() + stages.size() + pipelines.size();
+	}
+};
+
+// Bounds on what a list may hold, far above any recorded title (Saros: ~6k compute entries
+// with the created shaders, ~1.5k pipelines): a list beyond them is refused, so that a list
+// cannot make the emulator read or build without end.
+struct PipelineListLimits {
+	uint64_t max_file_size = uint64_t {64} << 20u;
+	size_t   max_compute   = 65536;
+	size_t   max_stages    = 32768;
+	size_t   max_pipelines = 32768;
 };
 
 class PipelineList {
 public:
-	static constexpr uint32_t FormatVersion = 1;
+	// Version 2 added the game version and the per-entry source counts; version 1 lists are
+	// still read.
+	static constexpr uint32_t FormatVersion = 2;
+
+	using Limits                               = PipelineListLimits;
+	static constexpr uint32_t MaxTitleLength   = 64;
+	static constexpr uint32_t MaxVersionLength = 32;
+
+	enum class Refusal : uint8_t {
+		None,
+		Missing,
+		TooLarge,      // Larger than Limits::max_file_size; not read.
+		NotAList,      // No list magic, or a damaged or invalid header.
+		OtherFormat,   // A format version this build does not read.
+		OtherTitle,    // The list of another title.
+		OtherLayout,   // Records of a layout this build cannot use.
+		TooManyEntries // More entries than Limits allow.
+	};
+	[[nodiscard]] static const char* RefusalText(Refusal refusal);
 
 	struct ReadStats {
-		bool   valid         = false; // A list of this format.
-		bool   title_matches = false;
-		size_t dropped_bytes = 0; // Unreadable tail.
-		size_t rejected      = 0; // Intact entries of a layout this build cannot use.
+		bool        valid         = false; // A list of a format this build reads.
+		bool        title_matches = false;
+		std::string title_id;
+		std::string game_version;
+		size_t      dropped_bytes = 0; // Unreadable tail.
+		size_t      rejected      = 0; // Intact entries of a layout this build cannot use.
+		Refusal     refusal       = Refusal::None;
 	};
 
 	// Writes the list; only stages that a pipeline uses are listed, and only pipelines whose
 	// stages are listed.
 	static bool Write(const std::filesystem::path& path, const PipelineListContents& contents);
-	// Reads a list. Entries of another title are not returned (title_matches is false).
+	// Reads a list. A refused list returns no entries (ReadStats::refusal says why). An empty
+	// `title_id` takes the list's own title.
 	static PipelineListContents Read(const std::filesystem::path& path, const std::string& title_id,
-	                                 ReadStats* stats = nullptr);
+	                                 ReadStats* stats = nullptr, const Limits& limits = {});
 	// The contents of a title's manifests.
 	static PipelineListContents FromManifests(const std::string&      title_id,
 	                                          const ProgramManifest*  programs,
 	                                          const ProgramManifest*  created,
-	                                          const PipelineManifest* pipelines);
+	                                          const PipelineManifest* pipelines,
+	                                          const std::string&      game_version = {});
+	// One list of the entries of `inputs` (all of one title): each entry once, its sources
+	// summed, in the first-seen order of the inputs combined. The game version is the inputs' if
+	// they agree, else empty.
+	static PipelineListContents Merge(std::span<const PipelineListContents> inputs);
+	// Drops the entries fewer than `min_sources` inputs held, then the pipelines whose stages are
+	// gone and the stages no pipeline uses.
+	static void KeepSeenIn(PipelineListContents& contents, uint32_t min_sources);
+	// Identifies a compute entry: its code, kind and record.
+	[[nodiscard]] static uint64_t ComputeKey(const PipelineListContents::Compute& entry);
 };
 
 // The position of the `index`th of `count` entries, scaled to [0, 2^32): entries of lists of
