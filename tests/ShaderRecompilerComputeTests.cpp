@@ -67856,9 +67856,14 @@ void CheckComputePrecompile(VulkanHarness &vulkan) {
             "a stale entry on record did not start a background rebuild");
     ShaderComputeInputInfo input{};
     (void)cache.GetComputeProgram(regs, input);
+    const bool built = cache.GetComputePipeline(input).pipeline != nullptr;
+    // A rebuild of one pipeline the driver serves from its own disk cache can
+    // finish before the first use; only a use the rebuild was still running
+    // after must have taken the loaded cache.
+    const bool during_rebuild = PipelineCacheTestAccess::RebuildRunning(cache);
     Require(name, "rebuild serves the loaded cache",
-            cache.GetComputePipeline(input).pipeline != nullptr &&
-                PipelineCacheTestAccess::ComputeFromPrevious(cache) == 1,
+            built && (!during_rebuild ||
+                      PipelineCacheTestAccess::ComputeFromPrevious(cache) == 1),
             "a first use during the rebuild did not take the pipeline the "
             "loaded cache provides");
     PipelineCacheTestAccess::FinishStaleRebuild(cache);
