@@ -4,15 +4,16 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "emulator.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineListTool.h"
 #include "kytyGitVersion.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
+#include <magic_enum.hpp>
 #include <string_view>
 #include <vector>
-#include <magic_enum.hpp>
 
 #if defined(KYTY_PGO_GENERATE)
 #include <chrono>
@@ -249,6 +250,14 @@ static void PrintUsage() {
 	    "  --import-pipeline-list <file>        Precompile the pipelines of a shared list whose\n"
 	    "                                       shaders this game has (with --precompile-only or\n"
 	    "                                       --precompile-pipelines).\n");
+	::printf(
+	    "  --merge-pipeline-lists <out> [--title <id>] [--game-version <version>]\n"
+	    "      [--min-sources <n>] <list or pipeline cache folder>...\n"
+	    "                                       Without a game: merge pipeline lists and the\n"
+	    "                                       manifests of pipeline cache folders into one\n"
+	    "                                       list, keeping each entry once with the number of\n"
+	    "                                       inputs that held it; --min-sources drops the\n"
+	    "                                       entries fewer inputs held. Must come first.\n");
 	::printf("  --serialize-dispatches               Order every guest compute dispatch after the\n"
 	         "                                       previous one, also where the guest sends no\n"
 	         "                                       flush between them.\n");
@@ -703,6 +712,11 @@ static int Main(int argc, char* argv[]) {
 	if (argc < 2) {
 		PrintUsage();
 		return 0;
+	}
+
+	if (std::string_view(argv[1]) == "--merge-pipeline-lists") {
+		const std::vector<std::string> args(argv + 2, argv + argc);
+		return Libs::Graphics::MergePipelineLists(args);
 	}
 
 	if (!ParseArgs(argc, argv, options, show_help)) {

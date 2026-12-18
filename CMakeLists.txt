@@ -924,6 +924,7 @@ add_executable(pipeline_list_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/programManifest.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineList.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineListTool.cpp"
 )
 target_link_libraries(pipeline_list_tests common fmt::fmt xxhash Vulkan::Headers)
 target_include_directories(pipeline_list_tests PRIVATE ${inc_headers})
@@ -1146,6 +1147,9 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --lazy-bda-sync)
 	add_test(NAME emulator_occlusion_queries_on
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --occlusion-queries)
+	add_test(NAME emulator_merge_pipeline_lists_usage
+	         COMMAND $<TARGET_FILE:kyty_emulator> --merge-pipeline-lists)
+	set_tests_properties(emulator_merge_pipeline_lists_usage PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME emulator_gpu_thread_priority_on
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --gpu-thread-priority)
 	add_test(NAME emulator_gpu_thread_priority_off

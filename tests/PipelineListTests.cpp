@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/manifestFormat.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineListTool.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/programManifest.h"
 
@@ -970,6 +971,70 @@ void TestListMerge() {
         "compute keys identify entries without their code");
 }
 
+void TestMergeTool() {
+  ListFixture fixture;
+  const auto a = TempPath("tool-a.plist");
+  const auto b = TempPath("tool-b.plist");
+  const auto out = TempPath("tool-out.plist");
+  auto contents = fixture.Contents();
+  Check(PipelineList::Write(a, contents), "list a is written");
+  contents.pipelines.pop_back();
+  Check(PipelineList::Write(b, contents), "list b is written");
+  const auto garbage = TempPath("tool-garbage.plist");
+  Append(garbage, "not a list");
+  // A pipeline cache folder of the same title.
+  const auto folder = std::filesystem::temp_directory_path() /
+                      "kyty_pipeline_list_tests" / "tool-folder";
+  std::filesystem::remove_all(folder);
+  std::filesystem::create_directories(folder / "_PipelineCache");
+  const auto cache = folder / "_PipelineCache";
+  {
+    ProgramManifest programs(ProgramManifest::PathFor(cache, "PPSA00001"));
+    programs.Add(Compute(1, fixture.cs_code));
+    PipelineManifest pipelines(PipelineManifest::PathFor(cache, "PPSA00001"));
+    pipelines.AddStage(fixture.vs);
+    pipelines.AddStage(fixture.ps);
+    pipelines.AddPipeline(Pipeline(fixture.vs, &fixture.ps, 1));
+  }
+  const auto pipelines_before =
+      std::filesystem::file_size(PipelineManifest::PathFor(cache, "PPSA00001"));
+
+  const std::vector<std::string> args = {
+      out.string(),     "--min-sources", "2", a.string(), b.string(),
+      garbage.string(), folder.string()};
+  Check(Libs::Graphics::MergePipelineLists(args) == 0, "the lists merge");
+  PipelineList::ReadStats stats;
+  auto read = PipelineList::Read(out, "PPSA00001", &stats);
+  // The first pipeline is in all three inputs, the second in a and b, the
+  // third only in a; the recorded program in all three.
+  Check(stats.refusal == PipelineList::Refusal::None &&
+            read.pipelines.size() == 2 && read.PipelineSources(0) == 3 &&
+            read.PipelineSources(1) == 2 && read.compute.size() == 2 &&
+            read.compute[0].sources == 3,
+        "the tool merges lists and folders, keeping entries 2 inputs held");
+  Check(std::filesystem::file_size(
+            PipelineManifest::PathFor(cache, "PPSA00001")) == pipelines_before,
+        "the folder's manifests are left as they were");
+
+  const std::vector<std::string> versioned = {out.string(), "--game-version",
+                                              "01.005.002", a.string()};
+  Check(Libs::Graphics::MergePipelineLists(versioned) == 0 &&
+            PipelineList::Read(out, "", &stats).game_version == "01.005.002",
+        "the tool sets the game version");
+  const std::vector<std::string> nothing = {out.string(), garbage.string()};
+  Check(Libs::Graphics::MergePipelineLists(nothing) != 0,
+        "nothing to merge is an error");
+  const std::vector<std::string> bad = {out.string(), "--min-sources", "0",
+                                        a.string()};
+  Check(Libs::Graphics::MergePipelineLists(bad) != 0,
+        "an invalid source count is an error");
+  const std::vector<std::string> other = {out.string(), "--title", "PPSA00002",
+                                          a.string()};
+  Check(Libs::Graphics::MergePipelineLists(other) != 0,
+        "lists of another title are left out");
+  std::filesystem::remove_all(folder);
+}
+
 void TestResolver() {
   ListFixture fixture;
   PipelineListResolver resolver(fixture.Contents());
@@ -1107,6 +1172,7 @@ int main() {
   TestListVersionAndSources();
   TestListRefusals();
   TestListMerge();
+  TestMergeTool();
   TestResolver();
   TestAttempts();
   std::printf("PipelineListTests: all tests passed\n");
