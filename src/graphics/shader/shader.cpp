@@ -17,6 +17,7 @@
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/shaderCompiler.h"
+#include "graphics/shader/shaderProgramSize.h"
 #include "graphics/shader/shaderVertexMetadata.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
@@ -61,21 +62,6 @@ void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
 
 	g_shader_map = std::make_unique<std::unordered_map<uint64_t, ShaderMapEntry>>();
-}
-
-// The program's code and, at align16(code size), its literal buffer, as sized by the 0x30-byte
-// footer that ends a binary; the whole binary when the footer is unknown.
-static uint32_t ShaderProgramSize(const uint32_t* binary, uint32_t size) {
-	constexpr uint32_t FooterSize = 0x30;
-	if (size < FooterSize) return size;
-	// Magic, then version, code size and literal buffer size at +0x10.
-	const auto* footer = binary + (size - FooterSize) / 4;
-	const auto  end    = Common::AlignUp(uint64_t {footer[5]}, 16) + footer[6];
-	if (std::memcmp(footer, "barefoot", 8) != 0 || footer[4] != 1 || footer[5] == 0 ||
-	    end % 4 != 0 || end > size - FooterSize) {
-		return size;
-	}
-	return static_cast<uint32_t>(end);
 }
 
 uint64_t ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {

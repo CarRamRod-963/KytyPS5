@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 
+#include "graphics/shader/shaderProgramSize.h"
+
 #include <algorithm>
 #include <bit>
 #include <system_error>
@@ -960,7 +962,8 @@ ShaderCodeStore::ShaderCodeStore(std::filesystem::path path): m_path(std::move(p
 		        !r.Get(type) || type >= m_by_type.size() || !GetCode(r, id, *code)) {
 			    return false;
 		    }
-		    if (m_code.try_emplace(id, std::move(code)).second) {
+		    if (const auto [found, added] = m_code.try_emplace(id, std::move(code)); added) {
+			    AddProgram(found->second);
 			    m_by_type[type]++;
 			    kept.emplace_back(payload.begin(), payload.end());
 		    }
@@ -986,16 +989,30 @@ bool ShaderCodeStore::Add(uint8_t binary_type, std::span<const uint32_t> code) {
 	if (m_code.contains(id)) {
 		return false;
 	}
-	m_code.emplace(id, std::make_shared<const std::vector<uint32_t>>(code.begin(), code.end()));
+	const auto [found, added] =
+	    m_code.emplace(id, std::make_shared<const std::vector<uint32_t>>(code.begin(), code.end()));
+	AddProgram(found->second);
 	m_by_type[binary_type]++;
 	m_file.Append(EncodeCode(KindCreatedCode, binary_type, code));
 	return true;
 }
 
+void ShaderCodeStore::AddProgram(const ShaderCode& code) {
+	const auto program = ShaderProgramWords(*code);
+	if (program.size() == code->size()) {
+		return;
+	}
+	m_program.try_emplace(ShaderCodeId::Of(program), std::make_shared<const std::vector<uint32_t>>(
+	                                                     program.begin(), program.end()));
+}
+
 ShaderCode ShaderCodeStore::Find(const ShaderCodeId& id) const {
 	std::lock_guard lock(m_mutex);
-	const auto      found = m_code.find(id);
-	return found != m_code.end() ? found->second : nullptr;
+	if (const auto found = m_code.find(id); found != m_code.end()) {
+		return found->second;
+	}
+	const auto found = m_program.find(id);
+	return found != m_program.end() ? found->second : nullptr;
 }
 
 size_t ShaderCodeStore::Size() const {

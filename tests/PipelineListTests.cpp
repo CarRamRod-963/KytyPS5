@@ -3,11 +3,13 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineListTool.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/programManifest.h"
+#include "graphics/shader/shaderProgramSize.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -1159,6 +1161,54 @@ void TestAttempts() {
 
 } // namespace
 
+// A created binary ends with a footer that sizes its program; pipeline records
+// name the program words, compute records the whole binary.
+void TestProgramWords() {
+  // 4 code words, a 16-byte literal buffer, 2 words of metadata, the footer.
+  std::vector<uint32_t> binary(22, 0);
+  for (uint32_t i = 0; i < 8; i++)
+    binary[i] = 0x1000u + i;
+  binary[8] = 0xabcdu;
+  std::memcpy(&binary[10], "barefoot", 8);
+  binary[14] = 1;
+  binary[15] = 16;
+  binary[16] = 16;
+  const auto program = std::make_shared<const std::vector<uint32_t>>(
+      binary.begin(), binary.begin() + 8);
+  Check(Libs::Graphics::ShaderProgramWords(binary).size() == 8,
+        "the footer sizes the program");
+  auto damaged = binary;
+  damaged[14] = 2;
+  Check(Libs::Graphics::ShaderProgramWords(damaged).size() == damaged.size(),
+        "an unknown footer leaves the whole binary");
+
+  const auto vs = VertexStage(7, Code(70, 40));
+  const auto ps = PixelStage(8, program);
+  PipelineManifest pipelines;
+  pipelines.AddStage(vs);
+  pipelines.AddStage(ps);
+  pipelines.AddPipeline(Pipeline(vs, &ps, 1));
+  PipelineListResolver resolver(
+      PipelineList::FromManifests("PPSA00001", nullptr, nullptr, &pipelines));
+  Check(resolver.OnCode(*vs.code).Empty(), "one stage of two is not enough");
+  const auto resolved = resolver.OnCode(binary);
+  Check(resolved.pipelines.size() == 1 &&
+            *resolved.pipelines[0].pixel_stage->code == *program,
+        "a created binary resolves the stage that names its program words");
+
+  const auto path = TempPath("program.v5.created");
+  ShaderCodeStore store(path);
+  Check(store.Add(1, binary), "the binary is added");
+  const auto found = store.Find(ShaderCodeId::Of(*program));
+  Check(found != nullptr && *found == *program &&
+            *store.Find(ShaderCodeId::Of(binary)) == binary &&
+            store.Size() == 1,
+        "the store finds a binary by its program words too");
+  ShaderCodeStore again(path);
+  Check(again.Find(ShaderCodeId::Of(*program)) != nullptr,
+        "a loaded store finds the program words");
+}
+
 int main() {
   TestStageKeys();
   TestManifestRoundTrip();
@@ -1174,6 +1224,7 @@ int main() {
   TestListMerge();
   TestMergeTool();
   TestResolver();
+  TestProgramWords();
   TestAttempts();
   std::printf("PipelineListTests: all tests passed\n");
   return 0;

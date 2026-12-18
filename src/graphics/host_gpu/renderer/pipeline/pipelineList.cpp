@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
 
+#include "graphics/shader/shaderProgramSize.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -558,11 +560,20 @@ PipelineListResolver::Resolved PipelineListResolver::Resolve(const Lookup& looku
 }
 
 PipelineListResolver::Resolved PipelineListResolver::OnCode(std::span<const uint32_t> code) {
-	const auto      id = ShaderCodeId::Of(code);
+	const auto      id      = ShaderCodeId::Of(code);
+	const auto      program = ShaderProgramWords(code);
 	std::lock_guard lock(m_mutex);
 	Resolved        out;
 	if (m_waiting.contains(id)) {
 		Supply(id, std::make_shared<const std::vector<uint32_t>>(code.begin(), code.end()), out);
+	}
+	// Graphics stages name the program words of a binary, compute programs the whole binary.
+	if (program.size() != code.size()) {
+		if (const auto program_id = ShaderCodeId::Of(program); m_waiting.contains(program_id)) {
+			Supply(program_id,
+			       std::make_shared<const std::vector<uint32_t>>(program.begin(), program.end()),
+			       out);
+		}
 	}
 	return out;
 }
