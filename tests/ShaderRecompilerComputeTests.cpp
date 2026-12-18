@@ -2946,6 +2946,18 @@ public:
   [[nodiscard]] bool RasterizationSupported() const {
     return m_rasterization_supported;
   }
+  // Byte-granular per-pipeline robustBufferAccess2 (the cases of
+  // RobustBufferProfile; the emulator checks bounds in shaders without it).
+  [[nodiscard]] bool RobustBufferAccessSupported() const {
+    return m_robust_buffer_access;
+  }
+  // The layout of a depth attachment a draw also samples: a feedback loop where
+  // the device has VK_EXT_attachment_feedback_loop_layout, else general, as in
+  // the emulator.
+  [[nodiscard]] vk::ImageLayout DepthFeedbackLayout() const {
+    return m_feedback_loops ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+                            : vk::ImageLayout::eGeneral;
+  }
   void SkipRasterizationCases(u32 count) { m_skipped_cases += count; }
   bool m_native_indirect_draws = false;
   bool m_sparse_residency = false;
@@ -30532,7 +30544,7 @@ public:
           name, "disjoint depth sampling during depth writes",
           !disjoint_feedback &&
               disjoint_rendering.depth_stencil_attachment.image_layout ==
-                  vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT &&
+                  DepthFeedbackLayout() &&
               disjoint_binding.images[0].layout ==
                   disjoint_rendering.depth_stencil_attachment.image_layout &&
               disjoint_image.backing.state.layout ==
@@ -30579,7 +30591,7 @@ public:
           overlapping_view != nullptr &&
               depth_views_feedback == vk::ImageAspectFlagBits::eDepth &&
               depth_views_rendering.depth_stencil_attachment.image_layout ==
-                  vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT &&
+                  DepthFeedbackLayout() &&
               MakeImageInfo(depth_views_binding.images[0]).imageLayout ==
                   depth_views_rendering.depth_stencil_attachment.image_layout &&
               MakeImageInfo(depth_views_binding.images[1]).imageLayout ==
@@ -31116,7 +31128,7 @@ public:
         const auto &vertex_depth = bounds_bindings.vertex[0].images[0];
         const auto &pixel_depth = bounds_bindings.pixel.images[0];
         const auto expected_layout =
-            pass == 0 ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+            pass == 0 ? DepthFeedbackLayout()
                       : vk::ImageLayout::eDepthReadOnlyOptimal;
         Require(
             name, "deferred clear with sampled depth bounds",
@@ -31599,7 +31611,7 @@ public:
             executor, scheduler.Current(), shared_bindings.vertex[0],
             shared_bindings.pixel));
         const auto expected_layout =
-            stencil_write ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+            stencil_write ? DepthFeedbackLayout()
                           : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
         const auto expected_access =
             vk::AccessFlagBits2::eShaderRead |
@@ -33815,7 +33827,7 @@ public:
           executor, command, &color, 1, depth, stages, &feedback_aspects);
       const bool feedback_enabled =
           rendering.depth_stencil_attachment.image_layout ==
-          vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT;
+          DepthFeedbackLayout();
       Require(name, "per-draw depth feedback",
               feedback_enabled ==
                       (depth_feedback && depth.depth_write_enable) &&
@@ -38118,6 +38130,8 @@ public:
 
 private:
   bool m_rasterization_supported = true;
+  bool m_feedback_loops = true;
+  bool m_robust_buffer_access = true;
   // Guest occlusion queries count host samples (--occlusion-queries).
   bool m_occlusion_queries = false;
   bool m_pipeline_cache_control = false;
@@ -38159,8 +38173,7 @@ private:
     m_runtime_context.calibrated_timestamps_enabled = m_calibrated_timestamps;
     m_runtime_context.pipeline_creation_cache_control_enabled =
         m_pipeline_cache_control;
-    m_runtime_context.attachment_feedback_loop_enabled =
-        m_rasterization_supported;
+    m_runtime_context.attachment_feedback_loop_enabled = m_feedback_loops;
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.sparse_buffer_residency_enabled = m_sparse_residency;
@@ -38383,12 +38396,14 @@ private:
     Require("VulkanHarness", "dispatch",
             available_robustness2.nullDescriptor == true,
             "null descriptors are not supported");
-    Require("VulkanHarness", "dispatch",
-            available_robustness2.robustBufferAccess2 == true &&
-                available_pipeline_robustness.pipelineRobustness == true &&
-                robustness2_properties.robustStorageBufferAccessSizeAlignment ==
-                    1u,
-            "byte-granular per-pipeline robustBufferAccess2 is not supported");
+    m_robust_buffer_access =
+        available_robustness2.robustBufferAccess2 == true &&
+        available_pipeline_robustness.pipelineRobustness == true &&
+        robustness2_properties.robustStorageBufferAccessSizeAlignment == 1u;
+    if (!m_robust_buffer_access) {
+      std::printf("[host]    RobustBufferAccess2       unavailable, robust "
+                  "buffer cases will be skipped\n");
+    }
     Require("VulkanHarness", "dispatch",
             available_features.shaderStorageImageWriteWithoutFormat == true,
             "shaderStorageImageWriteWithoutFormat is not supported");
@@ -38450,18 +38465,25 @@ private:
             available_acceleration_structure.accelerationStructure == true &&
                 available_ray_query.rayQuery == true,
             "acceleration structures and ray queries are not supported");
-    m_rasterization_supported =
-        available_features.fillModeNonSolid &&
-        available_features.tessellationShader &&
-        available_features.drawIndirectFirstInstance &&
-        available_features.multiDrawIndirect &&
-        available_features.depthBounds &&
-        available_features.fragmentStoresAndAtomics &&
-        available_depth_clip.depthClipEnable &&
-        available_clip_control.depthClipControl &&
+    m_rasterization_supported = available_features.fillModeNonSolid &&
+                                available_features.tessellationShader &&
+                                available_features.drawIndirectFirstInstance &&
+                                available_features.multiDrawIndirect &&
+                                available_features.depthBounds &&
+                                available_features.fragmentStoresAndAtomics &&
+                                available_depth_clip.depthClipEnable &&
+                                available_clip_control.depthClipControl &&
+                                available_provoking_vertex.provokingVertexLast;
+    // Without feedback loops a draw that samples its depth attachment binds it
+    // in the general layout, as the emulator does.
+    m_feedback_loops =
+        m_rasterization_supported &&
         available_feedback_layout.attachmentFeedbackLoopLayout &&
-        available_feedback_dynamic.attachmentFeedbackLoopDynamicState &&
-        available_provoking_vertex.provokingVertexLast;
+        available_feedback_dynamic.attachmentFeedbackLoopDynamicState;
+    if (m_rasterization_supported && !m_feedback_loops) {
+      std::printf("[host]    AttachmentFeedbackLoop    unavailable, depth "
+                  "feedback draws use the general layout\n");
+    }
     if (!m_rasterization_supported) {
       std::printf("[host]    ProductionRasterization   unavailable, "
                   "rasterization cases "
@@ -38526,11 +38548,15 @@ private:
       depth_clip.depthClipEnable = true;
       clip_control.pNext = &depth_clip;
       clip_control.depthClipControl = true;
-      feedback_layout.pNext = &clip_control;
-      feedback_layout.attachmentFeedbackLoopLayout = true;
-      feedback_dynamic.pNext = &feedback_layout;
-      feedback_dynamic.attachmentFeedbackLoopDynamicState = true;
-      provoking_vertex.pNext = &feedback_dynamic;
+      if (m_feedback_loops) {
+        feedback_layout.pNext = &clip_control;
+        feedback_layout.attachmentFeedbackLoopLayout = true;
+        feedback_dynamic.pNext = &feedback_layout;
+        feedback_dynamic.attachmentFeedbackLoopDynamicState = true;
+        provoking_vertex.pNext = &feedback_dynamic;
+      } else {
+        provoking_vertex.pNext = &clip_control;
+      }
       provoking_vertex.provokingVertexLast =
           available_provoking_vertex.provokingVertexLast;
     }
@@ -38546,7 +38572,8 @@ private:
     shader_clock.pNext = &min_lod;
     maintenance8.pNext = &shader_clock;
     vk::PhysicalDevicePipelineRobustnessFeaturesEXT pipeline_robustness{};
-    pipeline_robustness.pipelineRobustness = true;
+    pipeline_robustness.pipelineRobustness =
+        available_pipeline_robustness.pipelineRobustness;
     pipeline_robustness.pNext = &maintenance8;
     vk::PhysicalDeviceRobustness2FeaturesEXT robustness2{};
     robustness2.nullDescriptor = true;
@@ -39044,6 +39071,11 @@ void CompareGraphicsWords(const GraphicsCase &test,
 }
 
 void RunCase(VulkanHarness *vulkan, const TestCase &test) {
+  if (vulkan != nullptr && test.profile->robust_buffer_access &&
+      !test.compile_only && !vulkan->RobustBufferAccessSupported()) {
+    std::printf("[compute] %-32s unavailable, skipped\n", test.name);
+    return;
+  }
   auto compiled =
       CompileCase(test, vulkan != nullptr ? vulkan->SubgroupSize() : 64u);
   if (test.image_descriptor_swizzle != DstSel(4, 5, 6, 7) &&
