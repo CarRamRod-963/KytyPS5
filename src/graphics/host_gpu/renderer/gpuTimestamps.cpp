@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/commandLog.h"
+#include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
@@ -390,6 +391,10 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			}
 			// Every scheduler's upload scatters since the last line, and the largest one.
 			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());
+			// --log-pipeline-executables: the lane widths the driver gave the guest stages.
+			if (DeviceDiagnostics::Lanes().Distinct() != 0u) {
+				line += DeviceDiagnostics::FormatLaneCounts(DeviceDiagnostics::Lanes().Snapshot());
+			}
 		}
 		LOGF("%s\n", line.c_str());
 		m_log_window = {};

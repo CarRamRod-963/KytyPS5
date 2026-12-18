@@ -153,6 +153,8 @@ static void PrintUsage() {
 	    "  --no-in-place-readbacks              Same as --in-place-readbacks Off.\n");
 	::printf("  --no-shader-simplification           Give the GPU driver shaders without the\n"
 	         "                                       driver simplification pass. Default: off.\n");
+	::printf("  --log-pipeline-executables           Log the lane width the GPU driver runs each\n"
+	         "                                       shader stage with. Default: off.\n");
 	::printf("  --native-rt                         Use native RT on the GPU.\n");
 	::printf("  --lod-stats                          Report bound textures in mip statistics.\n");
 	::printf("  --shader-log-direction <value>       Silent, Console, or File.\n");
@@ -387,6 +389,7 @@ static constexpr Flag FLAGS[] = {
     {"--relaxed-shader-float", &ConfigOptions::relaxed_shader_float},
     {"--emulate-wave64", &ConfigOptions::emulate_wave64},
     {"--no-shader-simplification", &ConfigOptions::no_shader_simplification},
+    {"--log-pipeline-executables", &ConfigOptions::log_pipeline_executables},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},

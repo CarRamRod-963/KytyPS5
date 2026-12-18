@@ -1,9 +1,11 @@
+#include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/subgroupPlan.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <string>
 
 namespace {
 
@@ -179,6 +181,122 @@ void TestMaximalReconvergence() {
         "the auto decision on an LLPC driver has no reason");
 }
 
+namespace Diagnostics = Libs::Graphics::DeviceDiagnostics;
+
+bool Contains(const std::string &text, const char *part) {
+  return text.find(part) != std::string::npos;
+}
+
+// The startup line names the stages a pipeline can require a lane width for.
+void TestRequiredSizeStages() {
+  Check(Diagnostics::StageList(0) == "none", "empty stage list");
+  Check(Diagnostics::StageList(0xf0) == "PS CS TS MS", "AMD stage list");
+  // RX 9070 XT: requiredSubgroupSizeStages 0xf0.
+  const auto amd =
+      Diagnostics::RequiredSizeStages(0xf0, true, Diagnostics::StageCompute);
+  Check(amd == "PS CS TS MS, not VS HS DS GS; required for CS", "AMD line");
+  // Without subgroupSizeControl no stage can require a width.
+  const auto none = Diagnostics::RequiredSizeStages(0xff, false, 0);
+  Check(none == "none, not VS HS DS GS PS CS TS MS; required for none",
+        "no size control line");
+  Check(Diagnostics::RequiredSizeStages(0xff, true, 0) ==
+            "VS HS DS GS PS CS TS MS; required for none",
+        "every stage line");
+}
+
+// A stage whose translation assumed a width is judged by it.
+void TestLaneJudgement() {
+  Diagnostics::StageLanes mesh{.stage = Diagnostics::StageMesh,
+                               .shader_hash = 0x1234,
+                               .guest_wave = 64,
+                               .translated_for = 64,
+                               .host_lanes = 32};
+  Check(Diagnostics::Judge(mesh) == Diagnostics::LaneMatch::Differs,
+        "64-lane mesh run at 32 differs");
+  mesh.host_lanes = 64;
+  Check(Diagnostics::Judge(mesh) == Diagnostics::LaneMatch::Matches,
+        "64-lane mesh run at 64 matches");
+  Diagnostics::StageLanes pixel{.stage = Diagnostics::StageFragment,
+                                .shader_hash = 0x99,
+                                .guest_wave = 64,
+                                .host_lanes = 32};
+  Check(Diagnostics::Judge(pixel) == Diagnostics::LaneMatch::NotAssumed,
+        "pixel stage assumes no width");
+  mesh.host_lanes = 32;
+  const auto line = Diagnostics::FormatLanes(mesh, "optimized");
+  Check(line == "Pipeline lanes: MS 0000000000001234 wave64 translated for 64 "
+                "lanes, driver runs 32 (no size required, optimized) DIFFERS",
+        "mesh lane line");
+  Diagnostics::StageLanes compute{.stage = Diagnostics::StageCompute,
+                                  .shader_hash = 0xabcdef,
+                                  .guest_wave = 64,
+                                  .translated_for = 32,
+                                  .host_lanes = 32,
+                                  .required = 32};
+  Check(Diagnostics::FormatLanes(compute, "unoptimized") ==
+            "Pipeline lanes: CS 0000000000abcdef wave64 translated for 32 "
+            "lanes, driver runs 32 (32 required, unoptimized)",
+        "compute lane line");
+  Check(Contains(Diagnostics::FormatLanes(pixel, "optimized"),
+                 "translated for any lane width, driver runs 32"),
+        "pixel lane line");
+}
+
+// Each distinct case gets one line up to the limit; every case is counted.
+void TestLaneReport() {
+  Diagnostics::LaneReport report;
+  Diagnostics::StageLanes mesh{.stage = Diagnostics::StageMesh,
+                               .shader_hash = 1,
+                               .guest_wave = 64,
+                               .translated_for = 64,
+                               .host_lanes = 32};
+  Check(report.Record(mesh, "optimized").has_value(), "first case logged");
+  Check(!report.Record(mesh, "optimized-cached").has_value(),
+        "repeated case not logged");
+  Check(report.Distinct() == 1, "one distinct case");
+  // The same shader at another width is another case.
+  mesh.host_lanes = 64;
+  Check(report.Record(mesh, "optimized").has_value(), "other width logged");
+  const Diagnostics::StageLanes pixel{.stage = Diagnostics::StageFragment,
+                                      .shader_hash = 2,
+                                      .guest_wave = 32,
+                                      .host_lanes = 32};
+  Check(report.Record(pixel, "optimized").has_value(), "pixel case logged");
+  auto counts = report.Snapshot();
+  Check(counts.distinct == 3 && counts.differs == 1, "counts");
+  // MS is StageNames index 7, PS index 4.
+  Check(counts.wave64[7][0] == 1 && counts.wave64[7][1] == 1, "mesh counts");
+  Check(counts.wave32[4][0] == 1, "pixel counts");
+  const auto text = Diagnostics::FormatLaneCounts(counts);
+  Check(text == ", pipeline lanes: wave64 MS 1 at 32 lanes, 1 at 64; wave32 "
+                "PS 1 at 32 lanes, 0 at 64; 1 differ from their translation",
+        "count text");
+  Check(Diagnostics::FormatLaneCounts({}).empty(), "no counts, no text");
+
+  Diagnostics::LaneReport capped;
+  uint32_t lines = 0;
+  bool closing = false;
+  for (uint64_t hash = 0; hash < Diagnostics::LaneReport::LineLimit + 10;
+       hash++) {
+    const Diagnostics::StageLanes stage{.stage = Diagnostics::StageCompute,
+                                        .shader_hash = hash,
+                                        .guest_wave = 64,
+                                        .translated_for = 64,
+                                        .host_lanes = 64};
+    if (auto line = capped.Record(stage, "optimized")) {
+      if (Contains(*line, "more cases")) {
+        closing = true;
+      } else {
+        lines++;
+      }
+    }
+  }
+  Check(lines == Diagnostics::LaneReport::LineLimit, "line limit");
+  Check(closing, "closing line");
+  Check(capped.Distinct() == Diagnostics::LaneReport::LineLimit + 10,
+        "cases past the limit counted");
+}
+
 } // namespace
 
 int main() {
@@ -187,6 +305,9 @@ int main() {
   TestUncontrolledWave64Device();
   TestNarrowDevice();
   TestMaximalReconvergence();
+  TestRequiredSizeStages();
+  TestLaneJudgement();
+  TestLaneReport();
   std::printf("SubgroupPlanTests: ok\n");
   return 0;
 }

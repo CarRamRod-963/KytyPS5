@@ -57,6 +57,9 @@ struct GraphicContext {
 	// sparseBinding and sparseResidencyBuffer on the queue, with non-resident pages reading as
 	// zeros (residencyNonResidentStrict): SparseBuffer.
 	bool                               sparse_buffer_residency_enabled       = false;
+	// VK_KHR_pipeline_executable_properties (--log-pipeline-executables): built pipelines report
+	// the lane width the driver gave each guest stage (DeviceDiagnostics::LaneReport).
+	bool                               pipeline_executable_info_enabled      = false;
 	bool                               ray_query_enabled                     = false;
 	bool                               r8_srgb_views                         = false;
 	bool                               r8g8_srgb_views                       = false;
