@@ -11,8 +11,9 @@
 #include <string>
 #include <unordered_set>
 
-// What a release log cannot otherwise tell about how a GPU runs the translated shaders: the lane
-// width (subgroup size) the driver picked for each guest stage. A GPU we do not have (AMD's LLPC
+// What a release log cannot otherwise tell about how a GPU runs the translated shaders and which
+// texture format uses it refuses: the lane width (subgroup size) the driver picked for each guest
+// stage, and each refused format use with the fallback taken. A GPU we do not have (AMD's LLPC
 // picks 32 or 64 lanes per shader on its own) is only understood through these lines. Each
 // distinct case is logged once, up to a fixed number of lines; the counts go into the periodic GPU
 // timing line. Without Vulkan.
@@ -241,9 +242,118 @@ private:
 	return text;
 }
 
+// A texture format use the device refuses and the emulator wanted.
+enum class FormatUse : uint8_t {
+	Storage,         // An image created without storage use (shader writes through it are lost).
+	Sampled,         // An image created without sampled use.
+	ColorAttachment, // An image created without color attachment use.
+	StorageView,     // A storage view of an image created without storage use.
+	StorageFormat,   // A storage view in a format without storage support.
+	Count,
+};
+
+[[nodiscard]] constexpr const char* FormatUseName(FormatUse use) noexcept {
+	switch (use) {
+		case FormatUse::Storage: return "storage images";
+		case FormatUse::Sampled: return "sampled images";
+		case FormatUse::ColorAttachment: return "color attachments";
+		case FormatUse::StorageView: return "storage views of an image without storage use";
+		case FormatUse::StorageFormat: return "storage views";
+		default: return "?";
+	}
+}
+
+[[nodiscard]] constexpr bool IsViewUse(FormatUse use) noexcept {
+	return use == FormatUse::StorageView || use == FormatUse::StorageFormat;
+}
+
+// "Format refused: Bc5UnormBlock for storage images (2D); fallback: created without storage use,
+// guest shader writes to it are lost".
+[[nodiscard]] inline std::string FormatRefusal(const char* format_name, FormatUse use,
+                                               const char* detail, const char* fallback) {
+	std::string text = "Format refused: ";
+	text += format_name;
+	text += " for ";
+	text += FormatUseName(use);
+	if (detail != nullptr && detail[0] != '\0') {
+		text += " (";
+		text += detail;
+		text += ")";
+	}
+	text += "; fallback: ";
+	text += fallback;
+	return text;
+}
+
+// Distinct refused (format, use, detail) cases: the first LineLimit get a line; every affected
+// image or view is counted.
+class FormatRefusals {
+public:
+	static constexpr uint32_t LineLimit = 64;
+
+	struct Counts {
+		uint64_t images   = 0;
+		uint64_t views    = 0;
+		uint32_t distinct = 0;
+	};
+
+	// Counts one affected image or view and returns the line of a new case under the limit
+	// (one closing line when the limit is reached).
+	[[nodiscard]] std::optional<std::string> Record(uint32_t format, const char* format_name,
+	                                                FormatUse use, uint32_t detail_key,
+	                                                const char* detail, const char* fallback) {
+		(IsViewUse(use) ? m_views : m_images).fetch_add(1, std::memory_order_relaxed);
+		const uint64_t key =
+		    Mix(Mix(0, format), (uint64_t {static_cast<uint8_t>(use)} << 32u) | detail_key);
+		std::scoped_lock lock(m_mutex);
+		if (!m_seen.insert(key).second) {
+			return std::nullopt;
+		}
+		const auto index = static_cast<uint32_t>(m_seen.size() - 1);
+		m_distinct.store(index + 1, std::memory_order_relaxed);
+		if (index < LineLimit) {
+			return FormatRefusal(format_name, use, detail, fallback);
+		}
+		if (index == LineLimit) {
+			return std::string("Format refused: more cases are counted, not listed");
+		}
+		return std::nullopt;
+	}
+
+	// Lock-free.
+	[[nodiscard]] Counts Totals() const noexcept {
+		return {m_images.load(std::memory_order_relaxed), m_views.load(std::memory_order_relaxed),
+		        m_distinct.load(std::memory_order_relaxed)};
+	}
+
+private:
+	std::mutex                   m_mutex;
+	std::unordered_set<uint64_t> m_seen;
+	std::atomic<uint64_t>        m_images {0};
+	std::atomic<uint64_t>        m_views {0};
+	std::atomic<uint32_t>        m_distinct {0};
+};
+
+// ", formats refused for a wanted use: 12 images, 3 views (2 cases)"; empty without any.
+[[nodiscard]] inline std::string FormatRefusalCounts(const FormatRefusals::Counts& counts) {
+	if (counts.distinct == 0u) {
+		return {};
+	}
+	char text[160];
+	std::snprintf(text, sizeof(text),
+	              ", formats refused for a wanted use: %" PRIu64 " images, %" PRIu64
+	              " views (%u cases)",
+	              counts.images, counts.views, counts.distinct);
+	return text;
+}
+
 // The process-wide reports.
 [[nodiscard]] inline LaneReport& Lanes() {
 	static LaneReport report;
+	return report;
+}
+[[nodiscard]] inline FormatRefusals& Formats() {
+	static FormatRefusals report;
 	return report;
 }
 

@@ -675,6 +675,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.r4g4b4a4_render_targets =
 	    (graphics.GetFormatProperties(vk::Format::eR4G4B4A4UnormPack16).optimalTilingFeatures &
 	     blended_target) == blended_target;
+	// Formats the renderer replaces when the device lacks them; refused uses of others are
+	// logged as images and views need them (DeviceDiagnostics::FormatRefusals).
+	LOGF("Vulkan format support: 4_4_4_4 render targets %s, R8 sRGB views %s, R8G8 sRGB views %s\n",
+	     graphics.r4g4b4a4_render_targets ? "native" : "as 5_5_5_1",
+	     graphics.r8_srgb_views ? "native" : "unsupported",
+	     graphics.r8g8_srgb_views ? "native" : "unsupported");
 	// The device clock ticks at timestampPeriod nanoseconds.
 	if (shader_clock.shaderDeviceClock) {
 		graphics.device_clock_period_ps = static_cast<uint32_t>(
