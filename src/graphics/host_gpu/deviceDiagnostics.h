@@ -347,6 +347,77 @@ private:
 	return text;
 }
 
+// Draws that sample the depth image they render to while the device has no attachment feedback
+// loops (VK_EXT_attachment_feedback_loop_layout): the image is bound in the general layout, where
+// reading what the same draw writes is undefined.
+class DepthFeedback {
+public:
+	static constexpr uint32_t LineLimit = 32;
+
+	// Counts one draw; the line of a new case (pixel shader and aspects) under the limit. A draw
+	// of the last case seen takes no lock.
+	[[nodiscard]] std::optional<std::string> Record(uint64_t shader_hash, bool depth,
+	                                                bool stencil) {
+		m_draws.fetch_add(1, std::memory_order_relaxed);
+		const uint64_t key = Mix(shader_hash, (depth ? 1u : 0u) | (stencil ? 2u : 0u));
+		if (m_last.load(std::memory_order_relaxed) == key) {
+			return std::nullopt;
+		}
+		m_last.store(key, std::memory_order_relaxed);
+		std::scoped_lock lock(m_mutex);
+		if (!m_seen.insert(key).second) {
+			return std::nullopt;
+		}
+		const auto index = static_cast<uint32_t>(m_seen.size() - 1);
+		m_distinct.store(index + 1, std::memory_order_relaxed);
+		if (index < LineLimit) {
+			return FormatDepthFeedback(shader_hash, depth, stencil);
+		}
+		if (index == LineLimit) {
+			return std::string("Depth feedback without host support: more shaders are counted, "
+			                   "not listed");
+		}
+		return std::nullopt;
+	}
+
+	[[nodiscard]] static std::string FormatDepthFeedback(uint64_t shader_hash, bool depth,
+	                                                     bool stencil) {
+		const char* aspects = depth && stencil ? "depth and stencil" : depth ? "depth" : "stencil";
+		char        text[224];
+		std::snprintf(text, sizeof(text),
+		              "Depth feedback without host support: shader %016" PRIx64
+		              " samples the %s its draw renders to; bound in the general layout",
+		              shader_hash, aspects);
+		return text;
+	}
+
+	[[nodiscard]] uint64_t Draws() const noexcept {
+		return m_draws.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] uint32_t Distinct() const noexcept {
+		return m_distinct.load(std::memory_order_relaxed);
+	}
+
+private:
+	std::mutex                   m_mutex;
+	std::unordered_set<uint64_t> m_seen;
+	std::atomic<uint64_t>        m_last {~uint64_t {0}};
+	std::atomic<uint64_t>        m_draws {0};
+	std::atomic<uint32_t>        m_distinct {0};
+};
+
+// ", depth feedback draws without host support 120 (3 cases)"; empty without any.
+[[nodiscard]] inline std::string FormatDepthFeedbackCounts(uint64_t draws, uint32_t distinct) {
+	if (draws == 0u) {
+		return {};
+	}
+	char text[96];
+	std::snprintf(text, sizeof(text),
+	              ", depth feedback draws without host support %" PRIu64 " (%u cases)", draws,
+	              distinct);
+	return text;
+}
+
 // The process-wide reports.
 [[nodiscard]] inline LaneReport& Lanes() {
 	static LaneReport report;
@@ -354,6 +425,10 @@ private:
 }
 [[nodiscard]] inline FormatRefusals& Formats() {
 	static FormatRefusals report;
+	return report;
+}
+[[nodiscard]] inline DepthFeedback& DepthFeedbackDraws() {
+	static DepthFeedback report;
 	return report;
 }
 
