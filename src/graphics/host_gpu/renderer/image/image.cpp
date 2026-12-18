@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -53,8 +54,25 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	return static_cast<bool>(properties.optimalTilingFeatures & feature);
 }
 
+// Counts an image created without a use the device refuses for its format, and logs the first
+// image of each case (DeviceDiagnostics::FormatRefusals).
+void NoteRefusedFormat(vk::Format format, DeviceDiagnostics::FormatUse use, uint32_t detail_key,
+                       const char* detail, const char* fallback, bool console = false) {
+	if (auto line = DeviceDiagnostics::Formats().Record(static_cast<uint32_t>(format),
+	                                                    vk::to_string(format).c_str(), use,
+	                                                    detail_key, detail, fallback)) {
+		*line += "\n";
+		if (console) {
+			Log::WriteToConsoleAndLog(*line);
+		} else {
+			LOGF("%s", line->c_str());
+		}
+	}
+}
+
 [[nodiscard]] vk::ImageUsageFlags ImageUsageFlags(GraphicContext& graphics, const ImageInfo& info) {
 	auto usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+	const bool volume = info.IsVolume();
 	if (info.IsBlock()) {
 		usage |= vk::ImageUsageFlagBits::eSampled;
 		if (graphics.supports_block_texel_view) {
@@ -65,13 +83,12 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 			                                      nullptr) == vk::Result::eSuccess) {
 				usage = storage;
 			} else {
-				static std::atomic_flag warned = ATOMIC_FLAG_INIT;
-				if (!warned.test_and_set(std::memory_order_relaxed)) {
-					Log::WriteToConsoleAndLog(fmt::format(
-					    "Warning: format {} does not support storage access; block-compressed "
-					    "textures written by the guest will not render.\n",
-					    vk::to_string(info.pixel_format)));
-				}
+				NoteRefusedFormat(
+				    info.pixel_format, DeviceDiagnostics::FormatUse::Storage, volume ? 3u : 2u,
+				    volume ? "block-compressed 3D" : "block-compressed 2D",
+				    "created without storage use; block-compressed textures written by "
+				    "the guest will not render",
+				    true);
 			}
 		}
 		return usage;
@@ -79,6 +96,9 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	const auto properties = graphics.GetFormatProperties(info.pixel_format);
 	if (HasFormatFeature(properties, vk::FormatFeatureFlagBits::eSampledImage)) {
 		usage |= vk::ImageUsageFlagBits::eSampled;
+	} else {
+		NoteRefusedFormat(info.pixel_format, DeviceDiagnostics::FormatUse::Sampled, 0, "",
+		                  "created without sampled use; texture bindings of it cannot be made");
 	}
 	if (info.IsDepth()) {
 		usage |= vk::ImageUsageFlagBits::eDepthStencilAttachment;
@@ -89,10 +109,18 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	}
 	if (HasFormatFeature(properties, vk::FormatFeatureFlagBits::eColorAttachment)) {
 		usage |= vk::ImageUsageFlagBits::eColorAttachment;
+	} else {
+		NoteRefusedFormat(info.pixel_format, DeviceDiagnostics::FormatUse::ColorAttachment, 0, "",
+		                  "created without color attachment use");
 	}
 	if (graphics.GetPhysicalDeviceProperties().limits.storageImageSampleCounts &
 	    static_cast<vk::SampleCountFlagBits>(info.samples)) {
 		usage |= vk::ImageUsageFlagBits::eStorage;
+	} else {
+		const auto samples = fmt::format("{} samples", info.samples);
+		NoteRefusedFormat(info.pixel_format, DeviceDiagnostics::FormatUse::Storage, info.samples,
+		                  samples.c_str(),
+		                  "created without storage use; shader writes to it are lost");
 	}
 	return usage;
 }

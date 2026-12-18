@@ -391,6 +391,8 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			}
 			// Every scheduler's upload scatters since the last line, and the largest one.
 			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());
+			// Images and views created without a use the device refuses for their format.
+			line += DeviceDiagnostics::FormatRefusalCounts(DeviceDiagnostics::Formats().Totals());
 			// --log-pipeline-executables: the lane widths the driver gave the guest stages.
 			if (DeviceDiagnostics::Lanes().Distinct() != 0u) {
 				line += DeviceDiagnostics::FormatLaneCounts(DeviceDiagnostics::Lanes().Snapshot());

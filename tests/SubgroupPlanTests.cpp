@@ -297,6 +297,58 @@ void TestLaneReport() {
         "cases past the limit counted");
 }
 
+// Refused format uses: one line per case up to the limit, every image or view
+// counted.
+void TestFormatRefusals() {
+  using Diagnostics::FormatUse;
+  Check(Diagnostics::FormatRefusal("Bc5UnormBlock", FormatUse::Storage,
+                                   "block-compressed 2D",
+                                   "created without storage use") ==
+            "Format refused: Bc5UnormBlock for storage images "
+            "(block-compressed 2D); fallback: created without storage use",
+        "refusal line");
+  Check(Diagnostics::FormatRefusal("R8Srgb", FormatUse::ColorAttachment, "",
+                                   "none") ==
+            "Format refused: R8Srgb for color attachments; fallback: none",
+        "refusal line without detail");
+  Diagnostics::FormatRefusals report;
+  Check(Diagnostics::FormatRefusalCounts(report.Totals()).empty(),
+        "no refusals, no text");
+  Check(report.Record(146, "Bc5UnormBlock", FormatUse::Storage, 2, "2D", "x")
+            .has_value(),
+        "first image logged");
+  Check(!report.Record(146, "Bc5UnormBlock", FormatUse::Storage, 2, "2D", "x")
+             .has_value(),
+        "second image not logged");
+  // Another detail (3D) or another use is another case.
+  Check(report.Record(146, "Bc5UnormBlock", FormatUse::Storage, 3, "3D", "x")
+            .has_value(),
+        "3D case logged");
+  Check(report
+            .Record(109, "R32G32B32A32Uint", FormatUse::StorageView, 146,
+                    "Bc5UnormBlock", "x")
+            .has_value(),
+        "view case logged");
+  const auto totals = report.Totals();
+  Check(totals.images == 3 && totals.views == 1 && totals.distinct == 3,
+        "refusal totals");
+  Check(Diagnostics::FormatRefusalCounts(totals) ==
+            ", formats refused for a wanted use: 3 images, 1 views (3 cases)",
+        "refusal count text");
+  Diagnostics::FormatRefusals capped;
+  uint32_t lines = 0;
+  for (uint32_t format = 0; format < Diagnostics::FormatRefusals::LineLimit + 5;
+       format++) {
+    if (auto line =
+            capped.Record(format, "F", FormatUse::Sampled, 0, "", "x")) {
+      lines += Contains(*line, "more cases") ? 0u : 1u;
+    }
+  }
+  Check(lines == Diagnostics::FormatRefusals::LineLimit, "refusal line limit");
+  Check(capped.Totals().distinct == Diagnostics::FormatRefusals::LineLimit + 5,
+        "refusals past the limit counted");
+}
+
 } // namespace
 
 int main() {
@@ -308,6 +360,7 @@ int main() {
   TestRequiredSizeStages();
   TestLaneJudgement();
   TestLaneReport();
+  TestFormatRefusals();
   std::printf("SubgroupPlanTests: ok\n");
   return 0;
 }

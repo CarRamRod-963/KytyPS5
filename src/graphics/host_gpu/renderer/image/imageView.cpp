@@ -1,8 +1,13 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
+#include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+
+#include <optional>
+#include <string>
 
 namespace Libs::Graphics {
 
@@ -309,6 +314,29 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		return FindBlockLayerCopyView(normalized);
 	}
 
+	if (is_storage) {
+		// A storage view the image or the view format cannot take: what the driver does with it,
+		// and with the shader writes through it, is undefined. Counted and the first of each case
+		// logged (a GPU without storage support for a format would otherwise drop them silently).
+		const auto                 format_name = vk::to_string(normalized.format);
+		const auto                 image_name  = vk::to_string(image.format);
+		std::optional<std::string> line;
+		if (!(image.usage & vk::ImageUsageFlagBits::eStorage)) {
+			line = DeviceDiagnostics::Formats().Record(
+			    static_cast<uint32_t>(normalized.format), format_name.c_str(),
+			    DeviceDiagnostics::FormatUse::StorageView, static_cast<uint32_t>(image.format),
+			    image_name.c_str(), "view created anyway; writes through it are undefined");
+		} else if (!(m_graphics.GetFormatProperties(normalized.format).optimalTilingFeatures &
+		             vk::FormatFeatureFlagBits::eStorageImage)) {
+			line = DeviceDiagnostics::Formats().Record(
+			    static_cast<uint32_t>(normalized.format), format_name.c_str(),
+			    DeviceDiagnostics::FormatUse::StorageFormat, static_cast<uint32_t>(image.format),
+			    image_name.c_str(), "view created anyway; writes through it are undefined");
+		}
+		if (line) {
+			LOGF("%s\n", line->c_str());
+		}
+	}
 	vk::ImageViewUsageCreateInfo usage {};
 	usage.usage = is_storage ? vk::ImageUsageFlagBits::eStorage
 	                         : image.usage & ~vk::ImageUsageFlagBits::eStorage;
