@@ -119,6 +119,9 @@ struct ConfigOptions {
 	// A session whose driver cache lacks what the recorded manifests need (another emulator
 	// build or driver, no cache file) builds them in the background from the boot.
 	bool                   boot_precompile                 = true;
+	// A session builds the entries of the pipeline list shipped next to the emulator
+	// (pipeline-lists/<title>.kyplist) in the background.
+	bool shared_pipeline_list = true;
 	// The GPU command processor thread reserves a CPU core (Common::Thread::ReserveCore...).
 	bool                   gpu_core_reservation            = true;
 	// The GPU command processor thread runs above normal priority (--gpu-thread-priority).
@@ -246,6 +249,7 @@ bool     PrecompileOnlyEnabled();
 bool     RebuildPipelineCacheEnabled();
 bool     StalePipelineRebuildEnabled();
 bool     BootPrecompileEnabled();
+bool                  SharedPipelineListEnabled();
 bool     GpuCoreReservationEnabled();
 bool                  GpuThreadPriorityEnabled();
 bool                  PowerThrottlingOptOutEnabled();

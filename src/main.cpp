@@ -207,6 +207,10 @@ static void PrintUsage() {
 	         "                                       background when the driver cache lacks them\n"
 	         "                                       (after an emulator or driver update).\n");
 	::printf(
+	    "  --no-shared-pipeline-list            Do not build the pipelines of the list shipped\n"
+	    "                                       next to the emulator\n"
+	    "                                       (pipeline-lists/<title id>.kyplist).\n");
+	::printf(
 	    "  --no-gpu-core-reservation            Do not reserve a CPU core for the GPU command\n"
 	    "                                       processor thread.\n");
 	::printf("  --gpu-thread-priority                Run the GPU command processor thread above\n"
@@ -400,6 +404,7 @@ static constexpr Flag FLAGS[] = {
     {"--rebuild-pipeline-cache", &ConfigOptions::rebuild_pipeline_cache},
     {"--no-stale-pipeline-rebuild", &ConfigOptions::stale_pipeline_rebuild, false},
     {"--no-boot-precompile", &ConfigOptions::boot_precompile, false},
+    {"--no-shared-pipeline-list", &ConfigOptions::shared_pipeline_list, false},
     {"--no-gpu-core-reservation", &ConfigOptions::gpu_core_reservation, false},
     {"--gpu-thread-priority", &ConfigOptions::gpu_thread_priority},
     {"--no-gpu-thread-priority", &ConfigOptions::gpu_thread_priority, false},

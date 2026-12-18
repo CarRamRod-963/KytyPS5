@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/driverCacheCoverage.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheHistory.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCacheListed.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheRebuild.h"
 
 #include <cstdint>
@@ -217,6 +218,47 @@ void TestCoverage() {
 
 } // namespace
 
+void TestListed() {
+  namespace Listed = Libs::Graphics::DriverCacheListed;
+  const auto dir = TempDir();
+  const auto path = Listed::PathFor(dir, "PPSA00000");
+  Check(path.filename() == "PPSA00000.v1.listed", "the listed record's name");
+  const auto signature = Listed::Signature(DriverSignature, 0x1234);
+  Check(!Listed::Load(path, signature, 77).has_value(),
+        "no file: nothing listed");
+  Check(Listed::Store(path, signature, 77, {5, 3, 5, 9}),
+        "the listed record is written");
+  const auto keys = Listed::Load(path, signature, 77);
+  Check(keys.has_value() && *keys == std::vector<uint64_t>{3, 5, 9},
+        "the record holds each key once");
+  Check(!Listed::Load(path, signature, 78).has_value(),
+        "another emulator build has nothing listed");
+  Check(!Listed::Load(path, signature, 0).has_value() &&
+            !Listed::Store(path, signature, 0, {1}),
+        "an unknown build neither reads nor writes");
+  Check(!Listed::Load(path, Listed::Signature(DriverSignature, 0x9999), 77)
+             .has_value(),
+        "a rewritten cache file has nothing listed");
+  Check(Listed::Signature(DriverSignature, 0x1234) !=
+            Libs::Graphics::DriverCacheCoverage::Signature(DriverSignature,
+                                                           0x1234),
+        "the record cannot be read as a coverage record");
+  Check(Listed::Store(path, signature, 77, {}) &&
+            Listed::Load(path, signature, 77)->empty(),
+        "an empty record reads back empty");
+  // A record whose count does not match its size is damage.
+  {
+    std::vector<uint64_t> payload = {77, 3, 1};
+    Check(Libs::Graphics::DriverCacheFile::Store(
+              path, signature,
+              reinterpret_cast<const uint8_t *>(payload.data()),
+              payload.size() * sizeof(uint64_t)),
+          "a damaged record is written");
+    Check(!Listed::Load(path, signature, 77).has_value(),
+          "a damaged record lists nothing");
+  }
+}
+
 int main() {
   TestBuiltAndMissed();
   TestSnapshotIsSorted();
@@ -224,6 +266,7 @@ int main() {
   TestCacheFilePayloadHash();
   TestRebuildPolicy();
   TestCoverage();
+  TestListed();
   std::printf("DriverCacheHistoryTests: ok\n");
   return 0;
 }

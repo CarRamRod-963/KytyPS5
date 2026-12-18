@@ -1147,6 +1147,8 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --lazy-bda-sync)
 	add_test(NAME emulator_occlusion_queries_on
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --occlusion-queries)
+	add_test(NAME emulator_shared_pipeline_list_off
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-shared-pipeline-list)
 	add_test(NAME emulator_merge_pipeline_lists_usage
 	         COMMAND $<TARGET_FILE:kyty_emulator> --merge-pipeline-lists)
 	set_tests_properties(emulator_merge_pipeline_lists_usage PROPERTIES WILL_FAIL TRUE)
@@ -1550,6 +1552,15 @@ if(APPLE)
 endif()
 
 install(TARGETS kyty_emulator DESTINATION .)
+
+# Pipeline lists shipped with the build: every <title id>.kyplist in this folder goes to
+# pipeline-lists/ next to the emulator, where a session looks for its title's list
+# (PipelineCache::SharedPipelineListPath).
+set(KYTY_PIPELINE_LISTS_DIR "" CACHE PATH "Folder of <title id>.kyplist pipeline lists to install")
+if(KYTY_PIPELINE_LISTS_DIR AND NOT APPLE)
+	file(GLOB kyty_pipeline_lists "${KYTY_PIPELINE_LISTS_DIR}/*.kyplist")
+	install(FILES ${kyty_pipeline_lists} DESTINATION pipeline-lists)
+endif()
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
 

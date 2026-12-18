@@ -68,6 +68,12 @@ public:
 		m_open--;
 		m_counts.queued--;
 	}
+	// Queues more jobs into a run that may have completed (list entries whose shaders the guest
+	// created later); EndQueueing ends it again.
+	void Hold() {
+		std::lock_guard lock(m_mutex);
+		m_open++;
+	}
 	// Ends queueing. Returns whether the run is complete.
 	[[nodiscard]] bool EndQueueing() {
 		std::lock_guard lock(m_mutex);

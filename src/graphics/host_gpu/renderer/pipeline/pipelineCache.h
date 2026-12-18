@@ -143,6 +143,15 @@ public:
 	// record, so the next session of this build starts nothing. Call after EnableStaleRebuild
 	// and StartPrecompile.
 	void StartBootPrecompile(uint32_t thread_count, uint32_t steady_thread_count);
+	// Builds the entries of the pipeline list shipped next to the emulator
+	// (pipeline-lists/<title>.kyplist) like StartPrecompile, when no other run has queued them:
+	// those whose shaders the game has (or later creates) and that this emulator build has not
+	// built into the loaded driver cache before (DriverCacheListed). --no-shared-pipeline-list
+	// turns it off. Call after StartBootPrecompile.
+	void StartSharedPipelineList(uint32_t thread_count, uint32_t steady_thread_count);
+	// Where the list shipped next to the emulator for a title is looked for: next to the
+	// executable, or empty when the executable's path is unknown.
+	[[nodiscard]] static std::filesystem::path SharedPipelineListPath(const std::string& title_id);
 	// Rebuilds the driver cache in the background once a stale entry is on record (a pipeline the
 	// cache was given before and no longer provides, which then compiles in every session): at
 	// once when earlier sessions found one, else after this session's first. The recorded
@@ -371,7 +380,26 @@ private:
 	std::unique_ptr<PipelineListResolver> m_list_resolver;
 	bool                                  m_list_open = false;
 	// Keys the imported list predicts (compute program and graphics pipeline records).
-	std::unordered_set<uint64_t>            m_list_keys;
+	std::unordered_set<uint64_t> m_list_keys;
+	// Of those, the ones whose builds finished into the driver cache: by this session or, for the
+	// loaded cache data, by earlier sessions of this emulator build (<title>.v1.listed). A
+	// background rebuild starts it again for its new cache.
+	std::unordered_set<uint64_t> m_list_done;
+	std::filesystem::path        m_listed_path;
+	// The game's version (param.json), for the pipeline lists.
+	std::string m_game_version;
+	// The run that builds the list's entries: where the list came from, how many it holds, when
+	// it started, and what its builds did. Counters are bumped by precompile workers.
+	std::string                           m_list_label;
+	std::string                           m_list_game_version;
+	size_t                                m_list_entries  = 0;
+	bool                                  m_list_run_open = false;
+	std::chrono::steady_clock::time_point m_list_run_start {};
+	std::chrono::steady_clock::time_point m_next_list_check {};
+	std::atomic<uint64_t>                 m_list_compiled {0};
+	std::atomic<uint64_t>                 m_list_cached {0};
+	std::atomic<uint64_t>                 m_list_skipped {0};
+	uint64_t                              m_list_already_built = 0;
 	std::unique_ptr<ProgramPrecompileQueue> m_precompile_queue;
 	PrecompileProgress                      m_precompile_progress;
 	// Set by precompile builds that added to the driver cache; the GPU thread checkpoints it.
@@ -474,9 +502,10 @@ private:
 	void SetPipelineManifest(std::unique_ptr<PipelineManifest> manifest);
 	// Records every compute shader the guest creates from now on in `created`.
 	void SetCreatedShaders(std::unique_ptr<ProgramManifest> created);
-	// Queues the manifest's programs and, `with_created`, the created shaders without one, on a
-	// new queue unless one exists.
-	void QueuePrecompile(uint32_t thread_count, bool with_created = true);
+	// Queues the manifest's programs (unless not `with_recorded`), the list's entries and,
+	// `with_created`, the created shaders without one, on a new queue unless one exists.
+	void QueuePrecompile(uint32_t thread_count, bool with_created = true,
+	                     bool with_recorded = true);
 	// `position` is the record's FirstSeenPosition: recorded and listed builds run in that order,
 	// before the created shaders (code_only).
 	void EnqueuePrecompile(std::shared_ptr<const ComputeProgramRecord> record, bool code_only,
@@ -498,6 +527,13 @@ private:
 	void        UpdatePrecompileThreads();
 	void        QueueResolved(PipelineListResolver::Resolved resolved);
 	void        ImportPipelineList();
+	// Moves the precompile queue out (null when none), so that created shaders stop queueing
+	// into it.
+	std::unique_ptr<ProgramPrecompileQueue> TakePrecompileQueue();
+	// Logs the list run's outcome once its queued builds have finished.
+	void UpdateListRun();
+	// A list build finished (worker thread).
+	void NoteListBuild(uint64_t key, PrecompileOutcome outcome);
 	void        SetCreatedCode(std::unique_ptr<ShaderCodeStore> store);
 	void        ReleasePrecompiledStages();
 	static bool TranslateRecordedStage(GraphicContext& graphics, const GraphicsStageRecord& record,

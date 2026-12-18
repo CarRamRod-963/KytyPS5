@@ -277,6 +277,10 @@ bool BootPrecompileEnabled() {
 	return g_config->boot_precompile;
 }
 
+bool SharedPipelineListEnabled() {
+	return g_config->shared_pipeline_list;
+}
+
 bool GpuCoreReservationEnabled() {
 	return g_config->gpu_core_reservation;
 }

@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheCoverage.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCacheListed.h"
 #include "graphics/host_gpu/renderer/pipeline/resourceLookahead.h"
 #include "graphics/host_gpu/renderer/pipeline/scalarReadCache.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -1805,10 +1806,7 @@ void PipelineCache::StopBackgroundCompiles() {
 		{
 			// Created shaders stop queueing list entries.
 			std::lock_guard lock(m_list_mutex);
-			if (m_list_open) {
-				m_list_open = false;
-				(void)m_precompile_progress.EndQueueing();
-			}
+			m_list_open = false;
 		}
 		{
 			// Running builds stop before their next driver call.
@@ -1872,6 +1870,10 @@ void PipelineCache::InstallOptimizedPipelines() {
 	if (m_coverage_run_open && now >= m_next_coverage_check) {
 		m_next_coverage_check = now + std::chrono::seconds {1};
 		UpdateCoverageRun();
+	}
+	if (m_list_run_open && now >= m_next_list_check) {
+		m_next_list_check = now + std::chrono::seconds {1};
+		UpdateListRun();
 	}
 	// Sessions usually end without a save: the coverage is also logged once a minute.
 	if (m_pipeline_manifest != nullptr && now >= m_next_coverage_report) {
@@ -2038,9 +2040,18 @@ void PipelineCache::InitializeDriverCache() {
 	m_build_key     = EmulatorBuildKey();
 	m_coverage_path = DriverCacheCoverage::PathFor(directory, title_id);
 	m_cache_loaded  = !initial_data.empty();
+	m_listed_path   = DriverCacheListed::PathFor(directory, title_id);
+	if (std::string version; Loader::SystemContentParamSfoGetString("APP_VER", &version)) {
+		m_game_version = version;
+	}
 	if (m_cache_loaded) {
 		m_loaded_coverage = DriverCacheCoverage::Load(
 		    m_coverage_path, DriverCacheCoverage::Signature(signature, initial_hash));
+		if (auto listed = DriverCacheListed::Load(
+		        m_listed_path, DriverCacheListed::Signature(signature, initial_hash),
+		        m_build_key)) {
+			m_list_done.insert(listed->begin(), listed->end());
+		}
 	}
 	SetManifest(
 	    std::make_unique<ProgramManifest>(ProgramManifest::PathFor(directory, title_id),
@@ -2166,8 +2177,17 @@ void PipelineCache::SetCreatedCode(std::unique_ptr<ShaderCodeStore> store) {
 		}
 		{
 			std::lock_guard lock(m_list_mutex);
-			if (m_list_open && m_list_resolver != nullptr) {
-				QueueResolved(m_list_resolver->OnCode(shader.code));
+			// The list's entries do not hold the precompile run open: an entry that resolves
+			// later reopens it while it is queued.
+			if (m_list_open && m_list_resolver != nullptr && m_precompile_queue != nullptr) {
+				auto resolved = m_list_resolver->OnCode(shader.code);
+				if (!resolved.Empty()) {
+					m_precompile_progress.Hold();
+					QueueResolved(std::move(resolved));
+					if (m_precompile_progress.EndQueueing() && !m_precompile_only) {
+						LogPrecompileStats("done");
+					}
+				}
 			}
 		}
 		// A census of the created shaders, at most every 10 s.
@@ -2263,6 +2283,7 @@ void PipelineCache::EnqueuePrecompileJob(uint64_t key, std::string label, Precom
 			m_driver_cache_dirty.store(true, std::memory_order_relaxed);
 			m_precompile_dirty.store(true, std::memory_order_relaxed);
 		}
+		NoteListBuild(key, outcome);
 		if (m_precompile_progress.Finish(outcome, static_cast<uint64_t>(ms)) &&
 		    !m_precompile_only) {
 			LogPrecompileStats("done");
@@ -2400,13 +2421,23 @@ void PipelineCache::EnqueuePrecompile(
 }
 
 void PipelineCache::QueueResolved(PipelineListResolver::Resolved resolved) {
+	// Entries this build finished into the loaded cache are not built again; a rebuild's new
+	// cache has none of them (StartStaleRebuild empties the set).
+	const auto built = [this](uint64_t key) {
+		m_list_keys.insert(key);
+		if (m_list_done.contains(key)) {
+			m_list_already_built++;
+			return true;
+		}
+		return false;
+	};
 	for (size_t i = 0; i < resolved.compute.size(); i++) {
-		m_list_keys.insert(resolved.compute[i]->Key());
+		if (built(resolved.compute[i]->Key())) continue;
 		EnqueuePrecompile(std::move(resolved.compute[i]), resolved.compute_code_only[i],
 		                  resolved.compute_position[i]);
 	}
 	for (auto& pipeline: resolved.pipelines) {
-		m_list_keys.insert(pipeline.record->Key());
+		if (built(pipeline.record->Key())) continue;
 		auto stages = std::move(pipeline.vertex_stages);
 		if (pipeline.pixel_stage != nullptr) {
 			stages.push_back(std::move(pipeline.pixel_stage));
@@ -2415,21 +2446,84 @@ void PipelineCache::QueueResolved(PipelineListResolver::Resolved resolved) {
 	}
 }
 
+std::unique_ptr<ProgramPrecompileQueue> PipelineCache::TakePrecompileQueue() {
+	// Created shaders queue list entries under the list mutex; the queue is stopped outside it,
+	// since finishing builds take it (NoteListBuild).
+	std::lock_guard lock(m_list_mutex);
+	return std::move(m_precompile_queue);
+}
+
+void PipelineCache::StartSharedPipelineList(uint32_t thread_count, uint32_t steady_thread_count) {
+	// A run that is queued imported the list already.
+	if (m_manifest == nullptr || m_driver_cache == nullptr || thread_count == 0 ||
+	    m_precompile_queue != nullptr || m_rebuild.Running() || m_precompile_only ||
+	    !Config::SharedPipelineListEnabled()) {
+		return;
+	}
+	std::error_code error;
+	const auto      path = SharedPipelineListPath(m_title_id);
+	if (path.empty() || !std::filesystem::is_regular_file(path, error)) {
+		return;
+	}
+	m_precompile_steady_threads = std::min(steady_thread_count, thread_count);
+	m_last_recorded_enqueue.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+	                              std::memory_order_relaxed);
+	QueuePrecompile(thread_count, false, false);
+}
+
+std::filesystem::path PipelineCache::SharedPipelineListPath(const std::string& title_id) {
+	const auto executable = Common::File::ExecutablePath();
+	if (executable.empty() || title_id.empty()) {
+		return {};
+	}
+	return executable.parent_path() / "pipeline-lists" / (title_id + ".kyplist");
+}
+
 void PipelineCache::ImportPipelineList() {
-	const auto path = Config::ImportPipelineListPath();
-	if (path.empty()) {
+	// The list given with --import-pipeline-list and the list shipped next to the emulator; both
+	// come from other people and are read as untrusted (PipelineList::Read).
+	std::vector<PipelineListContents> lists;
+	std::vector<std::string>          labels;
+	const auto read = [&](const std::filesystem::path& path, const char* what) {
+		PipelineList::ReadStats stats;
+		auto                    contents = PipelineList::Read(path, m_title_id, &stats);
+		if (stats.refusal != PipelineList::Refusal::None) {
+			PipelineCacheLog("Pipeline list: the {} list {} is {}; ignored", what,
+			                 Common::PathToString(path), PipelineList::RefusalText(stats.refusal),
+			                 stats.refusal == PipelineList::Refusal::OtherTitle
+			                     ? " (" + stats.title_id + ")"
+			                     : std::string {});
+			return;
+		}
+		labels.push_back(
+		    fmt::format("the {} list {}{}", what, Common::PathToString(path),
+		                stats.dropped_bytes != 0
+		                    ? fmt::format(" ({} damaged bytes dropped)", stats.dropped_bytes)
+		                    : std::string {}));
+		lists.push_back(std::move(contents));
+	};
+	if (const auto path = Config::ImportPipelineListPath(); !path.empty()) {
+		read(path, "imported");
+	}
+	if (Config::SharedPipelineListEnabled()) {
+		std::error_code error;
+		if (const auto path = SharedPipelineListPath(m_title_id);
+		    !path.empty() && std::filesystem::is_regular_file(path, error)) {
+			read(path, "shared");
+		}
+	}
+	if (lists.empty()) {
 		return;
 	}
-	PipelineList::ReadStats stats;
-	auto                    contents = PipelineList::Read(path, m_title_id, &stats);
-	if (!stats.valid || !stats.title_matches) {
-		PipelineCacheLog("Pipeline list: {} is {}; ignored", Common::PathToString(path),
-		                 !stats.valid ? "not a pipeline list" : "the list of " + contents.title_id);
-		return;
+	auto contents = lists.size() == 1 ? std::move(lists.front()) : PipelineList::Merge(lists);
+	std::string label;
+	for (const auto& text: labels) {
+		label += (label.empty() ? "" : " and ") + text;
 	}
-	const auto entries =
-	    contents.compute.size() + contents.stages.size() + contents.pipelines.size();
-	m_list_resolver = std::make_unique<PipelineListResolver>(std::move(contents));
+	const auto entries  = contents.Entries();
+	m_list_label        = label;
+	m_list_game_version = contents.game_version;
+	m_list_resolver     = std::make_unique<PipelineListResolver>(std::move(contents));
 	// Code this emulator has: the shaders the guest created and the recorded ones, then the
 	// dumped originals (--graphics-debug-dump) for what is still missing.
 	const auto local = [this](const ShaderCodeId& id) -> ShaderCode {
@@ -2505,19 +2599,78 @@ void PipelineCache::ImportPipelineList() {
 		}
 	}
 	const auto counts = m_list_resolver->GetCounts();
-	PipelineCacheLog(
-	    "Pipeline list: {} entries in {}{}: compute {} of {} resolved, graphics "
-	    "pipelines {} of {} ({} without their stages), {} from {} dumped shaders; {} "
-	    "shaders unknown so far",
-	    entries, Common::PathToString(path),
-	    stats.dropped_bytes != 0 ? fmt::format(" ({} damaged bytes dropped)", stats.dropped_bytes)
-	                             : std::string {},
-	    counts.compute_resolved, counts.compute, counts.pipelines_resolved, counts.pipelines,
-	    counts.pipelines_broken, from_dumps, dumps_read, counts.shaders_pending);
+	PipelineCacheLog("Pipeline list: {} entries in {}: compute {} of {} resolved, graphics "
+	                 "pipelines {} of {} ({} without their stages), {} from {} dumped shaders; {} "
+	                 "shaders unknown so far",
+	                 entries, label, counts.compute_resolved, counts.compute,
+	                 counts.pipelines_resolved, counts.pipelines, counts.pipelines_broken,
+	                 from_dumps, dumps_read, counts.shaders_pending);
+	// Entries are named by shader content: those of another game version whose shaders this game
+	// does not create never resolve, and nothing else depends on the version.
+	if (!m_list_game_version.empty() && !m_game_version.empty() &&
+	    m_list_game_version != m_game_version) {
+		PipelineCacheLog("Pipeline list: the list is for game version {}, this game is {}: {} of "
+		                 "{} entries apply so far",
+		                 m_list_game_version, m_game_version,
+		                 counts.compute_resolved + counts.pipelines_resolved,
+		                 counts.compute + counts.pipelines);
+	}
+	m_list_entries   = counts.compute + counts.pipelines;
+	m_list_run_open  = true;
+	m_list_run_start = std::chrono::steady_clock::now();
 	QueueResolved(std::move(resolved));
+	if (m_list_already_built != 0) {
+		PipelineCacheLog("Pipeline list: {} resolved entries were built into this driver cache by "
+		                 "an earlier session of this emulator build; not built again",
+		                 m_list_already_built);
+	}
 }
 
-void PipelineCache::QueuePrecompile(uint32_t thread_count, bool with_created) {
+void PipelineCache::NoteListBuild(uint64_t key, PrecompileOutcome outcome) {
+	if (outcome != PrecompileOutcome::Compiled && outcome != PrecompileOutcome::Cached &&
+	    outcome != PrecompileOutcome::Skipped) {
+		return;
+	}
+	std::lock_guard lock(m_list_mutex);
+	if (!m_list_keys.contains(key)) {
+		return;
+	}
+	// A skipped entry (it no longer translates) would be skipped again by this build.
+	m_list_done.insert(key);
+	(outcome == PrecompileOutcome::Compiled ? m_list_compiled
+	 : outcome == PrecompileOutcome::Cached ? m_list_cached
+	                                        : m_list_skipped)
+	    .fetch_add(1, std::memory_order_relaxed);
+}
+
+void PipelineCache::UpdateListRun() {
+	if (!m_list_run_open || m_rebuild.Running() || !m_precompile_progress.Complete()) {
+		return;
+	}
+	m_list_run_open = false;
+	size_t resolved = 0;
+	{
+		std::lock_guard lock(m_list_mutex);
+		if (m_list_resolver != nullptr) {
+			const auto counts = m_list_resolver->GetCounts();
+			resolved          = counts.compute_resolved + counts.pipelines_resolved;
+		}
+	}
+	PipelineCacheLog(
+	    "Pipeline list: the {} entries that resolved so far are in the driver cache {} s after "
+	    "the boot ({} compiled, {} were there, {} skipped, {} built before; {} of the list's {} "
+	    "entries wait for their shaders)",
+	    resolved,
+	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() -
+	                                                     m_list_run_start)
+	        .count(),
+	    m_list_compiled.load(), m_list_cached.load(), m_list_skipped.load(), m_list_already_built,
+	    m_list_entries - std::min(m_list_entries, resolved), m_list_entries);
+	m_next_driver_cache_save = {};
+	CheckpointDriverCache();
+}
+
+void PipelineCache::QueuePrecompile(uint32_t thread_count, bool with_created, bool with_recorded) {
 	EXIT_IF(thread_count == 0);
 	if (m_precompile_queue == nullptr) {
 		// Next to a running guest the builds yield to it.
@@ -2529,13 +2682,15 @@ void PipelineCache::QueuePrecompile(uint32_t thread_count, bool with_created) {
 	progress.BeginQueueing();
 	// Recorded programs and pipelines first, in the order they were first needed: each
 	// manifest keeps first-seen order, and the two are interleaved by position.
-	const auto programs = m_manifest->Records();
+	const auto programs = with_recorded
+	                          ? m_manifest->Records()
+	                          : std::vector<std::shared_ptr<const ComputeProgramRecord>> {};
 	for (size_t i = 0; i < programs.size(); i++) {
 		EnqueuePrecompile(programs[i], false, FirstSeenPosition(i, programs.size()));
 	}
 	const auto recorded_compute = progress.Get().queued;
 	const auto recorded_pipelines =
-	    m_pipeline_manifest != nullptr
+	    m_pipeline_manifest != nullptr && with_recorded
 	        ? m_pipeline_manifest->Pipelines()
 	        : std::vector<std::shared_ptr<const GraphicsPipelineRecord>> {};
 	for (size_t i = 0; i < recorded_pipelines.size(); i++) {
@@ -2574,7 +2729,7 @@ void PipelineCache::QueuePrecompile(uint32_t thread_count, bool with_created) {
 	    m_precompile_attempts != nullptr ? m_precompile_attempts->RetriedCount() : 0);
 	// Entries of the list whose shaders the guest has not created stay queueable while it runs.
 	m_list_open = !m_precompile_only && m_list_resolver != nullptr && m_list_resolver->Pending();
-	if (!m_list_open && progress.EndQueueing() && !m_precompile_only) {
+	if (progress.EndQueueing() && !m_precompile_only) {
 		LogPrecompileStats("done");
 	}
 }
@@ -2708,12 +2863,17 @@ bool PipelineCache::StartStaleRebuild() {
 		                 vk::to_string(result));
 		return false;
 	}
-	if (m_precompile_queue != nullptr) {
+	if (auto queue = TakePrecompileQueue()) {
 		// A finished --precompile-pipelines run: its queue knows every key. Abandoned builds keep
 		// their workers, which are never joined.
-		m_precompile_queue->Stop();
-		m_precompile_queue.reset();
+		queue->Stop();
+		queue.reset();
 		ReleasePrecompiledStages();
+	}
+	{
+		// The new cache holds none of the list's entries.
+		std::lock_guard lock(m_list_mutex);
+		m_list_done.clear();
 	}
 	m_precompile_progress.Reset();
 	m_rebuild_cache   = empty;
@@ -2734,10 +2894,11 @@ bool PipelineCache::StartStaleRebuild() {
 }
 
 void PipelineCache::ReplaceRebuiltDriverCache() {
-	// Every build has finished (abandoned ones keep their workers, which are never joined).
-	if (m_precompile_queue != nullptr) {
-		m_precompile_queue->Stop();
-		m_precompile_queue.reset();
+	// Every build has finished (abandoned ones keep their workers, which are never joined). List
+	// entries that resolve from now on are not built this session.
+	if (auto queue = TakePrecompileQueue()) {
+		queue->Stop();
+		queue.reset();
 		ReleasePrecompiledStages();
 	}
 	m_driver_cache_writer.Wait();
@@ -2841,7 +3002,7 @@ bool PipelineCache::ExportPipelineList(const std::filesystem::path& path) {
 		return false;
 	}
 	const auto contents = PipelineList::FromManifests(m_title_id, m_manifest.get(), m_created.get(),
-	                                                  m_pipeline_manifest.get());
+	                                                  m_pipeline_manifest.get(), m_game_version);
 	if (!PipelineList::Write(path, contents)) {
 		PipelineCacheLog("Pipeline list: failed to write {}", Common::PathToString(path));
 		return false;
@@ -2980,6 +3141,24 @@ bool PipelineCache::Save() {
 	}
 	m_driver_cache_writer.Wait();
 	PersistStaleMisses();
+	{
+		std::lock_guard lock(m_list_mutex);
+		if (m_list_resolver != nullptr) {
+			const auto counts = m_list_resolver->GetCounts();
+			PipelineCacheLog(
+			    "Pipeline list this session: {} of {} entries resolved{}; {} compiled, {} were in "
+			    "the driver cache, {} skipped, {} built by earlier sessions",
+			    counts.compute_resolved + counts.pipelines_resolved,
+			    counts.compute + counts.pipelines,
+			    !m_list_game_version.empty() && m_list_game_version != m_game_version
+			        ? fmt::format(" (a list for game version {}, this game is {})",
+			                      m_list_game_version,
+			                      m_game_version.empty() ? "of an unknown version" : m_game_version)
+			        : std::string {},
+			    m_list_compiled.load(), m_list_cached.load(), m_list_skipped.load(),
+			    m_list_already_built);
+		}
+	}
 	if (m_rebuild.Running()) {
 		PipelineCacheLog(
 		    "Vulkan pipeline cache: the background rebuild has not finished; keeping {}",
@@ -3002,6 +3181,11 @@ bool PipelineCache::WriteDriverCache() {
 	// Taken first: every pipeline it names is in the data below, and so are the recorded
 	// entries of a covering build.
 	const auto covered = m_covered_build.load();
+	std::vector<uint64_t> listed;
+	{
+		std::lock_guard lock(m_list_mutex);
+		listed.assign(m_list_done.begin(), m_list_done.end());
+	}
 	const auto history = m_driver_history;
 	const auto built   = history != nullptr ? history->Snapshot() : std::vector<uint64_t> {};
 	const auto stale   = history != nullptr ? history->StaleCount() : 0;
@@ -3042,6 +3226,13 @@ bool PipelineCache::WriteDriverCache() {
 	                                DriverCacheCoverage::Signature(signature, hash), covered)) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 		                 Common::PathToString(m_coverage_path));
+	}
+	// The list entries the written data holds; tied to it like the coverage record.
+	if (!m_listed_path.empty() && m_build_key != 0 &&
+	    !DriverCacheListed::Store(m_listed_path, DriverCacheListed::Signature(signature, hash),
+	                              m_build_key, std::move(listed))) {
+		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
+		                 Common::PathToString(m_listed_path));
 	}
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(payload.size()) / 1'000'000.0,
