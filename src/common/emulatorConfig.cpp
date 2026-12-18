@@ -353,6 +353,10 @@ bool ShaderSimplificationDisabled() {
 	return g_config->no_shader_simplification;
 }
 
+bool LogPipelineExecutables() {
+	return g_config->log_pipeline_executables;
+}
+
 bool NativeRtEnabled() {
 	return g_config->native_rt;
 }

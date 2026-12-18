@@ -54,6 +54,9 @@ struct GraphicContext {
 	// VK_NV_device_diagnostic_checkpoints: a marker before each noted command
 	// (CommandLog) names the last commands the GPU reached when the device is lost.
 	bool                               diagnostic_checkpoints_enabled        = false;
+	// VK_KHR_pipeline_executable_properties (--log-pipeline-executables): built pipelines report
+	// the lane width the driver gave each guest stage (DeviceDiagnostics::LaneReport).
+	bool                               pipeline_executable_info_enabled      = false;
 	bool                               ray_query_enabled                     = false;
 	bool                               r8_srgb_views                         = false;
 	bool                               r8g8_srgb_views                       = false;

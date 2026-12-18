@@ -159,6 +159,8 @@ struct ConfigOptions {
 	MaximalReconvergence   maximal_reconvergence           = MaximalReconvergence::Auto;
 	InPlaceReadbacks       in_place_readbacks              = InPlaceReadbacks::Auto;
 	bool                   no_shader_simplification        = false;
+	// Log the lane width the GPU driver runs each guest shader stage with.
+	bool                   log_pipeline_executables        = false;
 	bool                   native_rt                   = false;
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
@@ -273,6 +275,7 @@ bool                  EmulateWave64Enabled();
 MaximalReconvergence  GetMaximalReconvergence();
 InPlaceReadbacks      GetInPlaceReadbacks();
 bool                  ShaderSimplificationDisabled();
+bool                  LogPipelineExecutables();
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();

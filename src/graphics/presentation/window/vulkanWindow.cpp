@@ -6,6 +6,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/queueSubmitter.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -433,13 +434,15 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
 	                   vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
 	                   vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT,
-	                   vk::PhysicalDeviceFaultFeaturesEXT>
+	                   vk::PhysicalDeviceFaultFeaturesEXT,
+	                   vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>
 	    supported;
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8, uniform_control_flow,
-	       maximal_reconvergence, memory_priority, pageable_memory, device_fault] = supported;
+	       maximal_reconvergence, memory_priority, pageable_memory, device_fault,
+	       pipeline_executables] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	// Optional: maps GPU timestamps onto the host clock for the submission latencies.
 	graphics.calibrated_timestamps_enabled = add(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ||
@@ -526,6 +529,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	// the device is lost (CommandLog). No features to enable.
 	graphics.diagnostic_checkpoints_enabled =
 	    Config::GpuCheckpointsEnabled() && add(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+	// Built pipelines name the lane width the driver runs each guest stage with. Opt-in: the
+	// feature asks the driver to keep what it compiled describable.
+	const bool executables_requested = Config::LogPipelineExecutables();
+	if (!executables_requested || !add(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
+	}
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 	Dlss::AppendExtensions(device_extensions, available_extensions, true);
 	physical_device.getFeatures2(&supported2);
@@ -540,6 +549,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.pageable_memory_enabled ? "true" : "false");
 	graphics.device_fault_enabled = device_fault.deviceFault == VK_TRUE;
 	LOGF("Vulkan device fault reports: %s\n", graphics.device_fault_enabled ? "true" : "false");
+	graphics.pipeline_executable_info_enabled =
+	    executables_requested && pipeline_executables.pipelineExecutableInfo == VK_TRUE;
+	if (executables_requested) {
+		LOGF("Vulkan pipeline executable reports: %s\n",
+		     graphics.pipeline_executable_info_enabled ? "true" : "false (not supported)");
+	}
 	LOGF("Vulkan diagnostic checkpoints: %s\n",
 	     graphics.diagnostic_checkpoints_enabled ? "true" : "false");
 	if (!barycentric_supported) {
@@ -631,6 +646,15 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.compute_subgroup_size_control_enabled ? "true" : "false",
 	     graphics.SupportsComputeWave64() ? "true" : "false",
 	     graphics.compute_wave64_emulated ? " (compute emulated on 32 lanes)" : "");
+	// Which stages a pipeline could require a lane width for, and which the emulator requires one
+	// for: a mesh or pixel stage the driver may run at another width shows up here.
+	LOGF("Vulkan subgroup size control: %s; mesh stages translated for %u lanes\n",
+	     DeviceDiagnostics::RequiredSizeStages(
+	         static_cast<vk::ShaderStageFlags::MaskType>(subgroup_stages),
+	         supported13.subgroupSizeControl == VK_TRUE,
+	         graphics.compute_subgroup_size_control_enabled ? DeviceDiagnostics::StageCompute : 0u)
+	         .c_str(),
+	     graphics.subgroup_size);
 	if (subgroup_plan.emulation_unavailable) {
 		LOGF("warning: --emulate-wave64 needs 32-lane compute subgroups this device cannot "
 		     "require; wave64 compute shaders run 64 lanes wide\n");
@@ -777,6 +801,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    vk::PhysicalDeviceMemoryPriorityFeaturesEXT {.memoryPriority = VK_TRUE},
 	    vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT {.pageableDeviceLocalMemory = VK_TRUE},
 	    vk::PhysicalDeviceFaultFeaturesEXT {.deviceFault = VK_TRUE},
+	    vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR {.pipelineExecutableInfo =
+	                                                                   VK_TRUE},
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
@@ -836,6 +862,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
 	}
 	if (!graphics.device_fault_enabled) create.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
+	if (!graphics.pipeline_executable_info_enabled) {
+		create.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
+	}
 
 	vk::Device device = nullptr;
 	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),

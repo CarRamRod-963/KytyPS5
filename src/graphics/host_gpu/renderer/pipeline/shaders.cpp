@@ -5,6 +5,7 @@
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
+#include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -312,11 +313,14 @@ struct GraphicsPipelineInputs {
 	vk::PipelineRenderingCreateInfo                      rendering_info {};
 	vk::PipelineTessellationStateCreateInfo              tessellation_state {};
 	vk::GraphicsPipelineCreateInfo                       info {};
+	// The guest stages whose lane widths a built pipeline reports (--log-pipeline-executables).
+	std::vector<DeviceDiagnostics::StageLanes> lanes;
 };
 
 struct ComputePipelineInputs {
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size {};
 	vk::ComputePipelineCreateInfo                         info {};
+	std::vector<DeviceDiagnostics::StageLanes>            lanes;
 };
 
 static vk::Result CreateVulkanPipeline(vk::Device device, vk::PipelineCache cache,
@@ -329,6 +333,37 @@ static vk::Result CreateVulkanPipeline(vk::Device device, vk::PipelineCache cach
                                        const vk::ComputePipelineCreateInfo& info,
                                        vk::Pipeline&                        pipeline) {
 	return device.createComputePipelines(cache, 1, &info, nullptr, &pipeline);
+}
+
+// Logs the lane width (subgroup size) the driver gave each guest stage of `pipeline`, once per
+// distinct case (DeviceDiagnostics::LaneReport). Needs VK_KHR_pipeline_executable_properties.
+static void ReportPipelineLanes(vk::Device device, vk::Pipeline pipeline,
+                                std::span<const DeviceDiagnostics::StageLanes> lanes,
+                                const char*                                    build) {
+	const vk::PipelineInfoKHR info {.pipeline = pipeline};
+	uint32_t                  count = 0;
+	auto result = device.getPipelineExecutablePropertiesKHR(&info, &count, nullptr);
+	if (result != vk::Result::eSuccess || count == 0) {
+		return;
+	}
+	std::vector<vk::PipelineExecutablePropertiesKHR> executables(count);
+	result = device.getPipelineExecutablePropertiesKHR(&info, &count, executables.data());
+	if (result != vk::Result::eSuccess && result != vk::Result::eIncomplete) {
+		return;
+	}
+	executables.resize(count);
+	for (auto stage: lanes) {
+		for (const auto& executable: executables) {
+			if ((static_cast<uint32_t>(executable.stages) & stage.stage) == 0u) {
+				continue;
+			}
+			stage.host_lanes = executable.subgroupSize;
+			if (auto line = DeviceDiagnostics::Lanes().Record(stage, build)) {
+				LOGF("%s\n", line->c_str());
+			}
+			break;
+		}
+	}
 }
 
 // Creates the pipeline described by `inputs` with `flags` added and logs how long it took.
@@ -349,6 +384,9 @@ static vk::Result BuildPipeline(vk::Device device, vk::PipelineCache cache, Inpu
 		LOGF("PipelineTrace: vkCreate%sPipelines done result=%s pipeline=%p mode=%s ms=%.1f\n",
 		     graphics ? "Graphics" : "Compute", vk::to_string(result).c_str(),
 		     static_cast<void*>(pipeline), mode, ms);
+	}
+	if (result == vk::Result::eSuccess && pipeline != nullptr && !inputs.lanes.empty()) {
+		ReportPipelineLanes(device, pipeline, inputs.lanes, mode);
 	}
 	return result;
 }
@@ -628,6 +666,26 @@ PipelineCompileQueue::Job CreatePipelineInternal(
 		                                           NativeShaderStage(vertex_info[i].logical_stage),
 		                                       .module = vertex_info[i].stage.handle->module,
 		                                       .pName  = "main"};
+	}
+	if (graphics.pipeline_executable_info_enabled) {
+		// A mesh stage runs each guest wave in min(wave, host subgroup) invocations of one host
+		// subgroup; the other stages assume no width.
+		for (const auto& stage: vertex_info) {
+			const auto& program = *stage.stage.program;
+			const bool  is_mesh = stage.logical_stage == ShaderType::Mesh;
+			inputs->lanes.push_back(
+			    {.stage       = static_cast<uint32_t>(NativeShaderStage(stage.logical_stage)),
+			     .shader_hash = program.shader_hash,
+			     .guest_wave  = program.wave_size,
+			     .translated_for =
+			         is_mesh ? std::min(stage.mesh.host_subgroup_size, program.wave_size) : 0u});
+		}
+		if (ps_active) {
+			const auto& program = *ps_input_info->stage.program;
+			inputs->lanes.push_back({.stage       = DeviceDiagnostics::StageFragment,
+			                         .shader_hash = program.shader_hash,
+			                         .guest_wave  = program.wave_size});
+		}
 	}
 	if (inputs->task_shader_module) {
 		shader_stages[shader_stage_count++] = {.stage  = vk::ShaderStageFlagBits::eTaskEXT,
@@ -957,6 +1015,15 @@ CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeli
 	if (required_size != 0u) {
 		comp_subgroup_size.requiredSubgroupSize = required_size;
 		comp_shader_stage_info.pNext            = &comp_subgroup_size;
+	}
+	if (graphics.pipeline_executable_info_enabled) {
+		const auto& program = *input_info.stage.program;
+		inputs->lanes.push_back(
+		    {.stage          = DeviceDiagnostics::StageCompute,
+		     .shader_hash    = program.shader_hash,
+		     .guest_wave     = program.wave_size,
+		     .translated_for = std::min(program.wave_size, input_info.host_subgroup_size),
+		     .required       = required_size});
 	}
 
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
