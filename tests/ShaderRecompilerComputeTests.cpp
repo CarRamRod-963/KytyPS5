@@ -37768,6 +37768,23 @@ private:
               m_instance.enumeratePhysicalDevices(&physical_count,
                                                   physical_devices.data()),
               "vkEnumeratePhysicalDevices");
+    // A discrete GPU before an integrated one (a CPU with graphics lists both);
+    // KYTY_TEST_GPU=<part of a device name> picks a device by name.
+    std::stable_partition(physical_devices.begin(), physical_devices.end(),
+                          [](vk::PhysicalDevice physical) {
+                            vk::PhysicalDeviceProperties properties;
+                            physical.getProperties(&properties);
+                            return properties.deviceType ==
+                                   vk::PhysicalDeviceType::eDiscreteGpu;
+                          });
+    if (const char *wanted = std::getenv("KYTY_TEST_GPU");
+        wanted != nullptr && wanted[0] != '\0') {
+      std::erase_if(physical_devices, [wanted](vk::PhysicalDevice physical) {
+        vk::PhysicalDeviceProperties properties;
+        physical.getProperties(&properties);
+        return std::strstr(properties.deviceName.data(), wanted) == nullptr;
+      });
+    }
 
     for (auto physical : physical_devices) {
       u32 queue_count = 0;
@@ -37823,6 +37840,23 @@ private:
     Require("VulkanHarness", "dispatch", m_physical_device != nullptr,
             "no Vulkan graphics+compute device with fragment barycentrics and "
             "64-bit LDS/image atomics");
+    {
+      // Names the device, so that a results file from another PC says which GPU
+      // ran the cases.
+      vk::PhysicalDeviceSubgroupSizeControlProperties size_control{};
+      vk::PhysicalDeviceSubgroupProperties subgroup{};
+      subgroup.pNext = &size_control;
+      vk::PhysicalDeviceProperties2 named{};
+      named.pNext = &subgroup;
+      m_physical_device.getProperties2(&named);
+      std::printf("[host]    Vulkan device: %s, vendor 0x%04x, driver version "
+                  "0x%08x, subgroup %u (min %u, max %u, required-size "
+                  "stages 0x%02x)\n",
+                  named.properties.deviceName.data(), named.properties.vendorID,
+                  named.properties.driverVersion, subgroup.subgroupSize,
+                  size_control.minSubgroupSize, size_control.maxSubgroupSize,
+                  static_cast<u32>(size_control.requiredSubgroupSizeStages));
+    }
     m_physical_device.getMemoryProperties(&m_memory_properties);
 
     vk::PhysicalDeviceFeatures available_features{};
