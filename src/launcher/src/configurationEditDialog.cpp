@@ -369,6 +369,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->lineEdit_printf_file->setEnabled(info.printf_direction ==
 	                                       Configuration::LogDirection::File);
 	m_ui->checkBox_profiler->setChecked(info.profiler_enabled);
+	m_ui->checkBox_log_pipeline_executables->setChecked(info.log_pipeline_executables);
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -612,6 +613,7 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	    TextToEnum<Configuration::LogDirection>(ui.comboBox_printf_direction->currentText());
 	info.printf_output_file = ui.lineEdit_printf_file->text();
 	info.profiler_enabled = ui.checkBox_profiler->isChecked();
+	info.log_pipeline_executables = ui.checkBox_log_pipeline_executables->isChecked();
 }
 
 void ConfigurationEditDialog::save() {
