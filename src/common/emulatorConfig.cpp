@@ -381,6 +381,10 @@ bool RequiredLaneWidthsEnabled() {
 	return g_config->required_lane_widths;
 }
 
+bool QuadHelperReadsEnabled() {
+	return g_config->quad_helper_reads;
+}
+
 bool NativeRtEnabled() {
 	return g_config->native_rt;
 }

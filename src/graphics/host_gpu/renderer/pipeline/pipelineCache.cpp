@@ -302,7 +302,8 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 	        .driver_simplify            = !Config::ShaderSimplificationDisabled(),
 	        .wave32_lane_groups         = lane_groups.graphics,
 	        .wave32_lane_groups_mesh    = lane_groups.mesh,
-	        .wave32_lane_groups_compute = lane_groups.compute};
+	        .wave32_lane_groups_compute = lane_groups.compute,
+	        .quad_helper_reads          = Config::QuadHelperReadsEnabled()};
 }
 
 bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,

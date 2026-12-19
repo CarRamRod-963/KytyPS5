@@ -68,6 +68,9 @@ struct Profile {
 	bool wave32_lane_groups         = false;
 	bool wave32_lane_groups_mesh    = false;
 	bool wave32_lane_groups_compute = false;
+	// Quad DPP permutes of pixel shaders read through quad operations, which include helper
+	// invocations on every vendor; AMD leaves helpers out of the shuffle and ballot otherwise used.
+	bool quad_helper_reads = true;
 };
 
 inline constexpr Profile DefaultProfile {};

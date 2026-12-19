@@ -2597,6 +2597,21 @@ LoadedResourcePlan(const char *name,
   return plan;
 }
 
+// Cleared to emit pixel quad permutes as shuffles (--no-quad-helper-reads).
+bool g_quad_helper_reads = true;
+
+// Whether a SPIR-V module holds an instruction with the opcode.
+bool SpirvHasOpcode(const std::vector<uint32_t> &spirv, uint32_t opcode) {
+  for (size_t at = 5; at < spirv.size();) {
+    const auto words = spirv[at] >> 16u;
+    if ((spirv[at] & 0xffffu) == opcode) {
+      return true;
+    }
+    at += words != 0 ? words : 1u;
+  }
+  return false;
+}
+
 // The device's settings of the shader profile a case leaves alone.
 ShaderRecompiler::Spirv::Profile
 DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
@@ -2609,6 +2624,7 @@ DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
   ret.wave32_lane_groups_mesh |= g_wave32_lane_groups_mesh;
   ret.mesh_outputs_at_entry |= g_mesh_outputs_at_entry;
   ret.mesh_layer_windows |= g_mesh_layer_windows;
+  ret.quad_helper_reads &= g_quad_helper_reads;
   return ret;
 }
 
@@ -39843,17 +39859,41 @@ void CheckHelperInvocations(VulkanHarness &vulkan) {
 
   // The translated guest form: v_mov_b32 with DPP quad_perm reading lane 1,
   // lane 2 and lane 0 (itself): as is, after S_WQM_B64 EXEC, with FI (read
-  // lanes EXEC disables) and with BOUND_CTRL.
+  // lanes EXEC disables) and with BOUND_CTRL. Emitted as quad operations they
+  // must read the helper on every device; emitted as shuffles
+  // (--no-quad-helper-reads) the result is printed only (AMD leaves helpers
+  // out).
+  // Two more permute sets cover the other quad forms: swaps (horizontal,
+  // vertical, diagonal) and a broadcast plus permutes that select per lane.
   struct Variant {
     const char *name;
     bool wqm;
     u32 dpp_bits;
+    bool quad;
+    std::array<u32, 3> perms = {0x55u, 0xaau, 0x00u};
+    std::array<float, 3> reads = {19.0f, 49.0f, 17.0f};
   };
   for (const auto &variant :
-       {Variant{"HelperInvocationsGuestDpp", false, 0u},
-        Variant{"HelperInvocationsGuestDppWqm", true, 0u},
-        Variant{"HelperInvocationsGuestDppFi", false, 1u << 18u},
-        Variant{"HelperInvocationsGuestDppBound", false, 1u << 19u}}) {
+       {Variant{"HelperInvocationsGuestDpp", false, 0u, true},
+        Variant{"HelperInvocationsGuestDppWqm", true, 0u, true},
+        Variant{"HelperInvocationsGuestDppFi", false, 1u << 18u, true},
+        Variant{"HelperInvocationsGuestDppBound", false, 1u << 19u, true},
+        Variant{"HelperInvocationsQuadSwaps",
+                false,
+                0u,
+                true,
+                {0xb1u, 0x4eu, 0x1bu},
+                {19.0f, 49.0f, 51.0f}},
+        Variant{"HelperInvocationsQuadMixed",
+                false,
+                0u,
+                true,
+                {0x39u, 0x02u, 0xffu},
+                {19.0f, 49.0f, 51.0f}},
+        Variant{"HelperInvocationsShuffleDpp", false, 0u, false},
+        Variant{"HelperInvocationsShuffleDppWqm", true, 0u, false},
+        Variant{"HelperInvocationsShuffleDppFi", false, 1u << 18u, false},
+        Variant{"HelperInvocationsShuffleDppBound", false, 1u << 19u, false}}) {
     auto test = base;
     test.name = variant.name;
     auto &code = test.fragment_code;
@@ -39865,23 +39905,41 @@ void CheckHelperInvocations(VulkanHarness &vulkan) {
     for (u32 reg = 4; reg < 7; reg++) {
       AppendVMovLiteral(&code, reg, 0xbf800000u); // -1: no lane was read.
     }
-    for (const auto [reg, quad_perm] :
-         {std::pair{4u, 0x55u}, std::pair{5u, 0xaau}, std::pair{6u, 0x00u}}) {
-      code.push_back(EncodeVop1(0x01, reg, 250));
-      code.push_back(EncodeVop1Dpp(2, quad_perm) | variant.dpp_bits);
+    for (u32 i = 0; i < 3; i++) {
+      code.push_back(EncodeVop1(0x01, 4 + i, 250));
+      code.push_back(EncodeVop1Dpp(2, variant.perms[i]) | variant.dpp_bits);
     }
     code.push_back(EncodeExp0(0x00, 0xf));
     code.push_back(EncodeExp1(2, 4, 5, 6));
     AppendEnd(&code);
+    g_quad_helper_reads = variant.quad;
     const auto compiled = CompileFragmentCase(test);
+    g_quad_helper_reads = true;
+    const bool quad_ops =
+        SpirvHasOpcode(compiled.spirv, spv::OpGroupNonUniformQuadBroadcast) ||
+        SpirvHasOpcode(compiled.spirv, spv::OpGroupNonUniformQuadSwap);
+    const bool shuffles =
+        SpirvHasOpcode(compiled.spirv, spv::OpGroupNonUniformShuffle);
+    Require(name, test.name,
+            quad_ops == variant.quad && shuffles != variant.quad,
+            "quad permutes were not emitted in the form the profile asks for");
     const auto pixel = vulkan.RenderFragment(test, compiled);
     Require(name, test.name,
             pixel.size() >= 4 && value(pixel[0]) == 17.0f &&
-                value(pixel[3]) == 17.0f,
-            "the covered pixel's own attribute or own-lane DPP read is wrong");
-    std::printf("[graphics] %s on %s: DPP quad_perm lane 1 (helper) %g, lane "
-                "2 (past the target) %g (expected 19 and 49; -1 = not read)\n",
-                test.name, device.c_str(), value(pixel[1]), value(pixel[2]));
+                value(pixel[3]) == variant.reads[2],
+            "the covered pixel's own attribute or a lane it reads is wrong");
+    std::printf("[graphics] %s on %s: DPP quad_perm 0x%02x/0x%02x/0x%02x read "
+                "%g, %g, %g (expected %g, %g, %g; -1 = not read)\n",
+                test.name, device.c_str(), variant.perms[0], variant.perms[1],
+                variant.perms[2], value(pixel[1]), value(pixel[2]),
+                value(pixel[3]), variant.reads[0], variant.reads[1],
+                variant.reads[2]);
+    if (variant.quad) {
+      Require(name, test.name,
+              value(pixel[1]) == variant.reads[0] &&
+                  value(pixel[2]) == variant.reads[1],
+              "a quad permute did not read the helper invocation's value");
+    }
   }
 
   // Hand-written shaders (not recompiler output): the same reads through a
