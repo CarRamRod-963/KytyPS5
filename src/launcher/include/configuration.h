@@ -93,6 +93,10 @@ public:
 	enum class MaximalReconvergence { Auto, On, Off };
 	Q_ENUM(MaximalReconvergence)
 
+	// --shader-simplification (GPU test).
+	enum class ShaderSimplification { Full, NoLoads, NoPeephole, NoCse, NoSink, Off };
+	Q_ENUM(ShaderSimplification)
+
 	enum class InPlaceReadbacks { Auto, On, Off };
 	Q_ENUM(InPlaceReadbacks)
 
@@ -173,6 +177,7 @@ public:
 	bool                   no_required_lane_widths     = false;
 	bool                   no_quad_helper_reads        = false;
 	bool                   no_bc_storage_shadow        = false;
+	ShaderSimplification   shader_simplification       = ShaderSimplification::Full;
 	bool                   renderdoc_enabled           = false;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
@@ -237,6 +242,7 @@ public:
 		no_required_lane_widths     = other.no_required_lane_widths;
 		no_quad_helper_reads        = other.no_quad_helper_reads;
 		no_bc_storage_shadow        = other.no_bc_storage_shadow;
+		shader_simplification       = other.shader_simplification;
 		renderdoc_enabled           = other.renderdoc_enabled;
 		pro_enabled                 = other.pro_enabled;
 		pssr_upscaler               = other.pssr_upscaler;

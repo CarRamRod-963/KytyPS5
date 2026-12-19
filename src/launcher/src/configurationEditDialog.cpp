@@ -373,6 +373,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_no_required_lane_widths->setChecked(info.no_required_lane_widths);
 	m_ui->checkBox_no_quad_helper_reads->setChecked(info.no_quad_helper_reads);
 	m_ui->checkBox_no_bc_storage_shadow->setChecked(info.no_bc_storage_shadow);
+	ListInit(m_ui->comboBox_shader_simplification, info.shader_simplification);
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -620,6 +621,8 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.no_required_lane_widths  = ui.checkBox_no_required_lane_widths->isChecked();
 	info.no_quad_helper_reads     = ui.checkBox_no_quad_helper_reads->isChecked();
 	info.no_bc_storage_shadow     = ui.checkBox_no_bc_storage_shadow->isChecked();
+	info.shader_simplification    = TextToEnum<Configuration::ShaderSimplification>(
+	    ui.comboBox_shader_simplification->currentText());
 }
 
 void ConfigurationEditDialog::save() {
