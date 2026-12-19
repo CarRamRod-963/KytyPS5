@@ -200,6 +200,81 @@ uint32_t EmitCompositeExtractU32x2(EmitterState& state, uint32_t arg0, IR::Value
 	return EmitNative<spv::OpCompositeExtract, IR::Type::U32>(state, arg0, arg1.U32());
 }
 
+uint32_t EmitF32BitsToF16RteBits(EmitterState& state, uint32_t bits) {
+	const auto abs  = EmitAndConstant(state, bits, 0x7fffffffu);
+	const auto sign = EmitAndConstant(
+	    state,
+	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), bits, ConstantU32(state, 16)),
+	    0x8000u);
+	const auto exp =
+	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), abs, ConstantU32(state, 23));
+	const auto mant = EmitAndConstant(state, abs, 0x007fffffu);
+	// Round the dropped bits to nearest, ties to the even result; a carry out of the mantissa
+	// raises the exponent (subnormal to normal, largest half to infinity).
+	const auto round = [&](uint32_t kept, uint32_t dropped, uint32_t half) {
+		const auto above = Binary(state, spv::OpUGreaterThan, TypeBool(state), dropped, half);
+		const auto tie   = Binary(state, spv::OpIEqual, TypeBool(state), dropped, half);
+		const auto odd =
+		    EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, kept, 1u), 0);
+		const auto up = Binary(state, spv::OpLogicalOr, TypeBool(state), above,
+		                       Binary(state, spv::OpLogicalAnd, TypeBool(state), tie, odd));
+		return Binary(
+		    state, spv::OpIAdd, TypeU32(state), kept,
+		    Select(state, TypeU32(state), up, ConstantU32(state, 1), ConstantU32(state, 0)));
+	};
+
+	// Half subnormals: the hidden bit aligned to the half mantissa. Even unused shifts must be
+	// < 32.
+	const auto shift =
+	    EmitUMin32(state, Binary(state, spv::OpISub, TypeU32(state), ConstantU32(state, 126), exp),
+	               ConstantU32(state, 31));
+	const auto full     = EmitOrU32(state, mant, ConstantU32(state, 0x00800000u));
+	const auto sub_kept = Binary(state, spv::OpShiftRightLogical, TypeU32(state), full, shift);
+	const auto low_mask =
+	    Binary(state, spv::OpISub, TypeU32(state),
+	           Binary(state, spv::OpShiftLeftLogical, TypeU32(state), ConstantU32(state, 1), shift),
+	           ConstantU32(state, 1));
+	const auto sub_half =
+	    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), ConstantU32(state, 1),
+	           Binary(state, spv::OpISub, TypeU32(state), shift, ConstantU32(state, 1)));
+	const auto sub =
+	    round(sub_kept, Binary(state, spv::OpBitwiseAnd, TypeU32(state), full, low_mask), sub_half);
+
+	// Normals: drop 13 mantissa bits and rebias the exponent; finite overflow becomes infinity.
+	const auto truncated =
+	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), abs, ConstantU32(state, 13));
+	const auto rebiased =
+	    Binary(state, spv::OpISub, TypeU32(state), truncated, ConstantU32(state, 0x1c000u));
+	const auto normal = EmitUMin32(
+	    state, round(rebiased, EmitAndConstant(state, abs, 0x1fffu), ConstantU32(state, 0x1000u)),
+	    ConstantU32(state, 0x7c00u));
+	const auto finite =
+	    Select(state, TypeU32(state),
+	           EmitCompareU32Constant(state, spv::OpULessThan, abs, 0x38800000u), sub, normal);
+	const auto nan =
+	    EmitOrU32(state, EmitAndConstant(state, truncated, 0x03ffu), ConstantU32(state, 0x7e00u));
+	const auto special =
+	    Select(state, TypeU32(state), EmitCompareU32Constant(state, spv::OpIEqual, mant, 0),
+	           ConstantU32(state, 0x7c00u), nan);
+	const auto magnitude = Select(
+	    state, TypeU32(state),
+	    EmitCompareU32Constant(state, spv::OpUGreaterThanEqual, abs, 0x7f800000u), special, finite);
+	return EmitOrU32(state, sign, magnitude);
+}
+
+uint32_t EmitPackHalf2x16(EmitterState& state, uint32_t pair) {
+	if (!state.profile.pack_half_rounds_to_zero) {
+		return EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32>(state, pair);
+	}
+	const auto half_bits = [&](uint32_t index) {
+		const auto component = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, pair, index);
+		return EmitF32BitsToF16RteBits(state, EmitBitcastF32ToU32(state, component));
+	};
+	return EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
+	    state, half_bits(0), half_bits(1), ConstantU32(state, 16), ConstantU32(state, 16));
+}
+
 uint32_t EmitPackFloat2x16Rtz(EmitterState& state, uint32_t arg0, uint32_t arg1) {
 	return EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
 	    state, EmitF32BitsToF16RtzBits(state, EmitBitcastF32ToU32(state, arg0)),

@@ -239,18 +239,19 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 	// AMD GPUs (vendor 0x1002) run NMin/NMax as v_min/v_max, which give the guest's NaN and
 	// signed-zero results; GLSL.std.450 alone does not order -0 below +0. NVIDIA GPUs (vendor
 	// 0x10de) order the signed zeros and return the other operand of a single NaN as well, but
-	// give a canonical NaN for two NaN operands.
+	// give a canonical NaN for two NaN operands. AMD's PackHalf2x16 rounds toward zero.
 	const auto vendor = graphics.physical_device_properties.vendorID;
-	return {.maintenance8           = graphics.maintenance8_enabled,
-	        .native_float_min_max   = vendor == 0x1002u,
-	        .ordered_float_min_max  = vendor == 0x10deu,
-	        .device_clock_period_ps = graphics.device_clock_period_ps,
-	        .robust_buffer_access   = graphics.robust_buffer_access_enabled,
-	        .r8_srgb_views          = graphics.r8_srgb_views,
-	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
-	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
-	        .ray_query              = graphics.ray_query_enabled,
-	        .driver_simplify        = !Config::ShaderSimplificationDisabled()};
+	return {.maintenance8             = graphics.maintenance8_enabled,
+	        .native_float_min_max     = vendor == 0x1002u,
+	        .ordered_float_min_max    = vendor == 0x10deu,
+	        .pack_half_rounds_to_zero = vendor == 0x1002u,
+	        .device_clock_period_ps   = graphics.device_clock_period_ps,
+	        .robust_buffer_access     = graphics.robust_buffer_access_enabled,
+	        .r8_srgb_views            = graphics.r8_srgb_views,
+	        .r8g8_srgb_views          = graphics.r8g8_srgb_views,
+	        .relaxed_float            = Config::RelaxedShaderFloatEnabled(),
+	        .ray_query                = graphics.ray_query_enabled,
+	        .driver_simplify          = !Config::ShaderSimplificationDisabled()};
 }
 
 bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
