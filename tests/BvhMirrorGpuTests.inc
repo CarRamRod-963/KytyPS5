@@ -91,6 +91,12 @@
   }
 
   void CheckBvhMirror() {
+    // The mirror is a native acceleration structure.
+    if (!m_ray_query) {
+      std::printf("[host]    %-32s unavailable, skipped\n", "BvhMirror");
+      m_skipped_cases++;
+      return;
+    }
     for (const u32 format : {1u, 3u, 10u}) {
       CheckBvhMirror(format);
     }
