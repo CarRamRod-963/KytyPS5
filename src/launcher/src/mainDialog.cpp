@@ -314,6 +314,9 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	AddFlag(args, info.no_required_lane_widths, "--no-required-lane-widths");
 	AddFlag(args, info.no_quad_helper_reads, "--no-quad-helper-reads");
 	AddFlag(args, info.no_bc_storage_shadow, "--no-bc-storage-shadow");
+	if (info.shader_simplification != Configuration::ShaderSimplification::Full) {
+		args << "--shader-simplification" << EnumToText(info.shader_simplification);
+	}
 	AddFlag(args, info.pro_enabled, "--trinity");
 	if (info.pro_enabled) {
 		args << "--pssr-upscaler" << EnumToText(info.pssr_upscaler);

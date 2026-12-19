@@ -682,6 +682,16 @@
             <property name="text"><string>Write compressed textures without an uncompressed copy (GPU test)</string></property>
            </widget>
           </item>
+          <item row="9" column="0">
+           <widget class="QLabel" name="label_shader_simplification">
+            <property name="text"><string>Shader simplification (GPU test):</string></property>
+           </widget>
+          </item>
+          <item row="9" column="1">
+           <widget class="QComboBox" name="comboBox_shader_simplification">
+            <property name="toolTip"><string>Which steps of the emulator's shader simplification run. Full is normal. NoLoads keeps bounds-checked memory reads behind their checks; NoPeephole, NoCse and NoSink leave out one step each; Off gives the GPU driver the shaders as translated. For comparing pictures in a report (AMD Radeon); Full for normal play.</string></property>
+           </widget>
+          </item>
          </layout>
         </widget>
        </item>
