@@ -250,8 +250,8 @@
             </item>
             <item row="12" column="1">
              <widget class="QCheckBox" name="checkBox_emulate_wave64">
-              <property name="toolTip"><string>Run wave64 compute shaders 32 lanes wide, as on GPUs with 32-lane subgroups, also on GPUs that support 64 lanes.</string></property>
-              <property name="text"><string>Emulate wave64 compute shaders</string></property>
+              <property name="toolTip"><string>Run wave64 compute and mesh shaders 32 lanes wide, as on GPUs with 32-lane subgroups, also on GPUs that support 64 lanes.</string></property>
+              <property name="text"><string>Emulate wave64 compute and mesh shaders</string></property>
              </widget>
             </item>
             <item row="13" column="1">
@@ -662,6 +662,12 @@
            <widget class="QCheckBox" name="checkBox_log_pipeline_executables">
             <property name="toolTip"><string>Write to the log how many lanes the GPU driver runs each shader with, and which shaders it runs at another width than the emulator translated them for. For reports about broken pictures; off for normal play.</string></property>
             <property name="text"><string>Log shader lane widths (GPU report)</string></property>
+           </widget>
+          </item>
+          <item row="6" column="0" colspan="2">
+           <widget class="QCheckBox" name="checkBox_no_required_lane_widths">
+            <property name="toolTip"><string>Let the GPU driver pick how many lanes mesh shaders run with, as before. By default the emulator asks for the width it translated them for where the GPU could pick another (AMD Radeon). For comparing pictures in a report; off for normal play.</string></property>
+            <property name="text"><string>Let the driver pick mesh shader lane widths (GPU test)</string></property>
            </widget>
           </item>
          </layout>
