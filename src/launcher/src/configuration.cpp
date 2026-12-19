@@ -85,6 +85,7 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(printf_output_file);
 	KYTY_CFG_SET(profiler_enabled);
 	KYTY_CFG_SET(log_pipeline_executables);
+	KYTY_CFG_SET(no_required_lane_widths);
 	KYTY_CFG_SET(renderdoc_enabled);
 	KYTY_CFG_SET(pro_enabled);
 	KYTY_CFG_SET(pssr_upscaler);
@@ -190,6 +191,7 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(printf_output_file);
 	KYTY_CFG_GET(profiler_enabled);
 	KYTY_CFG_GET(log_pipeline_executables);
+	KYTY_CFG_GET(no_required_lane_widths);
 	KYTY_CFG_GET(renderdoc_enabled);
 	KYTY_CFG_GET(guest_tsc_enabled);
 	KYTY_CFG_GET(pssr_upscaler);

@@ -370,6 +370,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	                                       Configuration::LogDirection::File);
 	m_ui->checkBox_profiler->setChecked(info.profiler_enabled);
 	m_ui->checkBox_log_pipeline_executables->setChecked(info.log_pipeline_executables);
+	m_ui->checkBox_no_required_lane_widths->setChecked(info.no_required_lane_widths);
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -614,6 +615,7 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.printf_output_file = ui.lineEdit_printf_file->text();
 	info.profiler_enabled = ui.checkBox_profiler->isChecked();
 	info.log_pipeline_executables = ui.checkBox_log_pipeline_executables->isChecked();
+	info.no_required_lane_widths  = ui.checkBox_no_required_lane_widths->isChecked();
 }
 
 void ConfigurationEditDialog::save() {

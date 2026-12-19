@@ -311,6 +311,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	args << "--printf-output-file" << info.printf_output_file;
 	AddFlag(args, info.profiler_enabled, "--profile");
 	AddFlag(args, info.log_pipeline_executables, "--log-pipeline-executables");
+	AddFlag(args, info.no_required_lane_widths, "--no-required-lane-widths");
 	AddFlag(args, info.pro_enabled, "--trinity");
 	if (info.pro_enabled) {
 		args << "--pssr-upscaler" << EnumToText(info.pssr_upscaler);
