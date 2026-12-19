@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 
 #include "common/assert.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/deviceDiagnostics.h"
@@ -100,8 +101,11 @@ void NoteRefusedFormat(const ImageInfo& info, DeviceDiagnostics::FormatUse use, 
 				NoteRefusedFormat(
 				    info, DeviceDiagnostics::FormatUse::Storage, volume ? 3u : 2u,
 				    volume ? "block-compressed 3D" : "block-compressed 2D",
-				    "created without storage use; block-compressed textures written by "
-				    "the guest will not render",
+				    Config::BcStorageShadowEnabled()
+				        ? "created without storage use; shader writes through block views go "
+				          "to an uncompressed shadow image and are copied in"
+				        : "created without storage use; block-compressed textures written by "
+				          "the guest will not render (--no-bc-storage-shadow)",
 				    true);
 			}
 		}
@@ -711,6 +715,20 @@ bool Image::NeedsBlockLayerCopy(const VulkanImage& image, const ImageViewInfo& v
 	       vk::blockExtent(image.format)[0] > 1 && vk::blockExtent(view.format)[0] == 1;
 }
 
+bool Image::UsesBcStorageShadow(const ImageViewInfo& view) const noexcept {
+	const bool volume = backing.image_type == vk::ImageType::e3D;
+	return DeviceDiagnostics::UsesBcStorageShadow(
+	    {.block_image       = vk::blockExtent(backing.format)[0] > 1,
+	     .uncompressed_view = view.format != backing.format && vk::blockExtent(view.format)[0] == 1,
+	     .storage_view      = static_cast<bool>(view.usage & vk::ImageUsageFlagBits::eStorage),
+	     .single_level      = view.level_count == 1,
+	     .whole_slices      = volume ? view.type == vk::ImageViewType::e3D
+	                                 : backing.image_type == vk::ImageType::e2D,
+	     .image_has_storage = static_cast<bool>(backing.usage & vk::ImageUsageFlagBits::eStorage),
+	     .enabled           = Config::BcStorageShadowEnabled(),
+	     .forced            = Config::BcStorageShadowForced()});
+}
+
 vk::ImageView Image::FindBlockLayerCopyView(const ImageViewInfo& view) {
 	auto copy = std::ranges::find_if(m_block_layer_copies, [&](const BlockLayerCopy& candidate) {
 		return candidate.level == view.base_level && candidate.base_layer == view.base_layer &&
@@ -719,14 +737,16 @@ vk::ImageView Image::FindBlockLayerCopyView(const ImageViewInfo& view) {
 	if (copy == m_block_layer_copies.end()) {
 		const auto block      = vk::blockExtent(backing.format);
 		const auto texel_size = vk::blockSize(view.format);
+		const bool volume     = backing.image_type == vk::ImageType::e3D;
 		ImageInfo  layers {};
 		layers.pixel_format = view.format;
 		layers.guest_format = texel_size == 16 ? Prospero::BufferFormat::k32_32_32_32UInt
 		                                       : Prospero::BufferFormat::k32_32UInt;
-		layers.extent       = {
+		layers.type   = volume ? Prospero::ImageType::kColor3D : Prospero::ImageType::kColor2D;
+		layers.extent = {
 		    (std::max(backing.extent.width >> view.base_level, 1u) + block[0] - 1u) / block[0],
 		    (std::max(backing.extent.height >> view.base_level, 1u) + block[1] - 1u) / block[1],
-		    1u};
+		    volume ? std::max(backing.extent.depth >> view.base_level, 1u) : 1u};
 		layers.resources       = {1, view.layer_count};
 		layers.pitch           = layers.extent.width;
 		layers.bytes_per_block = texel_size;
@@ -735,12 +755,17 @@ vk::ImageView Image::FindBlockLayerCopyView(const ImageViewInfo& view) {
 		added.base_layer       = view.base_layer;
 		added.layer_count      = view.layer_count;
 		added.format           = view.format;
+		added.shadow           = UsesBcStorageShadow(view);
 		added.image =
 		    std::make_unique<Image>(m_graphics, m_scheduler, layers, MemoryPriority::Class::Target);
 		added.staging = std::make_unique<Buffer>(
 		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
 		    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
-		    uint64_t {layers.extent.width} * layers.extent.height * texel_size * view.layer_count);
+		    uint64_t {layers.extent.width} * layers.extent.height * layers.extent.depth *
+		        texel_size * view.layer_count);
+		if (added.shadow) {
+			DeviceDiagnostics::BcStorageShadows().AddShadow();
+		}
 		copy = std::prev(m_block_layer_copies.end());
 	}
 	if (!copy->current) {
@@ -772,11 +797,13 @@ Image* Image::BlockLayerCopyOf(vk::ImageView view) noexcept {
 void Image::WriteBlockLayerCopy(vk::ImageView view) {
 	auto* written = BlockLayerCopyOf(view);
 	EXIT_IF(written == nullptr);
+	const auto owner = std::ranges::find_if(m_block_layer_copies, [&](const BlockLayerCopy& copy) {
+		return copy.image.get() == written;
+	});
+	owner->newer = owner->current = true;
 	for (auto& copy: m_block_layer_copies) {
-		if (copy.image.get() == written) {
-			copy.newer = copy.current = true;
-		} else {
-			// This image changes when the written copy goes back.
+		if (&copy != &*owner && copy.Overlaps(*owner)) {
+			// Its layers change in this image when the written copy goes back.
 			copy.current = false;
 		}
 	}
@@ -805,13 +832,16 @@ void Image::CopyBlockLayers(BlockLayerCopy& copy, bool to_copy) {
 	    {vk::ImageAspectFlagBits::eColor, copy.level, copy.base_layer, copy.layer_count},
 	    {},
 	    {std::max(backing.extent.width >> copy.level, 1u),
-	     std::max(backing.extent.height >> copy.level, 1u), 1u}};
+	     std::max(backing.extent.height >> copy.level, 1u), copy.image->info.extent.depth}};
 	const vk::BufferImageCopy layers {0,  0,
 	                                  0,  {vk::ImageAspectFlagBits::eColor, 0, 0, copy.layer_count},
 	                                  {}, copy.image->info.extent};
 	const auto                staging = copy.staging->Handle();
 	const auto                size    = copy.staging->Size();
 	m_copying_block_layers            = true;
+	if (copy.shadow) {
+		DeviceDiagnostics::BcStorageShadows().AddCopy(!to_copy, size);
+	}
 	if (to_copy) {
 		Download({&own, 1}, staging, 0, size);
 		copy.image->Upload({&layers, 1}, staging, 0, size);

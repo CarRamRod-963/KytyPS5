@@ -549,6 +549,60 @@ void TestDepthFeedback() {
         "feedback count text");
 }
 
+// The BC storage shadow serves single-level storage views of one block per
+// texel where the device refused storage use for the BC format, or every one
+// when forced; never with the shadow off.
+void TestBcStorageShadow() {
+  Diagnostics::BcStorageShadowCase refused{.block_image = true,
+                                           .uncompressed_view = true,
+                                           .storage_view = true,
+                                           .single_level = true,
+                                           .whole_slices = true,
+                                           .image_has_storage = false};
+  Check(Diagnostics::UsesBcStorageShadow(refused), "refused BC storage view");
+  auto with_storage = refused;
+  with_storage.image_has_storage = true;
+  Check(!Diagnostics::UsesBcStorageShadow(with_storage),
+        "BC image with storage use: direct view");
+  with_storage.forced = true;
+  Check(Diagnostics::UsesBcStorageShadow(with_storage), "forced shadow");
+  for (const auto clear : {&Diagnostics::BcStorageShadowCase::block_image,
+                           &Diagnostics::BcStorageShadowCase::uncompressed_view,
+                           &Diagnostics::BcStorageShadowCase::storage_view,
+                           &Diagnostics::BcStorageShadowCase::single_level,
+                           &Diagnostics::BcStorageShadowCase::whole_slices,
+                           &Diagnostics::BcStorageShadowCase::enabled}) {
+    auto view = refused;
+    view.forced = true;
+    view.*clear = false;
+    Check(!Diagnostics::UsesBcStorageShadow(view),
+          "a view the shadow does not serve");
+  }
+  Check(Diagnostics::BcStorageShadowLine(true, false, "") ==
+            "BC storage shadow: not needed (the device gives every BC format "
+            "storage use)",
+        "shadow line without refusals");
+  Check(
+      Diagnostics::BcStorageShadowLine(true, false, "Bc5UnormBlock (2D/3D)") ==
+          "BC storage shadow: on for Bc5UnormBlock (2D/3D) (storage "
+          "refused; shader writes go to an uncompressed copy)",
+      "shadow line with refusals");
+  Check(Diagnostics::BcStorageShadowLine(false, false, "Bc5UnormBlock (2D)")
+                .rfind("BC storage shadow: off (--no-bc-storage-shadow)", 0) ==
+            0,
+        "shadow line when off");
+  Diagnostics::BcStorageShadowCounts counts;
+  Check(Diagnostics::FormatBcStorageShadowCounts(counts.Totals()).empty(),
+        "no shadows, no text");
+  counts.AddShadow();
+  counts.AddCopy(false, 1u << 20u);
+  counts.AddCopy(true, 2u << 20u);
+  counts.AddCopy(true, 1u << 20u);
+  Check(Diagnostics::FormatBcStorageShadowCounts(counts.Totals()) ==
+            ", BC storage shadows 1 (1 copies in, 2 copies back, 4 MiB)",
+        "shadow count text");
+}
+
 } // namespace
 
 int main() {
@@ -564,6 +618,7 @@ int main() {
   TestLaneReport();
   TestFormatRefusals();
   TestDepthFeedback();
+  TestBcStorageShadow();
   std::printf("SubgroupPlanTests: ok\n");
   return 0;
 }

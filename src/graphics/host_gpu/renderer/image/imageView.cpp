@@ -312,7 +312,7 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		     image.layers);
 	}
 
-	if (NeedsBlockLayerCopy(image, normalized)) {
+	if (NeedsBlockLayerCopy(image, normalized) || UsesBcStorageShadow(normalized)) {
 		return FindBlockLayerCopyView(normalized);
 	}
 

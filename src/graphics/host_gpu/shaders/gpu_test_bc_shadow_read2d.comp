@@ -1,0 +1,20 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Reads every block of a block-compressed level through a sampled view of one 16-byte block per
+// texel into a buffer, row after row.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform utexture2D source;
+layout(set = 0, binding = 1, std430) writeonly buffer Blocks {
+	uvec4 blocks[];
+};
+
+void main() {
+	const ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+	const ivec2 size  = textureSize(source, 0);
+	if (any(greaterThanEqual(block, size))) {
+		return;
+	}
+	blocks[block.y * size.x + block.x] = texelFetch(source, block, 0);
+}

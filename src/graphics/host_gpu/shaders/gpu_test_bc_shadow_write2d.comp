@@ -1,0 +1,20 @@
+#version 450
+
+// Writes the blocks of the left half of a block-compressed level through a storage view of one
+// 16-byte block per texel; the other blocks keep their values.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba32ui) uniform uimage2D destination;
+
+layout(push_constant) uniform Frame {
+	uint frame;
+};
+
+void main() {
+	const ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+	const ivec2 size  = imageSize(destination);
+	if (block.x >= size.x / 2 || block.y >= size.y) {
+		return;
+	}
+	imageStore(destination, block, uvec4(0xb10c0000u | frame, block.x, block.y, 0x5ad0u));
+}
