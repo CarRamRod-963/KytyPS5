@@ -378,6 +378,9 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());
 			// Images and views created without a use the device refuses for their format.
 			line += DeviceDiagnostics::FormatRefusalCounts(DeviceDiagnostics::Formats().Totals());
+			// Storage views of BC images served from uncompressed shadow images.
+			line += DeviceDiagnostics::FormatBcStorageShadowCounts(
+			    DeviceDiagnostics::BcStorageShadows().Totals());
 			// Draws that read the depth they write where the device has no feedback loops.
 			line += DeviceDiagnostics::FormatDepthFeedbackCounts(
 			    DeviceDiagnostics::DepthFeedbackDraws().Draws(),

@@ -1,0 +1,20 @@
+#version 450
+
+// Writes the blocks of the left half of every slice of a block-compressed volume level through a
+// storage view of one 16-byte block per texel; the other blocks keep their values.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 0, rgba32ui) uniform uimage3D destination;
+
+layout(push_constant) uniform Frame {
+	uint frame;
+};
+
+void main() {
+	const ivec3 block = ivec3(gl_GlobalInvocationID);
+	const ivec3 size  = imageSize(destination);
+	if (block.x >= size.x / 2 || any(greaterThanEqual(block.yz, size.yz))) {
+		return;
+	}
+	imageStore(destination, block, uvec4(0xb10c0000u | frame, block.x, block.y, block.z));
+}

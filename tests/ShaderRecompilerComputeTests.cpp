@@ -11,6 +11,9 @@
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
+#include "gpu_test_shaders/gpu_test_bc_shadow_read2d_spv.h"
+#include "gpu_test_shaders/gpu_test_bc_shadow_write2d_spv.h"
+#include "gpu_test_shaders/gpu_test_bc_shadow_write3d_spv.h"
 #include "gpu_test_shaders/gpu_test_block_layers_spv.h"
 #include "gpu_test_shaders/gpu_test_helper_lanes_spv.h"
 #include "gpu_test_shaders/gpu_test_helper_values_spv.h"
@@ -17403,6 +17406,518 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // AMD's Windows driver refuses storage use for BC5 and BC6H images, so a
+  // guest shader that writes such a texture through a storage view of one
+  // 16-byte block per texel (Saros' virtual-texture pools, BC6H volumes) would
+  // write through a view the image cannot have. Such views are views of an
+  // uncompressed shadow of the level (Image::UsesBcStorageShadow); the shadow
+  // goes back into the BC image before its next other use and is refreshed
+  // when the BC image is newer. --force-bc-storage-shadow serves every such
+  // view from a shadow, so the path runs on GPUs that give BC formats storage
+  // use too; without it the device's own choice is checked and named.
+  void CheckBcStorageShadow() {
+    constexpr const char *name = "BcStorageShadow";
+    constexpr uintptr_t base = 0x0000000209000000ull;
+    constexpr uint64_t allocation_size = 0x400000;
+    constexpr uint64_t volume_offset = 0x200000;
+    constexpr uint32_t layers = 2;
+    EnsureRuntimeContext();
+    const auto device = std::string(
+        m_runtime_context.GetPhysicalDeviceProperties().deviceName.data());
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &direct_offset) == 0,
+            "BC shadow direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "BC shadow fixed mapping failed");
+
+    const auto shader_module = [&](const uint32_t *code, size_t bytes) {
+      vk::ShaderModuleCreateInfo info{};
+      info.sType = vk::StructureType::eShaderModuleCreateInfo;
+      info.codeSize = bytes;
+      info.pCode = code;
+      vk::ShaderModule module = nullptr;
+      RequireVk(name, "pipeline",
+                m_device.createShaderModule(&info, nullptr, &module),
+                "vkCreateShaderModule");
+      return module;
+    };
+    struct Pipeline {
+      vk::ShaderModule module = nullptr;
+      vk::DescriptorSetLayout set_layout = nullptr;
+      vk::PipelineLayout layout = nullptr;
+      vk::Pipeline pipeline = nullptr;
+    };
+    const auto make_pipeline =
+        [&](const uint32_t *code, size_t bytes,
+            std::initializer_list<vk::DescriptorType> types) {
+          Pipeline ret;
+          ret.module = shader_module(code, bytes);
+          std::vector<vk::DescriptorSetLayoutBinding> set_bindings;
+          for (const auto type : types) {
+            set_bindings.push_back({static_cast<uint32_t>(set_bindings.size()),
+                                    type, 1,
+                                    vk::ShaderStageFlagBits::eCompute});
+          }
+          vk::DescriptorSetLayoutCreateInfo set_info{};
+          set_info.sType = vk::StructureType::eDescriptorSetLayoutCreateInfo;
+          set_info.flags =
+              vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+          set_info.bindingCount = static_cast<uint32_t>(set_bindings.size());
+          set_info.pBindings = set_bindings.data();
+          RequireVk(name, "pipeline",
+                    m_device.createDescriptorSetLayout(&set_info, nullptr,
+                                                       &ret.set_layout),
+                    "vkCreateDescriptorSetLayout");
+          const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0,
+                                           4};
+          vk::PipelineLayoutCreateInfo layout_info{};
+          layout_info.sType = vk::StructureType::ePipelineLayoutCreateInfo;
+          layout_info.setLayoutCount = 1;
+          layout_info.pSetLayouts = &ret.set_layout;
+          layout_info.pushConstantRangeCount = 1;
+          layout_info.pPushConstantRanges = &push;
+          RequireVk(
+              name, "pipeline",
+              m_device.createPipelineLayout(&layout_info, nullptr, &ret.layout),
+              "vkCreatePipelineLayout");
+          vk::ComputePipelineCreateInfo pipeline_info{};
+          pipeline_info.sType = vk::StructureType::eComputePipelineCreateInfo;
+          pipeline_info.stage.sType =
+              vk::StructureType::ePipelineShaderStageCreateInfo;
+          pipeline_info.stage.stage = vk::ShaderStageFlagBits::eCompute;
+          pipeline_info.stage.module = ret.module;
+          pipeline_info.stage.pName = "main";
+          pipeline_info.layout = ret.layout;
+          RequireVk(name, "pipeline",
+                    m_device.createComputePipelines(nullptr, 1, &pipeline_info,
+                                                    nullptr, &ret.pipeline),
+                    "vkCreateComputePipelines");
+          return ret;
+        };
+    const auto write2d = make_pipeline(GPU_TEST_BC_SHADOW_WRITE2D_SPV,
+                                       sizeof(GPU_TEST_BC_SHADOW_WRITE2D_SPV),
+                                       {vk::DescriptorType::eStorageImage});
+    const auto write3d = make_pipeline(GPU_TEST_BC_SHADOW_WRITE3D_SPV,
+                                       sizeof(GPU_TEST_BC_SHADOW_WRITE3D_SPV),
+                                       {vk::DescriptorType::eStorageImage});
+    const auto read2d = make_pipeline(GPU_TEST_BC_SHADOW_READ2D_SPV,
+                                      sizeof(GPU_TEST_BC_SHADOW_READ2D_SPV),
+                                      {vk::DescriptorType::eSampledImage,
+                                       vk::DescriptorType::eStorageBuffer});
+
+    for (const bool forced : {true, false}) {
+      Config::ConfigOptions options;
+      options.printf_direction = Config::LogDirection::Silent;
+      options.force_bc_storage_shadow = forced;
+      LoadTestConfig(options);
+      std::mt19937 random(forced ? 0x0bc5u : 0x0bc6u);
+      std::generate_n(static_cast<uint32_t *>(mapped), allocation_size / 4,
+                      [&] { return static_cast<uint32_t>(random()); });
+
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      context.InitializeGpu(nullptr);
+      scheduler.Begin(registers, user_config, shaders);
+      std::vector<PipelineCache::Pipeline> descriptor_pipelines;
+      {
+        auto &resources = context;
+        resources.MapMemory(base, allocation_size);
+        auto &cache = resources.GetTextureCache();
+        auto &executor = context.GetRenderExecutor();
+
+        // A BC5 array (64x64, 3 levels, 2 layers) and a BC6H volume
+        // (32x32x8, 2 levels).
+        auto array_desc = MakeLinearDesc(base, 0, vk::Format::eBc5UnormBlock,
+                                         Prospero::BufferFormat::kBc5UNorm,
+                                         Prospero::ImageType::kColor2D,
+                                         {64, 64, 1}, layers, 16, 1);
+        array_desc.info.resources.levels = 3;
+        array_desc.info.tile_mode = Prospero::TileMode::kStandard4KB;
+        array_desc.info.UpdateSize();
+        array_desc.view_info.level_count = 3;
+        auto volume_desc = MakeLinearDesc(
+            base + volume_offset, 0, vk::Format::eBc6HUfloatBlock,
+            Prospero::BufferFormat::kBc6UFloat, Prospero::ImageType::kColor3D,
+            {32, 32, 8}, 1, 16, 1);
+        volume_desc.info.resources.levels = 2;
+        volume_desc.info.tile_mode = Prospero::TileMode::kStandard4KB;
+        if (volume_desc.info.TryUpdateSize() != nullptr) {
+          volume_desc.info.tile_mode = Prospero::TileMode::kLinear;
+          volume_desc.info.UpdateSize();
+        }
+        volume_desc.view_info.level_count = 2;
+        Require(name, "fixture",
+                array_desc.info.data.size <= volume_offset &&
+                    volume_desc.info.data.size <=
+                        allocation_size - volume_offset,
+                "the BC images do not fit the mapping");
+        const auto array_id = cache.FindImage(array_desc);
+        (void)cache.FindTexture(array_id, array_desc);
+        const auto volume_id = cache.FindImage(volume_desc);
+        (void)cache.FindTexture(volume_id, volume_desc);
+        Require(name, "images", array_id && volume_id && array_id != volume_id,
+                "the BC images were not created");
+        const auto storage_use = [&](ImageId id) {
+          return static_cast<bool>(cache.GetImage(id).backing.usage &
+                                   vk::ImageUsageFlagBits::eStorage);
+        };
+        std::printf("[gpu]     %s on %s%s: BC5 2D %s storage use, BC6H 3D %s "
+                    "storage use\n",
+                    name, device.c_str(), forced ? " (forced)" : "",
+                    storage_use(array_id) ? "has" : "lacks",
+                    storage_use(volume_id) ? "has" : "lacks");
+
+        // The blocks of one level of one layer as the native image holds
+        // them: x fastest, then y, then z.
+        const auto block_extent = [&](ImageId id, uint32_t level) {
+          const auto &image = cache.GetImage(id);
+          return vk::Extent3D{
+              (std::max(image.info.extent.width >> level, 1u) + 3) / 4,
+              (std::max(image.info.extent.height >> level, 1u) + 3) / 4,
+              image.info.IsVolume()
+                  ? std::max(image.info.extent.depth >> level, 1u)
+                  : 1u};
+        };
+        const auto read_level = [&](ImageId id, uint32_t level,
+                                    uint32_t layer) {
+          auto &image = cache.GetImage(id);
+          const auto blocks = block_extent(id, level);
+          const uint64_t size =
+              uint64_t{blocks.width} * blocks.height * blocks.depth * 16;
+          vk::BufferImageCopy copy{};
+          copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, level,
+                                   layer, 1};
+          copy.imageExtent = vk::Extent3D{
+              std::max(image.info.extent.width >> level, 1u),
+              std::max(image.info.extent.height >> level, 1u), blocks.depth};
+          auto readback = CreateHostBuffer(
+              name, size, vk::BufferUsageFlagBits::eTransferDst,
+              std::vector<u32>(size / 4));
+          image.Download({&copy, 1}, readback.buffer, 0, size);
+          vk::MemoryBarrier barrier{};
+          barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+          barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+          scheduler.Current().Handle().pipelineBarrier(
+              vk::PipelineStageFlagBits::eTransfer,
+              vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
+              nullptr);
+          scheduler.Finish();
+          auto words = ReadBuffer(name, readback, size / 4);
+          DestroyBuffer(&readback);
+          return words;
+        };
+        // Every subresource, to tell that a write changed only its own.
+        const auto read_all = [&](ImageId id) {
+          const auto &info = cache.GetImage(id).info;
+          std::vector<std::vector<u32>> ret;
+          for (uint32_t level = 0; level < info.resources.levels; level++) {
+            for (uint32_t layer = 0;
+                 layer < (info.IsVolume() ? 1u : info.resources.layers);
+                 layer++) {
+              ret.push_back(read_level(id, level, layer));
+            }
+          }
+          return ret;
+        };
+        // The written blocks (the left half of each row) replace `before`.
+        const auto expected = [&](ImageId id, uint32_t level,
+                                  std::vector<u32> before, uint32_t frame) {
+          const auto blocks = block_extent(id, level);
+          const bool volume = cache.GetImage(id).info.IsVolume();
+          for (uint32_t z = 0; z < blocks.depth; z++) {
+            for (uint32_t y = 0; y < blocks.height; y++) {
+              for (uint32_t x = 0; x < blocks.width / 2; x++) {
+                const auto at =
+                    ((uint64_t{z} * blocks.height + y) * blocks.width + x) * 4;
+                before[at] = 0xb10c0000u | frame;
+                before[at + 1] = x;
+                before[at + 2] = y;
+                before[at + 3] = volume ? z : 0x5ad0u;
+              }
+            }
+          }
+          return before;
+        };
+        const auto bound_program = [&](bool storage, bool volume) {
+          ShaderRecompiler::IR::Program program{};
+          program.stage = ShaderType::Compute;
+          program.resource_tracking_complete = true;
+          ShaderRecompiler::IR::ImageResource resource{};
+          resource.resource_class =
+              storage ? ShaderRecompiler::IR::ImageResourceClass::Storage
+                      : ShaderRecompiler::IR::ImageResourceClass::Sampled;
+          resource.numeric_class = Prospero::TextureNumericClass::Uint;
+          resource.dimension =
+              volume ? ShaderRecompiler::Decoder::ImageDimension::Dim3D
+                     : ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+          resource.read = !storage;
+          resource.written = storage;
+          program.info.images.push_back(resource);
+          for (auto &image : program.info.images) {
+            const auto kind =
+                *ShaderRecompiler::IR::DescriptorBindingForImage(image);
+            const auto index = static_cast<size_t>(kind);
+            image.descriptor_index = program.bindings.descriptor_counts[index];
+            program.bindings.descriptor_counts[index] += image.mip_count;
+            program.bindings.descriptor_mask |= uint64_t{1} << index;
+          }
+          ShaderRecompiler::IR::CompiledShaderInfo info{};
+          info.stage = program.stage;
+          info.info = std::move(program.info);
+          info.bindings = std::move(program.bindings);
+          return info;
+        };
+        auto storage2d = bound_program(true, false);
+        auto storage3d = bound_program(true, true);
+        auto sampled2d = bound_program(false, false);
+        ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+        snapshot.images.resize(1);
+        // Binds one block view of `level` / `layer` of the image and returns
+        // the bound view and layout.
+        const auto bind =
+            [&](const ShaderRecompiler::IR::CompiledShaderInfo &info,
+                ImageId id, const TextureCache::ImageDesc &desc, bool storage,
+                uint32_t level, uint32_t layer) {
+              ShaderStageRuntime runtime{&info, &snapshot};
+              PreparedBindings bindings;
+              bindings.runtime = &runtime;
+              bindings.images.resize(1);
+              auto view = desc;
+              view.view_info.format = vk::Format::eR32G32B32A32Uint;
+              view.view_info.base_level = level;
+              view.view_info.level_count = 1;
+              view.view_info.base_layer = layer;
+              view.view_info.layer_count = 1;
+              view.view_info.type = cache.GetImage(id).info.IsVolume()
+                                        ? vk::ImageViewType::e3D
+                                        : vk::ImageViewType::e2D;
+              if (storage) {
+                view.type = BindingType::Storage;
+                view.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+              }
+              auto &binding = bindings.images[0];
+              binding.image_id = id;
+              binding.desc = view;
+              binding.image_view = cache.FindTexture(id, binding.desc);
+              descriptor_pipelines.push_back(
+                  RenderExecutorTestAccess::CommitBindings(
+                      executor, scheduler.Current(), bindings));
+              return vk::DescriptorImageInfo{nullptr, binding.image_view,
+                                             binding.layout};
+            };
+        const auto write = [&](ImageId id, const TextureCache::ImageDesc &desc,
+                               uint32_t level, uint32_t layer, uint32_t frame) {
+          const bool volume = cache.GetImage(id).info.IsVolume();
+          const auto image_info = bind(volume ? storage3d : storage2d, id, desc,
+                                       true, level, layer);
+          const auto &pipeline = volume ? write3d : write2d;
+          vk::WriteDescriptorSet set{};
+          set.sType = vk::StructureType::eWriteDescriptorSet;
+          set.dstBinding = 0;
+          set.descriptorCount = 1;
+          set.descriptorType = vk::DescriptorType::eStorageImage;
+          set.pImageInfo = &image_info;
+          const auto blocks = block_extent(id, level);
+          auto handle = scheduler.Current().DispatchHandle(true, false);
+          handle.bindPipeline(vk::PipelineBindPoint::eCompute,
+                              pipeline.pipeline);
+          handle.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
+                                      pipeline.layout, 0, 1, &set);
+          handle.pushConstants(pipeline.layout,
+                               vk::ShaderStageFlagBits::eCompute, 0, 4, &frame);
+          if (volume) {
+            handle.dispatch((blocks.width + 3) / 4, (blocks.height + 3) / 4,
+                            (blocks.depth + 3) / 4);
+          } else {
+            handle.dispatch((blocks.width + 7) / 8, (blocks.height + 7) / 8, 1);
+          }
+          RenderExecutorTestAccess::ResetBindings(executor);
+        };
+        // Samples one level of one layer through a block view of the BC image
+        // itself (not a shadow) into a buffer.
+        const auto sample = [&](ImageId id, const TextureCache::ImageDesc &desc,
+                                uint32_t level, uint32_t layer) {
+          const auto blocks = block_extent(id, level);
+          const uint64_t size = uint64_t{blocks.width} * blocks.height * 16;
+          auto output = CreateHostBuffer(
+              name, size, vk::BufferUsageFlagBits::eStorageBuffer,
+              std::vector<u32>(size / 4));
+          const auto image_info =
+              bind(sampled2d, id, desc, false, level, layer);
+          const vk::DescriptorBufferInfo buffer_info{output.buffer, 0, size};
+          std::array<vk::WriteDescriptorSet, 2> sets{};
+          for (uint32_t i = 0; i < 2; i++) {
+            sets[i].sType = vk::StructureType::eWriteDescriptorSet;
+            sets[i].dstBinding = i;
+            sets[i].descriptorCount = 1;
+          }
+          sets[0].descriptorType = vk::DescriptorType::eSampledImage;
+          sets[0].pImageInfo = &image_info;
+          sets[1].descriptorType = vk::DescriptorType::eStorageBuffer;
+          sets[1].pBufferInfo = &buffer_info;
+          const uint32_t frame = 0;
+          auto handle = scheduler.Current().DispatchHandle(true, false);
+          handle.bindPipeline(vk::PipelineBindPoint::eCompute, read2d.pipeline);
+          handle.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
+                                      read2d.layout, 0, 2, sets.data());
+          handle.pushConstants(read2d.layout, vk::ShaderStageFlagBits::eCompute,
+                               0, 4, &frame);
+          handle.dispatch((blocks.width + 7) / 8, (blocks.height + 7) / 8, 1);
+          RenderExecutorTestAccess::ResetBindings(executor);
+          vk::MemoryBarrier barrier{};
+          barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+          barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+          scheduler.Current().Handle().pipelineBarrier(
+              vk::PipelineStageFlagBits::eComputeShader,
+              vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
+              nullptr);
+          scheduler.Finish();
+          auto words = ReadBuffer(name, output, size / 4);
+          DestroyBuffer(&output);
+          return words;
+        };
+        const auto counts = [] {
+          return Libs::Graphics::DeviceDiagnostics::BcStorageShadows().Totals();
+        };
+
+        // Level 1 of layer 1 of the BC5 array: four frames of a write, then a
+        // sample of the BC image. The shadow is filled once, and goes back
+        // once per write.
+        const bool array_shadow = forced || !storage_use(array_id);
+        const auto array_before = read_all(array_id);
+        const auto array_counts = counts();
+        constexpr uint32_t level = 1;
+        constexpr uint32_t layer = 1;
+        constexpr size_t written = level * layers + layer;
+        for (uint32_t frame = 0; frame < 4; frame++) {
+          write(array_id, array_desc, level, layer, frame);
+          const auto sampled = sample(array_id, array_desc, level, layer);
+          Require(name, "sampled after a write",
+                  sampled ==
+                      expected(array_id, level, array_before[written], frame),
+                  fmt::format("frame {}: a sample of the BC image did not see "
+                              "the blocks a shader wrote through its storage "
+                              "view, or lost the others",
+                              frame));
+        }
+        auto array_after = read_all(array_id);
+        for (size_t i = 0; i < array_after.size(); i++) {
+          Require(name, "downloaded after the writes",
+                  array_after[i] ==
+                      (i == written
+                           ? expected(array_id, level, array_before[written], 3)
+                           : array_before[i]),
+                  fmt::format("subresource {} of the BC array is wrong after "
+                              "the writes (subresource {} was written)",
+                              i, written));
+        }
+        const auto after_frames = counts();
+        if (array_shadow) {
+          Require(
+              name, "copies only when dirty",
+              after_frames.shadows == array_counts.shadows + 1 &&
+                  after_frames.copies_in == array_counts.copies_in + 1 &&
+                  after_frames.copies_back == array_counts.copies_back + 4,
+              fmt::format("four write/sample frames made {} shadows, {} "
+                          "copies in and {} copies back (expected 1, 1, 4)",
+                          after_frames.shadows - array_counts.shadows,
+                          after_frames.copies_in - array_counts.copies_in,
+                          after_frames.copies_back - array_counts.copies_back));
+        } else {
+          Require(name, "no shadow",
+                  after_frames.shadows == array_counts.shadows,
+                  "a BC image with storage use got a shadow");
+        }
+
+        // A transfer writes new blocks into the BC image: the next shader
+        // write must start from them, not from the shadow's old copy.
+        {
+          auto &image = cache.GetImage(array_id);
+          const auto blocks = block_extent(array_id, level);
+          const uint64_t size = uint64_t{blocks.width} * blocks.height * 16;
+          std::vector<u32> fresh(size / 4);
+          std::generate(fresh.begin(), fresh.end(),
+                        [&] { return static_cast<u32>(random()); });
+          auto upload = CreateHostBuffer(
+              name, size, vk::BufferUsageFlagBits::eTransferSrc, fresh);
+          vk::BufferImageCopy copy{};
+          copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, level,
+                                   layer, 1};
+          copy.imageExtent = vk::Extent3D{32, 32, 1};
+          image.Upload({&copy, 1}, upload.buffer, 0, size);
+          scheduler.Finish();
+          DestroyBuffer(&upload);
+          write(array_id, array_desc, level, layer, 9);
+          Require(name, "write after a transfer",
+                  read_level(array_id, level, layer) ==
+                      expected(array_id, level, fresh, 9),
+                  "a shader write after a transfer into the BC image lost the "
+                  "transferred blocks it did not write");
+          if (array_shadow) {
+            Require(name, "refresh after a transfer",
+                    counts().copies_in == after_frames.copies_in + 1,
+                    "the shadow was not refreshed once after the BC image "
+                    "changed");
+          }
+        }
+
+        // Level 1 of the BC6H volume (4x4 blocks x 4 slices).
+        const bool volume_shadow = forced || !storage_use(volume_id);
+        if (volume_shadow) {
+          const auto volume_before = read_all(volume_id);
+          write(volume_id, volume_desc, 1, 0, 7);
+          const auto volume_after = read_all(volume_id);
+          Require(name, "volume level written",
+                  volume_after[1] ==
+                      expected(volume_id, 1, volume_before[1], 7),
+                  "a shader write to a BC volume level through its storage "
+                  "view is wrong in the volume");
+          Require(name, "volume other level",
+                  volume_after[0] == volume_before[0],
+                  "a shader write to one BC volume level changed another");
+        } else {
+          std::printf(
+              "[gpu]     %s on %s: the BC6H volume has storage use, its "
+              "direct block view is not checked\n",
+              name, device.c_str());
+        }
+
+        RenderExecutorTestAccess::DestroyDescriptorPipelines(
+            executor, descriptor_pipelines);
+        resources.UnmapMemory(base, allocation_size);
+        scheduler.Finish();
+      }
+    }
+    Config::ConfigOptions options;
+    options.printf_direction = Config::LogDirection::Silent;
+    LoadTestConfig(options);
+    for (const auto *pipeline : {&write2d, &write3d, &read2d}) {
+      m_device.destroyPipeline(pipeline->pipeline, nullptr);
+      m_device.destroyPipelineLayout(pipeline->layout, nullptr);
+      m_device.destroyDescriptorSetLayout(pipeline->set_layout, nullptr);
+      m_device.destroyShaderModule(pipeline->module, nullptr);
+    }
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "BC shadow fixed mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "BC shadow direct-memory release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
   // A shader writes a depth image's stencil plane as an R8_UINT storage image
   // (Ghost of Yotei writes the main depth target's plane every frame).
   // Depth/stencil images cannot be storage images, so the writes go to a color
@@ -76861,6 +77376,11 @@ int main(int argc, char **argv) {
     vulkan.CheckBlockLayerViews();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--bc-storage-shadow-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBcStorageShadow();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--color-clear-check-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckColorClearCheck();
@@ -77639,6 +78159,7 @@ int main(int argc, char **argv) {
   vulkan.CheckSwappedDepthReadback();
   vulkan.CheckStencilPlaneStorage();
   vulkan.CheckBlockLayerViews();
+  vulkan.CheckBcStorageShadow();
   vulkan.CheckUnifiedImageViewCache();
   vulkan.CheckPackedTextureComponents();
   vulkan.CheckCubeFaceStorage();

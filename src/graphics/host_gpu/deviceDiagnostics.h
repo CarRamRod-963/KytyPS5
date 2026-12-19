@@ -518,6 +518,97 @@ private:
 	return text;
 }
 
+// The BC storage shadow: a shader-writable (storage) view of a block-compressed image, in the
+// uncompressed format of one block per texel, is a view of an uncompressed shadow image holding the
+// block bytes of the viewed level and layers where the device cannot give the BC image storage use
+// (AMD refuses BC5 and BC6H). The shadow goes back into the BC image before its next other use.
+struct BcStorageShadowCase {
+	bool block_image       = false; // The image has a block-compressed format.
+	bool uncompressed_view = false; // The view format has one texel per block.
+	bool storage_view      = false;
+	bool single_level      = false;
+	bool whole_slices      = false; // 2D image, or a 3D view of all slices of a 3D image.
+	bool image_has_storage = false; // The device gave the BC image storage use.
+	bool enabled           = true;  // --no-bc-storage-shadow clears it.
+	bool forced            = false; // --force-bc-storage-shadow (diagnostic).
+};
+
+[[nodiscard]] constexpr bool UsesBcStorageShadow(const BcStorageShadowCase& view) noexcept {
+	if (!view.enabled || !view.block_image || !view.uncompressed_view || !view.storage_view ||
+	    !view.single_level || !view.whole_slices) {
+		return false;
+	}
+	return view.forced || !view.image_has_storage;
+}
+
+// "BC storage shadow: on for Bc5UnormBlock, Bc6HUfloatBlock (refused storage)"; `refused` lists the
+// BC formats the device refuses storage use for, separated by ", ".
+[[nodiscard]] inline std::string BcStorageShadowLine(bool enabled, bool forced,
+                                                     const std::string& refused) {
+	std::string text = "BC storage shadow: ";
+	if (!enabled) {
+		text += "off (--no-bc-storage-shadow)";
+		if (!refused.empty()) {
+			text +=
+			    "; storage refused for " + refused + ", writes through such views are undefined";
+		}
+		return text;
+	}
+	if (forced) {
+		text += "forced for every BC format (--force-bc-storage-shadow)";
+		if (!refused.empty()) {
+			text += "; storage refused for " + refused;
+		}
+		return text;
+	}
+	if (refused.empty()) {
+		return text + "not needed (the device gives every BC format storage use)";
+	}
+	return text + "on for " + refused +
+	       " (storage refused; shader writes go to an uncompressed copy)";
+}
+
+// Shadow images made, copies of BC blocks into them and back, and the bytes moved. Lock-free.
+class BcStorageShadowCounts {
+public:
+	struct Counts {
+		uint64_t shadows     = 0;
+		uint64_t copies_in   = 0;
+		uint64_t copies_back = 0;
+		uint64_t bytes       = 0;
+	};
+	void AddShadow() noexcept { m_shadows.fetch_add(1, std::memory_order_relaxed); }
+	void AddCopy(bool back, uint64_t bytes) noexcept {
+		(back ? m_copies_back : m_copies_in).fetch_add(1, std::memory_order_relaxed);
+		m_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	}
+	[[nodiscard]] Counts Totals() const noexcept {
+		return {
+		    m_shadows.load(std::memory_order_relaxed), m_copies_in.load(std::memory_order_relaxed),
+		    m_copies_back.load(std::memory_order_relaxed), m_bytes.load(std::memory_order_relaxed)};
+	}
+
+private:
+	std::atomic<uint64_t> m_shadows {0};
+	std::atomic<uint64_t> m_copies_in {0};
+	std::atomic<uint64_t> m_copies_back {0};
+	std::atomic<uint64_t> m_bytes {0};
+};
+
+// ", BC storage shadows 3 (12 copies in, 40 copies back, 150 MiB)"; empty without any.
+[[nodiscard]] inline std::string
+FormatBcStorageShadowCounts(const BcStorageShadowCounts::Counts& counts) {
+	if (counts.shadows == 0u) {
+		return {};
+	}
+	char text[160];
+	std::snprintf(text, sizeof(text),
+	              ", BC storage shadows %" PRIu64 " (%" PRIu64 " copies in, %" PRIu64
+	              " copies back, %" PRIu64 " MiB)",
+	              counts.shadows, counts.copies_in, counts.copies_back, counts.bytes >> 20u);
+	return text;
+}
+
 // The process-wide reports.
 [[nodiscard]] inline LaneReport& Lanes() {
 	static LaneReport report;
@@ -530,6 +621,10 @@ private:
 [[nodiscard]] inline DepthFeedback& DepthFeedbackDraws() {
 	static DepthFeedback report;
 	return report;
+}
+[[nodiscard]] inline BcStorageShadowCounts& BcStorageShadows() {
+	static BcStorageShadowCounts counts;
+	return counts;
 }
 
 } // namespace Libs::Graphics::DeviceDiagnostics

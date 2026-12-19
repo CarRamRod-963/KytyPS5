@@ -96,6 +96,10 @@ public:
 	// a shader wrote it (WriteBlockLayerCopy).
 	[[nodiscard]] static bool NeedsBlockLayerCopy(const VulkanImage&   image,
 	                                              const ImageViewInfo& view) noexcept;
+	// The same copy (of one level, as a 2D array or a whole 3D level) serves a storage view of
+	// one block per texel of a BC image the device refused storage use for (AMD: BC5, BC6H), or
+	// every such view with --force-bc-storage-shadow (DeviceDiagnostics::UsesBcStorageShadow).
+	[[nodiscard]] bool UsesBcStorageShadow(const ImageViewInfo& view) const noexcept;
 	// The copy that owns `view`, if any.
 	[[nodiscard]] Image* BlockLayerCopyOf(vk::ImageView view) noexcept;
 	// A shader writes the copy that owns `view` next: its layers are newer than this image's.
@@ -318,6 +322,12 @@ private:
 		bool current = false;
 		// The copy holds values this image does not have yet.
 		bool newer = false;
+		// A BC storage shadow (counted in DeviceDiagnostics::BcStorageShadows).
+		bool               shadow = false;
+		[[nodiscard]] bool Overlaps(const BlockLayerCopy& other) const noexcept {
+			return level == other.level && base_layer < other.base_layer + other.layer_count &&
+			       other.base_layer < base_layer + layer_count;
+		}
 	};
 	[[nodiscard]] vk::ImageView FindBlockLayerCopyView(const ImageViewInfo& view);
 	// Copies a copy's layers between it and this image through its staging buffer.

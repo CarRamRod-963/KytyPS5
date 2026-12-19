@@ -1198,6 +1198,47 @@ void WindowContext::CreateVulkan() {
 	    graphic_ctx.physical_device.getImageFormatProperties2(block_texel_view_info);
 	graphic_ctx.supports_block_texel_view = block_texel_view_props.result == vk::Result::eSuccess;
 	LOGF("Block Texel View support: %s\n", graphic_ctx.supports_block_texel_view ? "Yes" : "No");
+	{
+		// BC formats whose images cannot take storage use (with the flags block views need):
+		// shader writes through block views of them go to an uncompressed shadow image.
+		std::string refused;
+		for (const auto format:
+		     {vk::Format::eBc1RgbaUnormBlock, vk::Format::eBc2UnormBlock,
+		      vk::Format::eBc3UnormBlock, vk::Format::eBc4UnormBlock, vk::Format::eBc4SnormBlock,
+		      vk::Format::eBc5UnormBlock, vk::Format::eBc5SnormBlock, vk::Format::eBc6HUfloatBlock,
+		      vk::Format::eBc6HSfloatBlock, vk::Format::eBc7UnormBlock}) {
+			std::string types;
+			for (const auto type: {vk::ImageType::e2D, vk::ImageType::e3D}) {
+				auto flags = vk::ImageCreateFlagBits::eMutableFormat |
+				             vk::ImageCreateFlagBits::eBlockTexelViewCompatible |
+				             vk::ImageCreateFlagBits::eExtendedUsage;
+				if (type == vk::ImageType::e3D) {
+					flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
+				}
+				const vk::PhysicalDeviceImageFormatInfo2 info {
+				    .format = format,
+				    .type   = type,
+				    .tiling = vk::ImageTiling::eOptimal,
+				    .usage  = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
+				              vk::ImageUsageFlagBits::eTransferSrc |
+				              vk::ImageUsageFlagBits::eTransferDst,
+				    .flags  = flags,
+				};
+				if (graphic_ctx.physical_device.getImageFormatProperties2(info).result !=
+				    vk::Result::eSuccess) {
+					types += types.empty() ? "" : "/";
+					types += type == vk::ImageType::e2D ? "2D" : "3D";
+				}
+			}
+			if (!types.empty()) {
+				refused += refused.empty() ? "" : ", ";
+				refused += vk::to_string(format) + " (" + types + ")";
+			}
+		}
+		LOGF("%s\n", Libs::Graphics::DeviceDiagnostics::BcStorageShadowLine(
+		                 Config::BcStorageShadowEnabled(), Config::BcStorageShadowForced(), refused)
+		                 .c_str());
+	}
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions));
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);

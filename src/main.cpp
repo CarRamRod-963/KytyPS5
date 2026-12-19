@@ -164,6 +164,12 @@ static void PrintUsage() {
 	    "  --no-quad-helper-reads               Read quad neighbours of pixel shaders through\n"
 	    "                                       subgroup shuffles, which leave helper pixels\n"
 	    "                                       out on some GPUs. Default: quad operations.\n");
+	::printf(
+	    "  --no-bc-storage-shadow               Create shader-writable views of BC images the\n"
+	    "                                       GPU refuses for their format anyway. Default:\n"
+	    "                                       such views use an uncompressed copy.\n"
+	    "  --force-bc-storage-shadow            Use that copy for every shader-writable view\n"
+	    "                                       of a BC image (diagnostic). Default: off.\n");
 	::printf("  --native-rt                         Use native RT on the GPU.\n");
 	::printf("  --lod-stats                          Report bound textures in mip statistics.\n");
 	::printf("  --shader-log-direction <value>       Silent, Console, or File.\n");
@@ -391,6 +397,9 @@ static constexpr Flag FLAGS[] = {
     {"--no-required-lane-widths", &ConfigOptions::required_lane_widths, false},
     {"--quad-helper-reads", &ConfigOptions::quad_helper_reads},
     {"--no-quad-helper-reads", &ConfigOptions::quad_helper_reads, false},
+    {"--bc-storage-shadow", &ConfigOptions::bc_storage_shadow},
+    {"--no-bc-storage-shadow", &ConfigOptions::bc_storage_shadow, false},
+    {"--force-bc-storage-shadow", &ConfigOptions::force_bc_storage_shadow},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},
