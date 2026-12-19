@@ -2142,6 +2142,8 @@ constexpr ShaderProfile SrgbViewProfile{
     .maintenance8 = true, .r8_srgb_views = true, .r8g8_srgb_views = true};
 constexpr ShaderProfile RelaxedFloatProfile{.maintenance8 = true,
                                             .relaxed_float = true};
+constexpr ShaderProfile CoherentAtomicLoadProfile{
+    .maintenance8 = true, .atomic_coherent_loads = true};
 
 struct TestCase {
   const char *name = "";
@@ -2495,6 +2497,8 @@ size_t SpirvCodeWords(const std::vector<u32> &spirv) {
 // The test device packs halves toward zero (AMD): cases are emitted as the
 // emitter would for it (HostShaderProfile), set when the harness picks it.
 bool g_pack_half_rounds_to_zero = false;
+// The test device reads coherent loads again only as atomics (AMD).
+bool g_atomic_coherent_loads = false;
 
 void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
   std::vector<u32> result_types(spirv[3]);
@@ -2530,6 +2534,12 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
         required.find("Unpack") == std::string::npos) {
       required = "OpBitFieldInsert";
     }
+    // Coherent DWORD loads are atomic loads on such a device.
+    if (g_atomic_coherent_loads &&
+        required.find("Volatile") != std::string::npos &&
+        text.find("OpAtomicLoad") != std::string::npos) {
+      continue;
+    }
     if (text.find(required) == std::string::npos) {
       Fail(test.name, "SPIR-V disassembly",
            std::string("missing required text: ") + required);
@@ -2562,6 +2572,7 @@ ShaderRecompiler::Spirv::Profile
 DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
   auto ret = profile;
   ret.pack_half_rounds_to_zero |= g_pack_half_rounds_to_zero;
+  ret.atomic_coherent_loads |= g_atomic_coherent_loads;
   return ret;
 }
 
@@ -38333,6 +38344,7 @@ private:
                                 vk::ShaderStageFlagBits::eCompute)};
       m_subgroup_plan = PlanSubgroups(m_subgroup_device, false);
       g_pack_half_rounds_to_zero = properties.properties.vendorID == 0x1002u;
+      g_atomic_coherent_loads = properties.properties.vendorID == 0x1002u;
       if (m_subgroup_plan.compute_size_control) {
         device_features13.subgroupSizeControl = true;
         std::printf("[host]    Compute pipelines require the subgroup size "
@@ -55299,11 +55311,12 @@ TestCase TBufferStoreVariants() {
            O::S_ENDPGM}};
 }
 
-TestCase FlatLoadDlcCaptured(u32 wave_size) {
+TestCase FlatLoadDlcCaptured(u32 wave_size, bool atomic_profile = false) {
   using O = ShaderOpcode;
   TestCase test;
-  test.name = wave_size == 64 ? "FlatLoadDlcCapturedWave64"
-                              : "FlatLoadDlcCapturedWave32";
+  test.name = atomic_profile    ? "FlatLoadDlcCapturedAtomicLoads"
+              : wave_size == 64 ? "FlatLoadDlcCapturedWave64"
+                                : "FlatLoadDlcCapturedWave32";
   auto &code = test.code;
   code.push_back(EncodeSop1(0x04, 126, InlineU32(1)));
   AppendVMovU32(&code, 4, 0);
@@ -55329,6 +55342,13 @@ TestCase FlatLoadDlcCaptured(u32 wave_size) {
   // The store goes through the coherent alias of the storage buffers.
   test.required_spirv = {"OpDecorate %buffers_coherent Coherent", " 0 Coherent",
                          "Volatile|Aligned 4"};
+  if (atomic_profile) {
+    // The coherent device-address load is a relaxed device-scope atomic load.
+    test.profile = &CoherentAtomicLoadProfile;
+    test.required_spirv = {"OpAtomicLoad %uint"};
+    test.forbidden_spirv = {"Volatile|Aligned 4"};
+    test.compile_only = true;
+  }
   test.decoded_counts = {{"dlc=1", 2}};
   test.compute_info.threads_num[0] = wave_size;
   test.compute_info.threads_num[1] = 1;
@@ -57961,6 +57981,92 @@ TestCase BufferWorkgroupPublication(u32 wave_size, bool dlc_only = false,
   test.dispatch_x = groups;
   // DLC alone does not bypass RDNA2's L0, so only check its translated policy.
   test.compile_only = dlc_only;
+  return test;
+}
+
+// Every workgroup takes a ticket from a queue counter and waits for the queue
+// state that the first workgroup writes with a plain store after a delay, as a
+// persistent culling pass waits for the queue state its producer publishes.
+// The GLC/DLC poll must read memory each time it runs; a capped loop reports a
+// stale poll (0x80000000) instead of hanging the GPU.
+TestCase BufferWorkgroupQueueWait(u32 wave_size, bool atomic_profile = false) {
+  using O = ShaderOpcode;
+  constexpr u32 groups = 31;
+  TestCase test;
+  test.name = atomic_profile    ? "BufferWorkgroupQueueWaitAtomicLoads"
+              : wave_size == 64 ? "BufferWorkgroupQueueWaitWave64"
+                                : "BufferWorkgroupQueueWaitWave32";
+  auto &code = test.code;
+  code.push_back(EncodeSop1(0x04, 126, InlineU32(1)));
+  AppendVMovU32(&code, 1, 1);
+  AppendVMovU32(&code, 20, 0);
+  AppendBufferStoreOpcode(&code, 0x32, 1, 20, true);
+  code.push_back(EncodeVop1(0x02, 20, Vgpr(1)));
+  code.push_back(EncodeVop2(0x1a, 21, InlineU32(2), 1));
+  code.push_back(EncodeVop2(0x25, 21, InlineU32(8), 21));
+  AppendVMovU32(&code, 24, 4);
+  code.push_back(EncodeSMovB32(21, InlineU32(0)));
+  AppendSMovLiteral(&code, 22, 1000000);
+  code.push_back(EncodeSopc(0x06, 20, InlineU32(0)));
+  const auto consumer_branch = code.size();
+  code.push_back(0);
+
+  // The first workgroup publishes the queue state after the others poll.
+  code.push_back(EncodeSMovB32(25, InlineU32(0)));
+  AppendSMovLiteral(&code, 26, 20000);
+  const auto delay = code.size();
+  code.push_back(EncodeSop2(0x00, 25, 25, InlineU32(1)));
+  code.push_back(EncodeSopc(0x0a, 25, 26));
+  code.push_back(EncodeSopp(0x05, static_cast<u32>(delay - code.size() - 1)));
+  AppendVMovU32(&code, 2, 1);
+  AppendBufferStoreDword(&code, 2, 24);
+  const auto producer_done = code.size();
+  code.push_back(0);
+
+  const auto poll = code.size();
+  code[consumer_branch] = EncodeSopp(0x04, poll - consumer_branch - 1);
+  code.push_back(EncodeMubuf0(0x0c, 0, false, true, true) | (1u << 15u));
+  code.push_back(EncodeMubuf1(2, 12, 24));
+  code.push_back(EncodeSopp(0x0c, 0)); // S_WAITCNT vmcnt(0).
+  code.push_back(EncodeVop1(0x02, 23, Vgpr(2)));
+  code.push_back(EncodeSopc(0x07, 23, InlineU32(0)));
+  const auto ready = code.size();
+  code.push_back(0);
+  code.push_back(EncodeSop2(0x00, 21, 21, InlineU32(1)));
+  code.push_back(EncodeSopc(0x0a, 21, 22));
+  code.push_back(EncodeSopp(0x05, static_cast<u32>(poll - code.size() - 1)));
+  AppendVMovLiteral(&code, 2, 0x80000000u);
+  const auto done = code.size();
+  code[ready] = EncodeSopp(0x05, done - ready - 1);
+  code[producer_done] = EncodeSopp(0x02, done - producer_done - 1);
+  AppendBufferStoreDword(&code, 2, 21);
+  AppendEnd(&code);
+
+  test.initial.assign(groups + 2, 0);
+  test.expected.assign(groups + 2, 1);
+  test.expected[0] = groups;
+  test.opcodes = {
+      O::S_MOV_B64,         O::S_MOV_B32,           O::V_MOV_B32,
+      O::BUFFER_ATOMIC_ADD, O::V_READFIRSTLANE_B32, O::V_LSHLREV_B32,
+      O::V_ADD_NC_U32,      O::S_CMP_EQ_U32,        O::S_CMP_LG_U32,
+      O::S_CMP_LT_U32,      O::S_CBRANCH_SCC0,      O::S_CBRANCH_SCC1,
+      O::S_BRANCH,          O::S_ADD_U32,           O::BUFFER_LOAD_DWORD,
+      O::S_WAITCNT,         O::BUFFER_STORE_DWORD,  O::S_ENDPGM};
+  test.required_spirv = {"OpAtomicIAdd", "OpLoopMerge", "Volatile"};
+  if (atomic_profile) {
+    // The poll is a relaxed device-scope atomic load, not a Volatile load.
+    test.profile = &CoherentAtomicLoadProfile;
+    test.required_spirv = {"OpAtomicLoad %uint", "OpLoopMerge"};
+    test.forbidden_spirv = {"Volatile"};
+    test.compile_only = true;
+  }
+  test.compute_info.threads_num[0] = wave_size;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave_size;
+  test.has_compute_info = true;
+  test.dispatch_x = groups;
   return test;
 }
 
@@ -67337,6 +67443,9 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(BufferWorkgroupPublication(32, true));
   cases.push_back(BufferWorkgroupPublication(32, false, true));
   cases.push_back(BufferWorkgroupPublication(64, false, true));
+  cases.push_back(BufferWorkgroupQueueWait(32));
+  cases.push_back(BufferWorkgroupQueueWait(64));
+  cases.push_back(BufferWorkgroupQueueWait(32, true));
 
   AddCase(IntegerAddSubMul);
   AddCase(BindlessPointerImageSample);
@@ -67799,6 +67908,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(TBufferStoreVariants);
   cases.push_back(FlatLoadDlcCaptured(32));
   cases.push_back(FlatLoadDlcCaptured(64));
+  cases.push_back(FlatLoadDlcCaptured(32, true));
   AddCase(FlatStoreSlcCaptured);
   AddCase(FlatLoadVariants);
   AddCase(FlatSubdwordLoadsApplyByteOffset);
@@ -76457,6 +76567,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, FlatStoreSlcCaptured());
     RunCase(&vulkan, FlatLoadDlcCaptured(32));
     RunCase(&vulkan, FlatLoadDlcCaptured(64));
+    RunCase(&vulkan, FlatLoadDlcCaptured(32, true));
     RunCase(&vulkan, GlobalLoadShortD16Captured(32));
     RunCase(&vulkan, GlobalLoadShortD16Captured(64));
     RunCase(&vulkan, GlobalLoadShortD16Captured(32, true));
@@ -76727,6 +76838,9 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, BufferWorkgroupPublication(32, true));
     RunCase(&vulkan, BufferWorkgroupPublication(32, false, true));
     RunCase(&vulkan, BufferWorkgroupPublication(64, false, true));
+    RunCase(&vulkan, BufferWorkgroupQueueWait(32));
+    RunCase(&vulkan, BufferWorkgroupQueueWait(64));
+    RunCase(&vulkan, BufferWorkgroupQueueWait(32, true));
     RunCase(&vulkan, BufferAtomicVariants());
     return 0;
   }

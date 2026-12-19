@@ -20,6 +20,10 @@ struct Profile {
 	// float-to-half conversions are then emitted as integer arithmetic that rounds to nearest even,
 	// as the guest's conversions do.
 	bool pack_half_rounds_to_zero = false;
+	// A Volatile load of a Coherent buffer does not read memory again in a poll loop on AMD's
+	// driver (a workgroup polling its predecessor's published value never saw it on RDNA2), so
+	// coherent (GLC) DWORD loads are emitted as relaxed device-scope atomic loads, which do.
+	bool atomic_coherent_loads = false;
 	// OpReadClockKHR Device tick in picoseconds; 0 without shaderDeviceClock.
 	uint32_t device_clock_period_ps = 0;
 	// Storage buffer elements past the descriptor range, to the byte, read zero and drop writes.
