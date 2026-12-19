@@ -288,6 +288,10 @@ public:
 	// decompress pass would. A texture descriptor can name any memory as metadata, also memory the
 	// guest has reused since (a stale descriptor in a table).
 	GuestRange target_metadata {};
+	// The color metadata the image owned until a guest CPU store into its data or that metadata
+	// ended the ownership (MetadataOwnership): a clear code the CPU wrote there since is no fast
+	// clear of this image. Empty again with the next color target binding.
+	GuestRange lapsed_target_metadata {};
 	// Metadata whose clear was applied to the image without expanding its keys in guest memory
 	// (they are not the image's own): read again only after a write to it.
 	GuestRange unexpanded_clear {};

@@ -26567,6 +26567,198 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A color target owns the DCC keys it names: its fast clear expands them in
+  // guest memory. The guest can free the target and reuse its memory for CPU
+  // data without unmapping it, while T#s of the old target stay in its tables.
+  // Saros zeroes such memory for a navigation heightfield; a stale T# bound
+  // later read the zeroed keys as a clear and wrote expanded keys (0xff) over
+  // the heightfield (the ff8048 crash). Once the guest CPU stores into the
+  // target's data or keys, they are no longer the target's: binding the stale
+  // T# changes neither guest memory nor the image.
+  void CheckGuestReusedTargetMetadata() {
+    constexpr const char *name = "GuestReusedTargetMetadata";
+    constexpr uintptr_t base = 0x0000000207600000ull;
+    constexpr uint64_t page = 0x10000;
+    constexpr uint64_t dcc_address = base + page;
+    constexpr uint64_t key_size = 0x1000;
+    constexpr uint32_t painted_bits = 0x3f800000u;
+    constexpr uint32_t guest_bits = 0x77777777u;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                2 * page, page, 0, &direct_offset) == 0,
+            "target and metadata allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, 2 * page, 0x3, 0x10, direct_offset, 2 * page) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "target and metadata mapping failed");
+    std::memset(reinterpret_cast<void *>(base), 0x5a, page);
+    std::memset(reinterpret_cast<void *>(dcc_address), 0xff, page);
+    const auto totals_before = MetadataOwnership::Read();
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, 2 * page);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      // A 64x64 R32 float surface with DCC keys right after it.
+      const ShaderTextureResource descriptor{
+          {static_cast<uint32_t>(base >> 8u), 0xc1600000u, 0x000fc00fu,
+           0x91b00204u, 0, 0x00700000u,
+           0x002b0000u | (static_cast<uint32_t>(dcc_address >> 8u) << 24u),
+           static_cast<uint32_t>(dcc_address >> 16u)}};
+      ShaderRecompiler::IR::DescriptorValue value{};
+      value.dword_count = 8;
+      std::copy_n(descriptor.fields, 8, value.dwords.begin());
+      ShaderRecompiler::IR::ImageResource resource{};
+      resource.resource_class =
+          ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      resource.numeric_class = Prospero::TextureNumericClass::Float;
+      resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      resource.read = true;
+      const auto bind = [&] {
+        const auto texture =
+            RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        Require(name, "binding",
+                texture.image_id && cache.FindTexture(texture.image_id,
+                                                      texture.desc) != nullptr,
+                "the texture could not be bound");
+        return texture;
+      };
+      const auto keys_are = [&](uint8_t key) {
+        std::vector<uint8_t> keys(key_size, static_cast<uint8_t>(~key));
+        return LibKernel::Memory::TryReadBacking(dcc_address, keys.data(),
+                                                 keys.size()) &&
+               std::ranges::all_of(keys,
+                                   [key](uint8_t byte) { return byte == key; });
+      };
+      const auto paint = [&](ImageId id) {
+        vk::ClearValue painted{};
+        painted.color.float32 = std::array{1.0f, 0.0f, 0.0f, 0.0f};
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, painted);
+        cache.MarkGpuWritten(id);
+      };
+      // The guest CPU stores into the pages of a range: each store faults on
+      // the watched page first, as a guest thread's would.
+      const auto guest_store = [&](uint64_t address, uint64_t size,
+                                   uint8_t byte) {
+        for (uint64_t offset = 0; offset < size; offset += 0x1000) {
+          Require(name, "guest store fault",
+                  context.HandleFault(PageFaultAccess::Write, address + offset),
+                  "a guest store into mapped memory was not resolved");
+        }
+        std::memset(reinterpret_cast<void *>(address), byte, size);
+      };
+      auto target = bind().desc;
+      target.type = BindingType::RenderTarget;
+      target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+
+      // A fast clear of the target (code 0: clear to 0) expands its keys.
+      WriteMetadata(context, dcc_address, key_size, 0);
+      const auto target_id = cache.FindImage(target);
+      (void)cache.FindRenderTarget(target_id, target);
+      scheduler.Finish();
+      Require(name, "target clear expanded",
+              target_id && keys_are(0xff) &&
+                  ReadCachedTexel(name, context, target_id, {63, 63, 0}) ==
+                      std::vector<u32>{0u},
+              "the target's fast clear did not expand its own keys");
+      paint(target_id);
+      // A texture of the target expands a new clear of the target's keys too.
+      WriteMetadata(context, dcc_address, key_size, 0);
+      Require(name, "texture of the target",
+              bind().image_id == target_id &&
+                  ReadCachedTexel(name, context, target_id, {63, 63, 0}) ==
+                      std::vector<u32>{0u},
+              "the texture did not apply the target's new clear");
+      scheduler.Finish();
+      Require(name, "texture clear expanded", keys_are(0xff),
+              "a texture of the target did not expand the target's keys");
+      paint(target_id);
+
+      // The guest frees the target and reuses the memory: its CPU writes the
+      // data and zeroes the keys. A stale T# of the target is bound later.
+      guest_store(base, page, 0x77);
+      guest_store(dcc_address, key_size, 0);
+      const auto stale = bind();
+      scheduler.Finish();
+      Require(name, "reused keys kept", keys_are(0),
+              "a stale T# expanded keys in memory the guest CPU reused");
+      Require(name, "reused data kept",
+              ReadCachedTexel(name, context, stale.image_id, {63, 63, 0}) ==
+                  std::vector<u32>{guest_bits},
+              "a stale T# applied a clear from keys the guest CPU wrote");
+      // Freed by the collector, the image writes nothing back over the
+      // guest's data.
+      RenderExecutorTestAccess::ResetBindings(executor);
+      TextureCacheTestAccess::ConfigureGarbageCollection(
+          cache, std::array{stale.image_id}, 100, UINT64_MAX);
+      (void)TextureCacheTestAccess::CollectOverLimit(cache, 1ull << 40u, 0);
+      const auto tick = scheduler.CurrentTick();
+      scheduler.Finish();
+      scheduler.WaitPriorityOperations(tick);
+      Require(name, "reused memory kept",
+              *reinterpret_cast<const uint32_t *>(base) == guest_bits &&
+                  *reinterpret_cast<const uint32_t *>(base + page - 4) ==
+                      guest_bits &&
+                  keys_are(0),
+              "the stale image wrote over memory the guest CPU reused");
+
+      // Bound as a color target again, the memory is the target's: its clear
+      // expands the keys.
+      WriteMetadata(context, dcc_address, key_size, 0);
+      const auto again_id = cache.FindImage(target);
+      (void)cache.FindRenderTarget(again_id, target);
+      scheduler.Finish();
+      Require(name, "target again", again_id && keys_are(0xff),
+              "a target bound again did not expand its keys");
+      paint(again_id);
+      // The guest reuses only the keys' memory this time.
+      guest_store(dcc_address, key_size, 0);
+      const auto metadata_reused = bind();
+      scheduler.Finish();
+      Require(name, "reused metadata kept",
+              keys_are(0) && ReadCachedTexel(
+                                 name, context, metadata_reused.image_id,
+                                 {63, 63, 0}) == std::vector<u32>{painted_bits},
+              "a stale T# expanded or applied keys the guest CPU wrote into "
+              "the target's metadata");
+      const auto totals = MetadataOwnership::Read();
+      Require(name, "counted",
+              totals.lapsed >= totals_before.lapsed + 2 &&
+                  totals.declined >= totals_before.declined + 2 &&
+                  totals.ignored >= totals_before.ignored + 2,
+              "the given-up ownerships or the clears they declined were not "
+              "counted");
+
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, 2 * page);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, 2 * page) == 0,
+            "target mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                               2 * page) == 0,
+            "target and metadata allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckPackedTextureComponents() {
     constexpr const char *name = "PackedTextureComponents";
     constexpr uintptr_t base = 0x0000000204200000ull;
@@ -76247,6 +76439,7 @@ int main(int argc, char **argv) {
     vulkan.CheckWatchedRangeWrites();
     vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckWrittenBackClearKeys();
+    vulkan.CheckGuestReusedTargetMetadata();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--gpu-tiler-only") == 0) {
@@ -76537,6 +76730,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSampledDccClear();
     vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckWrittenBackClearKeys();
+    vulkan.CheckGuestReusedTargetMetadata();
     vulkan.CheckRenderExecutorColorDepthTileDiscovery();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckUnifiedTextureCacheFlow();
@@ -76638,6 +76832,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSampledDccClear();
     vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckWrittenBackClearKeys();
+    vulkan.CheckGuestReusedTargetMetadata();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
@@ -77035,6 +77230,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSampledDccClear();
     vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckWrittenBackClearKeys();
+    vulkan.CheckGuestReusedTargetMetadata();
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();

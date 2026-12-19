@@ -1,8 +1,10 @@
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/htileExpansion.h"
+#include "graphics/host_gpu/renderer/cache/metadataOwnership.h"
 #include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/pipeline/unboundBindingReport.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -418,6 +420,46 @@ void TestExpandedHtiles() {
   Check(htiles.Size() == 0, "a write over the start of a range forgets it");
 }
 
+// A color target's metadata is its own until a guest CPU store ends that; keys
+// the CPU wrote into memory a target no longer owns are no clear.
+void TestMetadataOwnership() {
+  using Libs::Graphics::MetadataOwnership::ClearUse;
+  using Libs::Graphics::MetadataOwnership::Decide;
+  Check(Decide(true, false, true, false) == ClearUse::Expand,
+        "a color target binding owns the keys it names");
+  Check(Decide(false, true, false, false) == ClearUse::Expand,
+        "a texture of a target expands its own keys");
+  Check(Decide(false, false, false, false) == ClearUse::ImageOnly,
+        "keys the image never owned go to the image only");
+  Check(Decide(false, false, true, false) == ClearUse::Ignore,
+        "keys the CPU wrote after the target's memory changed hands are no "
+        "clear");
+  Check(Decide(false, false, true, true) == ClearUse::ImageOnly,
+        "a GPU clear of a lapsed target's keys goes to the image only");
+
+  Libs::Graphics::TargetMetadataOwners<uint32_t> owners;
+  owners.Note(0x20000, 0x1000, 1);
+  owners.Note(0x20000, 0x1000, 2);
+  owners.Note(0x40000, 0x8000, 3);
+  owners.Note(0x50000, 0, 4);
+  const auto at = [&](uint64_t address, uint64_t size) {
+    auto ids = owners.Overlapping(address, size);
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+  Check(at(0x20000, 0x1000) == std::vector<uint32_t>{1, 2},
+        "every owner of a range is found");
+  Check(at(0x47000, 0x1000) == std::vector<uint32_t>{3},
+        "a store into the end of a range finds its owner");
+  Check(at(0x21000, 0x1000).empty() && at(0x1f000, 0x1000).empty() &&
+            at(0x48000, 0x10000).empty(),
+        "stores beside the ranges find nothing");
+  owners.Forget(0x20000, 1);
+  owners.Forget(0x20000, 7);
+  Check(at(0x20000, 0x1000) == std::vector<uint32_t>{2} && owners.Size() == 2,
+        "forgetting one owner keeps the other");
+}
+
 } // namespace
 
 int main() {
@@ -430,6 +472,7 @@ int main() {
   TestLostCases();
   TestLayoutHold();
   TestExpandedHtiles();
+  TestMetadataOwnership();
   std::printf("ExtentReportTests: ok\n");
   return 0;
 }

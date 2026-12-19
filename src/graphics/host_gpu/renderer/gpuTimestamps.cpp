@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/htileExpansion.h"
+#include "graphics/host_gpu/renderer/cache/metadataOwnership.h"
 #include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
@@ -373,6 +374,17 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			              ", HTile ranges written as expanded %" PRIu64 " (%" PRIu64 " MiB)",
 			              htile.writes, htile.bytes >> 20u);
 			line += htile_counts;
+			// Color targets whose memory the guest CPU wrote, and the clears their stale
+			// descriptors then neither expanded in guest memory nor applied.
+			const auto owners = MetadataOwnership::Read();
+			if (owners.lapsed != 0) {
+				char owner_counts[160];
+				std::snprintf(owner_counts, sizeof(owner_counts),
+				              ", color target metadata given up on guest CPU stores %" PRIu64
+				              " (clears not expanded %" PRIu64 ", not applied %" PRIu64 ")",
+				              owners.lapsed, owners.declined, owners.ignored);
+				line += owner_counts;
+			}
 			// Every scheduler's upload scatters since the last line, and the largest one.
 			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());
 		}

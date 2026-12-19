@@ -347,6 +347,7 @@ void TextureCache::DeleteImage(ImageId id) {
 		}
 	}
 	m_download_images.erase(id);
+	m_target_metadata_owners.Forget(image.target_metadata.address, id);
 	++m_deletion_epoch;
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
 		// Only the last image to acquire an HTile range releases its clear state.
@@ -1897,6 +1898,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		m_buffer_cache.NoteWatchedRead(range.address, range.size, true);
 		metadata_written = true;
 	}
+	bool gpu_written = metadata_written;
 	if (m_buffer_cache.ConsumeCpuModified(range.address, range.size)) {
 		metadata_written = true;
 	}
@@ -1907,21 +1909,27 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	// only for the image's own metadata, the keys a color target binding names. A texture
 	// descriptor can name memory the guest has reused for other data since (a descriptor left in a
 	// table): that memory is never written, and the clear its bytes describe only goes to the
-	// image.
-	bool expand_keys = false;
+	// image. A target's own metadata stops being its own once the guest CPU stores into the
+	// target's memory (MetadataOwnership): keys the CPU wrote there since are no clear at all.
+	auto clear_use = MetadataOwnership::ClearUse::ImageOnly;
+	// The rule before ownership could lapse would have expanded the keys.
+	bool lapsed_owner = false;
 	{
 		std::scoped_lock lock {m_lock};
 		auto&            image = m_slot_images[id];
 		AdoptWrittenBackMetadata(image);
-		expand_keys            = desc.type == BindingType::RenderTarget ||
-		                         (image.usage.render_target && covers(image.target_metadata));
 		// Rendering natively leaves the guest's metadata as it was, so a clear code already read
 		// before a later native write is stale: honouring it again would wipe what was rendered.
 		// Metadata the GPU wrote since (a new clear) is read afresh.
 		if (write_sequence != image.metadata_write_sequence) {
 			metadata_written              = true;
+			gpu_written                   = true;
 			image.metadata_write_sequence = write_sequence;
 		}
+		lapsed_owner = image.usage.render_target && covers(image.lapsed_target_metadata);
+		clear_use    = MetadataOwnership::Decide(
+		    desc.type == BindingType::RenderTarget,
+		    image.usage.render_target && covers(image.target_metadata), lapsed_owner, gpu_written);
 		// A clear applied without expanding its keys stays applied until the metadata changes.
 		if (!metadata_written && image.metadata_read_sequence != 0 &&
 		    (image.native_write_sequence > image.metadata_read_sequence ||
@@ -1941,8 +1949,10 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		if (code == DccConstant::Key && !volume_texture &&
 		    desc.info.metadata.kind == ImageMetadataKind::Dcc) {
 			// Decompressing writes the slice's data and keys in guest memory.
-			if (expand_keys) {
+			if (clear_use == MetadataOwnership::ClearUse::Expand) {
 				ExpandDccConstantSlice(id, desc, address, slice_size, first + slice);
+			} else if (lapsed_owner) {
+				MetadataOwnership::DeclinedCount().fetch_add(1, std::memory_order_relaxed);
 			}
 			continue;
 		}
@@ -1964,6 +1974,15 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		if (!uniform) {
 			continue;
 		}
+		if (clear_use != MetadataOwnership::ClearUse::Expand && lapsed_owner) {
+			MetadataOwnership::DeclinedCount().fetch_add(1, std::memory_order_relaxed);
+		}
+		if (clear_use == MetadataOwnership::ClearUse::Ignore) {
+			// Read again only after a write to the metadata.
+			MetadataOwnership::IgnoredCount().fetch_add(1, std::memory_order_relaxed);
+			unexpanded = true;
+			continue;
+		}
 		{
 			std::scoped_lock lock {m_lock};
 			const auto& image = m_slot_images[id];
@@ -1979,7 +1998,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		}
 		// Publish the conversion's expanded keys without treating them as guest writes
 		// to overlapping image data. Invalidate the buffer before updating its backing.
-		if (!expand_keys) {
+		if (clear_use != MetadataOwnership::ClearUse::Expand) {
 			unexpanded = true;
 		} else if (desc.type != BindingType::VideoOut) {
 			block.fill(0xff);
@@ -2525,10 +2544,16 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	}
 	TouchImage(image);
 	image.usage.render_target = true;
-	if (desc.info.metadata.kind == ImageMetadataKind::Dcc ||
-	    desc.info.metadata.kind == ImageMetadataKind::Cmask) {
+	if ((desc.info.metadata.kind == ImageMetadataKind::Dcc ||
+	     desc.info.metadata.kind == ImageMetadataKind::Cmask) &&
+	    !(image.target_metadata == desc.info.metadata.range)) {
+		m_target_metadata_owners.Forget(image.target_metadata.address, id);
 		image.target_metadata = desc.info.metadata.range;
+		m_target_metadata_owners.Note(image.target_metadata.address, image.target_metadata.size,
+		                              id);
 	}
+	// Bound as a color target again, the image owns the metadata it names.
+	image.lapsed_target_metadata = {};
 	RefreshImage(id);
 	CommitGpuWrite(image);
 	TrackImageDownload(id, image);
@@ -3267,7 +3292,16 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 	return true;
 }
 
-void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
+void TextureCache::LapseTargetMetadata(ImageId id, Image& image) {
+	if (image.target_metadata.size == 0) {
+		return;
+	}
+	m_target_metadata_owners.Forget(image.target_metadata.address, id);
+	image.lapsed_target_metadata = std::exchange(image.target_metadata, {});
+	MetadataOwnership::LapsedCount().fetch_add(1, std::memory_order_relaxed);
+}
+
+void TextureCache::InvalidateMemory(uint64_t address, uint64_t size, bool guest_store) {
 	std::scoped_lock lock {m_lock};
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
@@ -3276,6 +3310,18 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
+	if (guest_store) {
+		// The guest CPU writes the memory of color targets or of their metadata (the page, as
+		// above): the memory may be the guest's for other data now, so the targets stop owning
+		// their metadata.
+		for (const auto id: image_ids) {
+			LapseTargetMetadata(id, m_slot_images[id]);
+		}
+		for (const auto id:
+		     m_target_metadata_owners.Overlapping(page_begin, page_end - page_begin)) {
+			LapseTargetMetadata(id, m_slot_images[id]);
+		}
+	}
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {

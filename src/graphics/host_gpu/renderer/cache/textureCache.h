@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/htileExpansion.h"
 #include "graphics/host_gpu/renderer/cache/layoutChangeLog.h"
+#include "graphics/host_gpu/renderer/cache/metadataOwnership.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
 #include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
@@ -128,7 +129,10 @@ public:
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);
-	void               InvalidateMemory(uint64_t address, uint64_t size);
+	// `guest_store`: a store of the guest CPU (not of the emulated command processor), which also
+	// ends the ownership of color targets over the color metadata of the memory it writes
+	// (MetadataOwnership).
+	void InvalidateMemory(uint64_t address, uint64_t size, bool guest_store = false);
 	// Called before a GPU buffer write of guest memory is recorded. The write refreshes images
 	// from guest memory (InvalidateMemoryFromGPU); one it covers only partly keeps its other
 	// GPU-written contents, which move into the buffer cache ahead of the write.
@@ -492,6 +496,10 @@ private:
 	std::vector<WrittenBack>                          m_written_back;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	ExpandedHtiles                                    m_expanded_htiles;
+	// Image::target_metadata of every image, by address (MetadataOwnership).
+	TargetMetadataOwners<ImageId> m_target_metadata_owners;
+	// Ends the image's ownership of its color target metadata (a guest CPU store into its memory).
+	void LapseTargetMetadata(ImageId id, Image& image);
 	// Orders native image writes against guest metadata reads (see Image).
 	uint64_t                                          m_event_sequence = 0;
 	uint64_t                                          m_lookup_generation = 0;
