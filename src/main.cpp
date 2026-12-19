@@ -160,6 +160,10 @@ static void PrintUsage() {
 	    "                                       Default: the translated width is required\n"
 	    "                                       where the GPU could pick another\n"
 	    "                                       (--required-lane-widths).\n");
+	::printf(
+	    "  --no-quad-helper-reads               Read quad neighbours of pixel shaders through\n"
+	    "                                       subgroup shuffles, which leave helper pixels\n"
+	    "                                       out on some GPUs. Default: quad operations.\n");
 	::printf("  --native-rt                         Use native RT on the GPU.\n");
 	::printf("  --lod-stats                          Report bound textures in mip statistics.\n");
 	::printf("  --shader-log-direction <value>       Silent, Console, or File.\n");
@@ -385,6 +389,8 @@ static constexpr Flag FLAGS[] = {
     {"--log-pipeline-executables", &ConfigOptions::log_pipeline_executables},
     {"--required-lane-widths", &ConfigOptions::required_lane_widths},
     {"--no-required-lane-widths", &ConfigOptions::required_lane_widths, false},
+    {"--quad-helper-reads", &ConfigOptions::quad_helper_reads},
+    {"--no-quad-helper-reads", &ConfigOptions::quad_helper_reads, false},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},

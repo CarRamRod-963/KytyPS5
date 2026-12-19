@@ -250,7 +250,8 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 	        .r8g8_srgb_views          = graphics.r8g8_srgb_views,
 	        .relaxed_float            = Config::RelaxedShaderFloatEnabled(),
 	        .ray_query                = graphics.ray_query_enabled,
-	        .driver_simplify          = !Config::ShaderSimplificationDisabled()};
+	        .driver_simplify          = !Config::ShaderSimplificationDisabled(),
+	        .quad_helper_reads        = Config::QuadHelperReadsEnabled()};
 }
 
 bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,

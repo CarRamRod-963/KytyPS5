@@ -33,6 +33,9 @@ struct Profile {
 	bool ray_query = false;
 	// Emitted modules go through SimplifyForDriver (see SimplifiesForDriver).
 	bool driver_simplify = true;
+	// Quad DPP permutes of pixel shaders read through quad operations, which include helper
+	// invocations on every vendor; AMD leaves helpers out of the shuffle and ballot otherwise used.
+	bool quad_helper_reads = true;
 };
 
 inline constexpr Profile DefaultProfile {};

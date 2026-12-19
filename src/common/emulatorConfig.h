@@ -164,6 +164,9 @@ struct ConfigOptions {
 	// Graphics stages translated for a fixed lane width require it where the GPU could pick
 	// another (--no-required-lane-widths: the driver picks).
 	bool                   required_lane_widths            = true;
+	// Quad DPP permutes of pixel shaders read through quad operations, which include helper
+	// invocations (--no-quad-helper-reads: subgroup shuffles as before).
+	bool                   quad_helper_reads               = true;
 	bool                   native_rt                   = false;
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
@@ -280,6 +283,7 @@ InPlaceReadbacks      GetInPlaceReadbacks();
 bool                  ShaderSimplificationDisabled();
 bool                  LogPipelineExecutables();
 bool                  RequiredLaneWidthsEnabled();
+bool                  QuadHelperReadsEnabled();
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();

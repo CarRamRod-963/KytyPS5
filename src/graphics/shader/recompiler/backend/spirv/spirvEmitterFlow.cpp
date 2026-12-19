@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <optional>
@@ -127,6 +128,53 @@ uint32_t EmitSourceLaneActive(ValueEmitContext& ctx, uint32_t exec, uint32_t lan
 	                                                                        lane);
 }
 
+// Quad permutes (quad_perm) of a pixel shader read through quad operations: helper invocations
+// take part in them on every vendor, while AMD leaves helpers out of a shuffle whose lane comes
+// from a ballot. A pixel quad always has four host invocations, so the result equals the shuffle's
+// wherever helpers do take part.
+bool UsesQuadRead(const ValueEmitContext& ctx, const IR::DppMoveFlags& flags) {
+	return ctx.state.profile.quad_helper_reads && ctx.state.program.stage == ShaderType::Pixel &&
+	       ctx.other_half == nullptr && !flags.dpp8 && flags.control <= 0xffu;
+}
+
+uint32_t EmitQuadRead(EmitterState& state, uint32_t type, uint32_t value, uint32_t perm) {
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	const auto scope    = ConstantU32(state, spv::ScopeSubgroup);
+	const auto selector = [perm](uint32_t lane) { return (perm >> (lane * 2u)) & 3u; };
+	const auto quad_op  = [&](spv::Op op, uint32_t operand) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(op, type, result, scope, value, ConstantU32(state, operand));
+		return result;
+	};
+	if (perm == 0xe4u) {
+		return value;
+	}
+	if (selector(0) == selector(1) && selector(1) == selector(2) && selector(2) == selector(3)) {
+		return quad_op(spv::OpGroupNonUniformQuadBroadcast, selector(0));
+	}
+	if (perm == 0xb1u || perm == 0x4eu || perm == 0x1bu) {
+		const uint32_t direction = perm == 0xb1u ? 0u : perm == 0x4eu ? 1u : 2u;
+		return quad_op(spv::OpGroupNonUniformQuadSwap, direction);
+	}
+	std::array<uint32_t, 4> lanes {};
+	for (uint32_t lane = 0; lane < 4u; lane++) {
+		const auto source = selector(lane);
+		if (lanes[source] == 0) {
+			lanes[source] = quad_op(spv::OpGroupNonUniformQuadBroadcast, source);
+		}
+	}
+	const auto quad_lane = EmitBinaryU32(
+	    state, spv::OpBitwiseAnd, EmitSubgroupLocalInvocationId(state), ConstantU32(state, 3));
+	auto result = lanes[selector(0)];
+	for (uint32_t lane = 1; lane < 4u; lane++) {
+		result = Select(
+		    state, type,
+		    Binary(state, spv::OpIEqual, TypeBool(state), quad_lane, ConstantU32(state, lane)),
+		    lanes[selector(lane)], result);
+	}
+	return result;
+}
+
 uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& flags,
                                uint32_t exec) {
 	auto&    state    = ctx.state;
@@ -155,6 +203,11 @@ uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& fl
 	const auto target = EmitDppTargetLane(state, flags);
 	if (row_shift) {
 		writable = Binary(state, spv::OpLogicalAnd, TypeBool(state), writable, target.valid);
+	}
+	if (!flags.fetch_inactive && UsesQuadRead(ctx, flags)) {
+		// Helpers keep their per-lane EXEC; a quad read of it sees them as the hardware's WQM does.
+		return Binary(state, spv::OpLogicalAnd, TypeBool(state), writable,
+		              EmitQuadRead(state, TypeBool(state), exec, flags.control));
 	}
 	if (!flags.fetch_inactive) {
 		// Vacated lanes target outside their row; wrapping keeps the ballot index in range.
@@ -811,6 +864,16 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
+	if (UsesQuadRead(ctx, flags)) {
+		const auto value = EmitQuadRead(state, TypeU32(state), ctx.Arg(inst, 0), flags.control);
+		if (flags.fetch_inactive) {
+			return value;
+		}
+		const auto source_active =
+		    EmitQuadRead(state, TypeBool(state), ctx.Arg(inst, 1), flags.control);
+		return EmitNative<spv::OpSelect, IR::Type::U32>(state, source_active, value,
+		                                                ConstantU32(state, 0));
+	}
 	const auto target   = EmitDppTargetLane(state, flags);
 	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
 	if (flags.fetch_inactive) {
