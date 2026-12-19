@@ -55,6 +55,7 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/host_gpu/subgroupPlan.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/host_gpu/vulkanRecording.h"
 #include "graphics/presentation/presenter.h"
@@ -2198,6 +2199,9 @@ struct TestCase {
   std::vector<u32> expected_gds;
   std::vector<std::pair<std::string, size_t>> decoded_counts;
   std::vector<std::pair<std::string, size_t>> ir_counts;
+  // Counts that replace ir_counts where the wave fits one host subgroup (a
+  // 64-lane device), without the lane-half selection of a split wave64.
+  std::optional<std::vector<std::pair<std::string, size_t>>> ir_counts_unsplit;
   u32 expected_mip_descriptors = 0;
   std::optional<std::vector<u32>> expected_buffer_resources;
   size_t max_spirv_words = 0;
@@ -2601,7 +2605,10 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
             text + " count=" + std::to_string(actual) +
                 ", expected=" + std::to_string(expected));
   }
-  for (const auto &[text, expected] : test.ir_counts) {
+  const bool unsplit = options.wave_size <= host_subgroup_size;
+  for (const auto &[text, expected] : unsplit &&test.ir_counts_unsplit
+                                          ? *test.ir_counts_unsplit
+                                          : test.ir_counts) {
     const auto actual = CountText(result.ir_dump, text);
     Require(test.name, "typed IR", actual == expected,
             text + " count=" + std::to_string(actual) +
@@ -2980,6 +2987,25 @@ public:
   };
 
   [[nodiscard]] vk::Device Device() const { return m_device; }
+  // The host format of a stenciled Z16 depth target, chosen as the emulator
+  // chooses it: D16S8 where supported, else D24S8 (NVIDIA), else D32S8 (AMD,
+  // which has neither).
+  [[nodiscard]] vk::Format Z16StencilHostFormat(u32 samples = 1) const {
+    const auto *policy = FindDepthFormatPolicy(Prospero::DepthFormat::kZ16);
+    for (const auto format : policy->stencil_attachment_formats) {
+      vk::ImageFormatProperties properties{};
+      if (format != vk::Format::eUndefined &&
+          m_physical_device.getImageFormatProperties(
+              format, vk::ImageType::e2D, vk::ImageTiling::eOptimal,
+              DepthTargetImageUsage(), {},
+              &properties) == vk::Result::eSuccess &&
+          static_cast<bool>(properties.sampleCounts &
+                            vulkan_sample_count(samples))) {
+        return format;
+      }
+    }
+    return vk::Format::eUndefined;
+  }
   [[nodiscard]] u32 SubgroupSize() const {
     vk::PhysicalDeviceSubgroupProperties subgroup{};
     vk::PhysicalDeviceProperties2 properties{};
@@ -6536,7 +6562,7 @@ public:
             "unified depth view cache lost sampled/attachment identity");
 
     auto depth_stencil_info = depth_info;
-    depth_stencil_info.pixel_format = vk::Format::eD24UnormS8Uint;
+    depth_stencil_info.pixel_format = Z16StencilHostFormat();
     depth_stencil_info.guest_format = Prospero::BufferFormat::k16UNorm;
     depth_stencil_info.bytes_per_block = 2;
     Libs::Graphics::Image depth_stencil(m_runtime_context, scheduler,
@@ -8447,15 +8473,23 @@ public:
             ComputeDispatchFits(max_counts, max_counts[0], max_counts[1],
                                 max_counts[2]),
             "a dispatch at the device limits was refused");
-    Require(name, "x past the limit",
-            !ComputeDispatchFits(max_counts, max_counts[0] + 1u, 1, 1),
-            "a dispatch past the x limit was accepted");
-    Require(name, "y past the limit",
-            !ComputeDispatchFits(max_counts, 1, max_counts[1] + 1u, 1),
-            "a dispatch past the y limit was accepted");
-    Require(name, "z past the limit",
-            !ComputeDispatchFits(max_counts, 1, 1, max_counts[2] + 1u),
-            "a dispatch past the z limit was accepted");
+    // A limit of UINT32_MAX (AMD's x limit) leaves no larger count to refuse.
+    constexpr std::array<const char *, 3> past_stages{
+        "x past the limit", "y past the limit", "z past the limit"};
+    constexpr std::array<const char *, 3> past_messages{
+        "a dispatch past the x limit was accepted",
+        "a dispatch past the y limit was accepted",
+        "a dispatch past the z limit was accepted"};
+    for (u32 axis = 0; axis < 3; axis++) {
+      if (max_counts[axis] == UINT32_MAX) {
+        continue;
+      }
+      std::array<u32, 3> counts{1, 1, 1};
+      counts[axis] = max_counts[axis] + 1u;
+      Require(name, past_stages[axis],
+              !ComputeDispatchFits(max_counts, counts[0], counts[1], counts[2]),
+              past_messages[axis]);
+    }
     Require(
         name, "stale arguments",
         !ComputeDispatchFits(max_counts, 5152768u, 1158303719u, 3305083311u),
@@ -12488,12 +12522,12 @@ public:
       auto ms_depth_desc = color_desc;
       ms_depth_desc.type = BindingType::DepthTarget;
       ms_depth_desc.info.stencil = {base + ms_stencil_offset, ms_stencil_size};
-      ms_depth_desc.info.pixel_format = vk::Format::eD24UnormS8Uint;
+      ms_depth_desc.info.pixel_format = Z16StencilHostFormat(2);
       ms_depth_desc.info.guest_format = Prospero::BufferFormat::k16UNorm;
       ms_depth_desc.info.bytes_per_block = 2;
       ms_depth_desc.info.samples = 2;
       ms_depth_desc.info.type = Prospero::ImageType::kColor2D;
-      ms_depth_desc.view_info.format = vk::Format::eD24UnormS8Uint;
+      ms_depth_desc.view_info.format = ms_depth_desc.info.pixel_format;
       ms_depth_desc.view_info.aspect =
           vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
       ms_depth_desc.view_info.usage =
@@ -15477,108 +15511,120 @@ public:
       DestroyBuffer(&tiled_d16_output);
       DestroyBuffer(&tiled_d16_input);
 
-      constexpr uint64_t d16_fallback_offset = 0x33c000;
-      constexpr uint64_t d16_fallback_stencil_offset = 0x33d000;
-      constexpr std::array<uint16_t, 4> d16_fallback_values{0x0000u, 0x2468u,
-                                                            0xabcdu, 0xffffu};
-      std::memcpy(memory + d16_fallback_offset, d16_fallback_values.data(),
-                  sizeof(d16_fallback_values));
-      std::memset(memory + d16_fallback_stencil_offset, 0x6d, 4);
-      auto d16_depth_desc = MakeLinearDesc(
-          base + d16_fallback_offset, sizeof(d16_fallback_values),
-          vk::Format::eD24UnormS8Uint, Prospero::BufferFormat::k16UNorm,
-          Prospero::ImageType::kColor2D, {4, 1, 1}, 1, 2, 1);
-      d16_depth_desc.type = BindingType::DepthTarget;
-      d16_depth_desc.info.stencil = {base + d16_fallback_stencil_offset, 4};
-      d16_depth_desc.view_info.aspect =
-          vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
-      d16_depth_desc.view_info.usage =
-          vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto d16_depth_image = texture_cache.FindImage(d16_depth_desc);
-      (void)texture_cache.FindDepthTarget(d16_depth_image, d16_depth_desc);
-      texture_cache.MarkGpuWritten(d16_depth_image);
-      auto d16_storage_desc = d16_depth_desc;
-      d16_storage_desc.type = BindingType::Storage;
-      d16_storage_desc.info.stencil = {};
-      d16_storage_desc.info.pixel_format = vk::Format::eR16Unorm;
-      d16_storage_desc.view_info.format = vk::Format::eR16Unorm;
-      d16_storage_desc.view_info.aspect = vk::ImageAspectFlagBits::eColor;
-      d16_storage_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
-      const auto d16_storage_image =
-          texture_cache.FindImage(d16_storage_desc, true);
-      const auto read_texels = [&](ImageId id, vk::ImageAspectFlagBits aspect) {
-        auto readback = CreateHostBuffer(name, 4 * sizeof(u32),
-                                         vk::BufferUsageFlagBits::eTransferDst,
-                                         std::vector<u32>(4, 0));
-        auto &image = texture_cache.GetImage(id);
-        image.Transit(vk::ImageLayout::eTransferSrcOptimal,
-                      vk::AccessFlagBits2::eTransferRead, {},
-                      scheduler.Current().Handle());
-        const vk::BufferImageCopy copy{0,  4,        0, {aspect, 0, 0, 1},
-                                       {}, {4, 1, 1}};
-        scheduler.Current().Handle().copyImageToBuffer(
-            image.backing.image, vk::ImageLayout::eTransferSrcOptimal,
-            readback.buffer, 1, &copy);
-        HostReadBarrier(readback.buffer, readback.size,
-                        vk::PipelineStageFlagBits::eTransfer,
-                        vk::AccessFlagBits::eTransferWrite);
-        scheduler.Finish();
-        auto words = ReadBuffer(name, readback, 4);
-        DestroyBuffer(&readback);
-        return words;
-      };
-      const auto d16_storage_words =
-          read_texels(d16_storage_image, vk::ImageAspectFlagBits::eColor);
-      Require(
-          name, "D16 fallback depth/storage copy",
-          std::memcmp(d16_storage_words.data(), d16_fallback_values.data(),
-                      sizeof(d16_fallback_values)) == 0 &&
-              d16_storage_image != d16_depth_image &&
-              texture_cache.GetImage(d16_storage_image).IsGpuModified(),
-          "D16 fallback reinterpreted four-byte host depth as two-byte color");
+      // The D24S8 fallback of stenciled D16 depth exists only where the device
+      // has D24S8 and no D16S8 (NVIDIA); AMD stores it as D32S8.
+      if (Z16StencilHostFormat() != vk::Format::eD24UnormS8Uint) {
+        std::printf("[gpu]     %-32s D24S8 fallback cases unavailable, "
+                    "skipped\n",
+                    name);
+      } else {
+        constexpr uint64_t d16_fallback_offset = 0x33c000;
+        constexpr uint64_t d16_fallback_stencil_offset = 0x33d000;
+        constexpr std::array<uint16_t, 4> d16_fallback_values{0x0000u, 0x2468u,
+                                                              0xabcdu, 0xffffu};
+        std::memcpy(memory + d16_fallback_offset, d16_fallback_values.data(),
+                    sizeof(d16_fallback_values));
+        std::memset(memory + d16_fallback_stencil_offset, 0x6d, 4);
+        auto d16_depth_desc = MakeLinearDesc(
+            base + d16_fallback_offset, sizeof(d16_fallback_values),
+            vk::Format::eD24UnormS8Uint, Prospero::BufferFormat::k16UNorm,
+            Prospero::ImageType::kColor2D, {4, 1, 1}, 1, 2, 1);
+        d16_depth_desc.type = BindingType::DepthTarget;
+        d16_depth_desc.info.stencil = {base + d16_fallback_stencil_offset, 4};
+        d16_depth_desc.view_info.aspect =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        d16_depth_desc.view_info.usage =
+            vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        const auto d16_depth_image = texture_cache.FindImage(d16_depth_desc);
+        (void)texture_cache.FindDepthTarget(d16_depth_image, d16_depth_desc);
+        texture_cache.MarkGpuWritten(d16_depth_image);
+        auto d16_storage_desc = d16_depth_desc;
+        d16_storage_desc.type = BindingType::Storage;
+        d16_storage_desc.info.stencil = {};
+        d16_storage_desc.info.pixel_format = vk::Format::eR16Unorm;
+        d16_storage_desc.view_info.format = vk::Format::eR16Unorm;
+        d16_storage_desc.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        d16_storage_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        const auto d16_storage_image =
+            texture_cache.FindImage(d16_storage_desc, true);
+        const auto read_texels = [&](ImageId id,
+                                     vk::ImageAspectFlagBits aspect) {
+          auto readback = CreateHostBuffer(
+              name, 4 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
+              std::vector<u32>(4, 0));
+          auto &image = texture_cache.GetImage(id);
+          image.Transit(vk::ImageLayout::eTransferSrcOptimal,
+                        vk::AccessFlagBits2::eTransferRead, {},
+                        scheduler.Current().Handle());
+          const vk::BufferImageCopy copy{0,  4,        0, {aspect, 0, 0, 1},
+                                         {}, {4, 1, 1}};
+          scheduler.Current().Handle().copyImageToBuffer(
+              image.backing.image, vk::ImageLayout::eTransferSrcOptimal,
+              readback.buffer, 1, &copy);
+          HostReadBarrier(readback.buffer, readback.size,
+                          vk::PipelineStageFlagBits::eTransfer,
+                          vk::AccessFlagBits::eTransferWrite);
+          scheduler.Finish();
+          auto words = ReadBuffer(name, readback, 4);
+          DestroyBuffer(&readback);
+          return words;
+        };
+        const auto d16_storage_words =
+            read_texels(d16_storage_image, vk::ImageAspectFlagBits::eColor);
+        Require(name, "D16 fallback depth/storage copy",
+                std::memcmp(d16_storage_words.data(),
+                            d16_fallback_values.data(),
+                            sizeof(d16_fallback_values)) == 0 &&
+                    d16_storage_image != d16_depth_image &&
+                    texture_cache.GetImage(d16_storage_image).IsGpuModified(),
+                "D16 fallback reinterpreted four-byte host depth as two-byte "
+                "color");
 
-      // Dropping and re-adding the stencil plane keeps the D16 depth values.
-      constexpr uint64_t d16_stenciled_offset = 0x33e000;
-      constexpr std::array<uint16_t, 4> d16_stale_values{};
-      std::memcpy(memory + d16_stenciled_offset, d16_fallback_values.data(),
-                  sizeof(d16_fallback_values));
-      auto d16_stenciled_desc = d16_depth_desc;
-      d16_stenciled_desc.info.data.address = base + d16_stenciled_offset;
-      d16_stenciled_desc.info.stencil.address = base + 0x33f000;
-      const auto d16_stenciled_image =
-          texture_cache.FindImage(d16_stenciled_desc);
-      (void)texture_cache.FindDepthTarget(d16_stenciled_image,
-                                          d16_stenciled_desc);
-      texture_cache.MarkGpuWritten(d16_stenciled_image);
-      // Stale guest bytes: the values below can come only from image copies.
-      Libs::LibKernel::Memory::WriteBacking(base + d16_stenciled_offset,
-                                            d16_stale_values.data(),
-                                            sizeof(d16_stale_values));
-      auto d16_native_desc = d16_stenciled_desc;
-      d16_native_desc.info.stencil = {};
-      d16_native_desc.info.pixel_format = vk::Format::eD16Unorm;
-      d16_native_desc.view_info.format = vk::Format::eD16Unorm;
-      d16_native_desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
-      const auto d16_native_image = texture_cache.FindImage(d16_native_desc);
-      const auto d16_native_words =
-          read_texels(d16_native_image, vk::ImageAspectFlagBits::eDepth);
-      Require(name, "D16 fallback depth/native depth copy",
-              std::memcmp(d16_native_words.data(), d16_fallback_values.data(),
-                          sizeof(d16_fallback_values)) == 0 &&
-                  texture_cache.GetImage(d16_native_image).backing.format ==
-                      vk::Format::eD16Unorm,
-              "D16 depth lost its values when its target dropped the stencil");
-      const auto d16_restenciled_image =
-          texture_cache.FindImage(d16_stenciled_desc);
-      const auto d16_restenciled_words =
-          read_texels(d16_restenciled_image, vk::ImageAspectFlagBits::eDepth);
-      bool d16_promoted = d16_restenciled_image != d16_native_image;
-      for (size_t i = 0; i < d16_fallback_values.size(); ++i) {
-        d16_promoted &= (d16_restenciled_words[i] & 0x00ffffffu) ==
-                        EncodeD16AsD24(d16_fallback_values[i]);
+        // Dropping and re-adding the stencil plane keeps the D16 depth values.
+        constexpr uint64_t d16_stenciled_offset = 0x33e000;
+        constexpr std::array<uint16_t, 4> d16_stale_values{};
+        std::memcpy(memory + d16_stenciled_offset, d16_fallback_values.data(),
+                    sizeof(d16_fallback_values));
+        auto d16_stenciled_desc = d16_depth_desc;
+        d16_stenciled_desc.info.data.address = base + d16_stenciled_offset;
+        d16_stenciled_desc.info.stencil.address = base + 0x33f000;
+        const auto d16_stenciled_image =
+            texture_cache.FindImage(d16_stenciled_desc);
+        (void)texture_cache.FindDepthTarget(d16_stenciled_image,
+                                            d16_stenciled_desc);
+        texture_cache.MarkGpuWritten(d16_stenciled_image);
+        // Stale guest bytes: the values below can come only from image copies.
+        Libs::LibKernel::Memory::WriteBacking(base + d16_stenciled_offset,
+                                              d16_stale_values.data(),
+                                              sizeof(d16_stale_values));
+        auto d16_native_desc = d16_stenciled_desc;
+        d16_native_desc.info.stencil = {};
+        d16_native_desc.info.pixel_format = vk::Format::eD16Unorm;
+        d16_native_desc.view_info.format = vk::Format::eD16Unorm;
+        d16_native_desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        const auto d16_native_image = texture_cache.FindImage(d16_native_desc);
+        const auto d16_native_words =
+            read_texels(d16_native_image, vk::ImageAspectFlagBits::eDepth);
+        Require(
+            name, "D16 fallback depth/native depth copy",
+            std::memcmp(d16_native_words.data(), d16_fallback_values.data(),
+                        sizeof(d16_fallback_values)) == 0 &&
+                texture_cache.GetImage(d16_native_image).backing.format ==
+                    vk::Format::eD16Unorm,
+            "D16 depth lost its values when its target dropped the stencil");
+        const auto d16_restenciled_image =
+            texture_cache.FindImage(d16_stenciled_desc);
+        const auto d16_restenciled_words =
+            read_texels(d16_restenciled_image, vk::ImageAspectFlagBits::eDepth);
+        bool d16_promoted = d16_restenciled_image != d16_native_image;
+        for (size_t i = 0; i < d16_fallback_values.size(); ++i) {
+          d16_promoted &= (d16_restenciled_words[i] & 0x00ffffffu) ==
+                          EncodeD16AsD24(d16_fallback_values[i]);
+        }
+        Require(
+            name, "D16 native depth/fallback depth copy", d16_promoted,
+            "D16 depth lost its values when its target regained the stencil");
       }
-      Require(name, "D16 native depth/fallback depth copy", d16_promoted,
-              "D16 depth lost its values when its target regained the stencil");
 
       if (!texture_cache.GetImage(combined_destination_image).IsGpuModified()) {
         texture_cache.MarkGpuWritten(combined_destination_image);
@@ -33165,6 +33211,16 @@ public:
     stage.module = module;
     stage.pName = "main";
 
+    // As the emulator: the program's wave in host subgroups of the size it
+    // was translated for, where the device could pick another.
+    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
+    required_size.requiredSubgroupSize =
+        RequiredComputeSubgroupSize(m_subgroup_plan, m_subgroup_device,
+                                    compiled.program.wave_size, SubgroupSize());
+    if (required_size.requiredSubgroupSize != 0) {
+      stage.pNext = &required_size;
+    }
+
     vk::ComputePipelineCreateInfo pipeline_info{};
     pipeline_info.sType = vk::StructureType::eComputePipelineCreateInfo;
     pipeline_info.stage = stage;
@@ -38214,6 +38270,8 @@ private:
   // size they were translated for (the device's), as the emulator does where a
   // GPU could pick another.
   u32 m_required_mesh_subgroup_size = 0;
+  Libs::Graphics::SubgroupDevice m_subgroup_device{};
+  Libs::Graphics::SubgroupPlan m_subgroup_plan{};
   bool m_pipeline_executables = false;
   u32 m_skipped_cases = 0;
 
@@ -38257,6 +38315,10 @@ private:
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.sparse_buffer_residency_enabled = m_sparse_residency;
     m_runtime_context.subgroup_size = SubgroupSize();
+    m_runtime_context.min_subgroup_size = m_subgroup_device.min_size;
+    m_runtime_context.max_subgroup_size = m_subgroup_device.max_size;
+    m_runtime_context.compute_subgroup_size_control_enabled =
+        m_subgroup_plan.compute_size_control;
     if (m_required_mesh_subgroup_size != 0) {
       // As the emulator on a device that can pick its mesh width.
       m_runtime_context.min_subgroup_size = m_required_mesh_subgroup_size;
@@ -38684,6 +38746,31 @@ private:
     device_features13.pNext = &barycentric;
     device_features13.dynamicRendering = true;
     device_features13.synchronization2 = true;
+    {
+      // Compute pipelines require the subgroup size their programs were
+      // translated for where the device can pick another, as the emulator
+      // does (PlanSubgroups): a wave32 program on a 64-lane device runs in
+      // 32-lane subgroups.
+      vk::PhysicalDeviceSubgroupSizeControlProperties size_control{};
+      vk::PhysicalDeviceSubgroupProperties subgroup{};
+      subgroup.pNext = &size_control;
+      vk::PhysicalDeviceProperties2 properties{};
+      properties.pNext = &subgroup;
+      m_physical_device.getProperties2(&properties);
+      m_subgroup_device = {
+          .default_size = subgroup.subgroupSize,
+          .min_size = size_control.minSubgroupSize,
+          .max_size = size_control.maxSubgroupSize,
+          .compute_size_control =
+              available_features13.subgroupSizeControl == true &&
+              static_cast<bool>(size_control.requiredSubgroupSizeStages &
+                                vk::ShaderStageFlagBits::eCompute)};
+      m_subgroup_plan = PlanSubgroups(m_subgroup_device, false);
+        device_features13.subgroupSizeControl = true;
+        std::printf("[host]    Compute pipelines require the subgroup size "
+                    "they were translated for\n");
+      }
+    }
     if (const char *required = std::getenv("KYTY_TEST_REQUIRED_MESH_SUBGROUP");
         required != nullptr && std::strcmp(required, "1") == 0) {
       vk::PhysicalDeviceSubgroupSizeControlProperties size_control{};
@@ -44797,6 +44884,8 @@ TestCase VectorAddcWritesPerLaneCarryOut() {
   test.decoded_counts = {
       {"V_ADDC_U32 v2, vcc_lo, 0, v26.sdwa(sel=4,sext=1), vcc_lo", 1}};
   test.ir_counts = {{" = BitFieldSExtract ", 1}, {" = ULessThan32 ", 3}};
+  test.ir_counts_unsplit = {
+      {{" = BitFieldSExtract ", 1}, {" = ULessThan32 ", 2}}};
   test.required_spirv = {"OpBitFieldSExtract"};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
