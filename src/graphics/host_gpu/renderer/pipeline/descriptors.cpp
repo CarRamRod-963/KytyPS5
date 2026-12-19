@@ -2233,6 +2233,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				if (image.BlockLayerCopyOf(binding.image_view) != nullptr) {
 					image.WriteBlockLayerCopy(binding.image_view);
 				}
+				// A storage binding with a view per mip writes the copy of each viewed level.
+				for (const auto mip_view: binding.mip_views) {
+					if (mip_view != binding.image_view &&
+					    image.BlockLayerCopyOf(mip_view) != nullptr) {
+						image.WriteBlockLayerCopy(mip_view);
+					}
+				}
 			}
 		}
 	}

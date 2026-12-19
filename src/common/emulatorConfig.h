@@ -186,6 +186,12 @@ struct ConfigOptions {
 	// Quad DPP permutes of pixel shaders read through quad operations, which include helper
 	// invocations (--no-quad-helper-reads: subgroup shuffles as before).
 	bool                   quad_helper_reads               = true;
+	// BC images serve storage views the device refuses for their format from an uncompressed
+	// shadow image (--no-bc-storage-shadow: such views are created anyway, as before).
+	bool                   bc_storage_shadow               = true;
+	// Diagnostic: serve every storage view of a BC image from the shadow, also where the device
+	// supports storage for the format.
+	bool                   force_bc_storage_shadow         = false;
 	bool                   native_rt                   = false;
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
@@ -309,6 +315,8 @@ bool                  Wave32LaneGroupsEnabled();
 bool                  MeshOutputsAtEntryEnabled();
 MeshLayerWindows      GetMeshLayerWindows();
 bool                  QuadHelperReadsEnabled();
+bool                  BcStorageShadowEnabled();
+bool                  BcStorageShadowForced();
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();

@@ -389,6 +389,14 @@ bool QuadHelperReadsEnabled() {
 	return g_config->quad_helper_reads;
 }
 
+bool BcStorageShadowEnabled() {
+	return g_config->bc_storage_shadow;
+}
+
+bool BcStorageShadowForced() {
+	return g_config->bc_storage_shadow && g_config->force_bc_storage_shadow;
+}
+
 bool NativeRtEnabled() {
 	return g_config->native_rt;
 }
