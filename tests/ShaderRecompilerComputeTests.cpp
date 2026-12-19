@@ -2490,6 +2490,10 @@ size_t SpirvCodeWords(const std::vector<u32> &spirv) {
   return words;
 }
 
+// The test device packs halves toward zero (AMD): cases are emitted as the
+// emitter would for it (HostShaderProfile), set when the harness picks it.
+bool g_pack_half_rounds_to_zero = false;
+
 void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
   std::vector<u32> result_types(spirv[3]);
   for (size_t offset = 5; offset < spirv.size();) {
@@ -2517,7 +2521,13 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
     Fail(test.name, "SPIR-V disassembly",
          "failed to disassemble emitted SPIR-V");
   }
-  for (const auto &required : test.required_spirv) {
+  for (auto required : test.required_spirv) {
+    // Half packing is integer arithmetic on such a device.
+    if (g_pack_half_rounds_to_zero &&
+        required.find("PackHalf2x16") != std::string::npos &&
+        required.find("Unpack") == std::string::npos) {
+      required = "OpBitFieldInsert";
+    }
     if (text.find(required) == std::string::npos) {
       Fail(test.name, "SPIR-V disassembly",
            std::string("missing required text: ") + required);
@@ -2545,6 +2555,14 @@ LoadedResourcePlan(const char *name,
   return plan;
 }
 
+// The device's settings of the shader profile a case leaves alone.
+ShaderRecompiler::Spirv::Profile
+DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
+  auto ret = profile;
+  ret.pack_half_rounds_to_zero |= g_pack_half_rounds_to_zero;
+  return ret;
+}
+
 CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   auto user_data =
       MakeNativeUserData(test.has_user_data ? &test.user_data : nullptr);
@@ -2564,7 +2582,8 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   }
   ShaderRecompiler::CompileOptions options;
   options.stage = ShaderType::Compute;
-  options.profile = test.profile;
+  const auto profile = DeviceProfile(*test.profile);
+  options.profile = &profile;
   options.dump_ir = true;
   options.emit_debug_info =
       true; // Checks find variables and functions by OpName.
@@ -2795,7 +2814,8 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
 
   ShaderRecompiler::CompileOptions options;
   options.stage = ShaderType::Pixel;
-  options.profile = &Maintenance8Profile;
+  const auto profile = DeviceProfile(Maintenance8Profile);
+  options.profile = &profile;
   options.dump_ir = false;
   options.input_info.pixel = &pixel_info;
   options.user_data = user_data;
@@ -38297,6 +38317,7 @@ private:
               static_cast<bool>(size_control.requiredSubgroupSizeStages &
                                 vk::ShaderStageFlagBits::eCompute)};
       m_subgroup_plan = PlanSubgroups(m_subgroup_device, false);
+      g_pack_half_rounds_to_zero = properties.properties.vendorID == 0x1002u;
         device_features13.subgroupSizeControl = true;
         std::printf("[host]    Compute pipelines require the subgroup size "
                     "they were translated for\n");

@@ -16,6 +16,10 @@ struct Profile {
 	// NMin/NMax order -0 below +0 and return the other operand of a single NaN; a NaN pair gives a
 	// canonical NaN instead of the guest's first source, and FP32 denormals may be flushed.
 	bool ordered_float_min_max = false;
+	// GLSL.std.450 PackHalf2x16 rounds toward zero (AMD's Windows driver packs 1.0039 as 0x3c03);
+	// float-to-half conversions are then emitted as integer arithmetic that rounds to nearest even,
+	// as the guest's conversions do.
+	bool pack_half_rounds_to_zero = false;
 	// OpReadClockKHR Device tick in picoseconds; 0 without shaderDeviceClock.
 	uint32_t device_clock_period_ps = 0;
 	// Storage buffer elements past the descriptor range, to the byte, read zero and drop writes.
