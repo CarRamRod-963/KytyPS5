@@ -20,6 +20,28 @@ struct DriverSimplifyStats {
 	uint32_t sunk_blocks = 0;
 };
 
+// Steps of SimplifyForDriver a GPU test can leave out (--shader-simplification; the KYTY_NO_SPV_*
+// environment switches leave out the same steps). Bits of the steps left out; 0 = every step.
+enum DriverSimplifySkip : uint32_t {
+	SkipNone = 0,
+	// Loads and access chains of guarded (bounds-checked) branches stay guarded; lane-local
+	// arithmetic is still speculated.
+	SkipMemorySpeculation = 1u << 0u,
+	SkipPeephole          = 1u << 1u,
+	SkipCse               = 1u << 2u,
+	SkipSink              = 1u << 3u,
+};
+// The steps SimplifyForDriver leaves out in this process: the set ones and the environment's.
+uint32_t DriverSimplifySkipped();
+void     SetDriverSimplifySkipped(uint32_t skipped);
+// The part of a simplified-store key that tells the outputs of different step sets apart; 0 when
+// every step runs (the key of every store written before the steps could be left out).
+constexpr uint64_t DriverSimplifyVariant(uint32_t skipped) {
+	return ((skipped & SkipPeephole) != 0 ? 1u : 0u) | ((skipped & SkipCse) != 0 ? 2u : 0u) |
+	       ((skipped & SkipSink) != 0 ? 4u : 0u) |
+	       ((skipped & SkipMemorySpeculation) != 0 ? 8u : 0u);
+}
+
 bool SimplifyForDriver(std::vector<uint32_t>& words, DriverSimplifyStats* stats = nullptr);
 
 class SimplifiedStore;

@@ -33,6 +33,10 @@ enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 
 // --maximal-reconvergence: Auto requests it except on drivers whose compiler mishandles it.
 enum class MaximalReconvergence { Auto, On, Off };
+// --shader-simplification (GPU test): which steps of the driver simplification of emitted shaders
+// run. Full = every step; NoLoads keeps guarded (bounds-checked) loads guarded; NoPeephole, NoCse
+// and NoSink leave out that step; Off = no simplification (--no-shader-simplification).
+enum class ShaderSimplification { Full, NoLoads, NoPeephole, NoCse, NoSink, Off };
 
 // --in-place-readbacks: Auto reads GPU-written bytes through host-readable device memory only up
 // to the size where that is faster than a GPU copy on this host (measured at startup).
@@ -163,6 +167,7 @@ struct ConfigOptions {
 	MaximalReconvergence   maximal_reconvergence           = MaximalReconvergence::Auto;
 	InPlaceReadbacks       in_place_readbacks              = InPlaceReadbacks::Auto;
 	bool                   no_shader_simplification        = false;
+	ShaderSimplification   shader_simplification           = ShaderSimplification::Full;
 	// Log the lane width the GPU driver runs each guest shader stage with.
 	bool                   log_pipeline_executables        = false;
 	// Graphics stages translated for a fixed lane width require it where the GPU could pick
@@ -303,6 +308,7 @@ bool                  EmulateWave64Enabled();
 MaximalReconvergence  GetMaximalReconvergence();
 InPlaceReadbacks      GetInPlaceReadbacks();
 bool                  ShaderSimplificationDisabled();
+ShaderSimplification  GetShaderSimplification();
 bool                  LogPipelineExecutables();
 bool                  RequiredLaneWidthsEnabled();
 bool                  SubgroupScopeFencesEnabled();

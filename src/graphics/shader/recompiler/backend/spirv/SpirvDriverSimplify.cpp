@@ -22,6 +22,7 @@ constexpr int    MaxObservationDepth       = 64;
 
 std::atomic<uint32_t>         g_min_words {0};
 std::atomic<SimplifiedStore*> g_store {nullptr};
+std::atomic<uint32_t>         g_skipped {SkipNone};
 
 struct Inst {
 	spv::Op               op     = spv::OpNop;
@@ -52,6 +53,8 @@ struct Module {
 	std::vector<uint32_t>                  def; // id -> arena index + 1
 	std::unordered_map<uint32_t, uint32_t> zero_of_type;
 	std::vector<uint32_t>                  new_constants;
+	// Loads and access chains of guarded branches may be speculated (SkipMemorySpeculation).
+	bool speculate_memory = true;
 
 	Inst&       At(uint32_t index) { return arena[index]; }
 	const Inst* Def(uint32_t id) const {
@@ -364,6 +367,10 @@ Speculation Classify(const Module& m, const Inst& inst) {
 	}
 	if (IsIntegerDivision(inst.op)) {
 		return IsSafeDivision(m, inst) ? Speculation::Yes : Speculation::No;
+	}
+	if (!m.speculate_memory &&
+	    (IsAccessChain(inst.op) || inst.op == spv::OpArrayLength || inst.op == spv::OpLoad)) {
+		return Speculation::No;
 	}
 	if (IsAccessChain(inst.op)) {
 		const auto root    = RootVariable(m, inst.result);
@@ -1526,6 +1533,18 @@ void SetDriverSimplifyMinWords(uint32_t words) {
 	g_min_words.store(words, std::memory_order_relaxed);
 }
 
+uint32_t DriverSimplifySkipped() {
+	static const uint32_t environment =
+	    (EnvSwitchOn("KYTY_NO_SPV_PEEPHOLE") ? SkipPeephole : SkipNone) |
+	    (EnvSwitchOn("KYTY_NO_SPV_CSE") ? SkipCse : SkipNone) |
+	    (EnvSwitchOn("KYTY_NO_SPV_SINK") ? SkipSink : SkipNone);
+	return environment | g_skipped.load(std::memory_order_relaxed);
+}
+
+void SetDriverSimplifySkipped(uint32_t skipped) {
+	g_skipped.store(skipped, std::memory_order_relaxed);
+}
+
 bool SimplifyForDriver(std::vector<uint32_t>& words, DriverSimplifyStats* stats) {
 	Module      module;
 	spv_context context = spvContextCreate(SPV_ENV_UNIVERSAL_1_6);
@@ -1541,14 +1560,16 @@ bool SimplifyForDriver(std::vector<uint32_t>& words, DriverSimplifyStats* stats)
 			module.zero_of_type.try_emplace(inst.type, inst.result);
 		}
 	}
+	const auto skipped      = DriverSimplifySkipped();
+	module.speculate_memory = (skipped & SkipMemorySpeculation) == 0;
 	DriverSimplifyStats local;
 	for (auto& function: module.functions) {
 		while (SpeculateRegions(module, function, local) != 0) {
 		}
 		ForwardPredicatedValues(module, function, local);
 	}
-	static const bool no_peephole = EnvSwitchOn("KYTY_NO_SPV_PEEPHOLE");
-	static const bool no_cse      = EnvSwitchOn("KYTY_NO_SPV_CSE");
+	const bool no_peephole = (skipped & SkipPeephole) != 0;
+	const bool no_cse      = (skipped & SkipCse) != 0;
 	if (!no_peephole || !no_cse) {
 		ValueSimplifier simplifier(module, !no_peephole, !no_cse, local);
 		for (auto& function: module.functions) {
@@ -1557,8 +1578,7 @@ bool SimplifyForDriver(std::vector<uint32_t>& words, DriverSimplifyStats* stats)
 		simplifier.RewriteAll();
 	}
 	RemoveUnused(module, local);
-	static const bool no_sink = EnvSwitchOn("KYTY_NO_SPV_SINK");
-	if (!no_sink) {
+	if ((skipped & SkipSink) == 0) {
 		for (auto& function: module.functions) {
 			SinkToUses(module, function, local);
 		}
@@ -1579,11 +1599,9 @@ bool SimplifyForDriverStored(std::vector<uint32_t>& words) {
 	if (store == nullptr) {
 		return SimplifyForDriver(words);
 	}
-	// The simplifier's switches change its output for the same module.
-	static const uint64_t variant = (EnvSwitchOn("KYTY_NO_SPV_PEEPHOLE") ? 1u : 0u) |
-	                                (EnvSwitchOn("KYTY_NO_SPV_CSE") ? 2u : 0u) |
-	                                (EnvSwitchOn("KYTY_NO_SPV_SINK") ? 4u : 0u);
-	const auto            key     = SimplifiedStore::MakeKey(words, variant);
+	// The steps left out change the simplifier's output for the same module.
+	const auto key =
+	    SimplifiedStore::MakeKey(words, DriverSimplifyVariant(DriverSimplifySkipped()));
 	if (store->Find(key, words)) {
 		return true;
 	}
