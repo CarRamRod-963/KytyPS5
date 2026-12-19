@@ -12,6 +12,8 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "gpu_test_shaders/gpu_test_block_layers_spv.h"
+#include "gpu_test_shaders/gpu_test_helper_lanes_spv.h"
+#include "gpu_test_shaders/gpu_test_helper_values_spv.h"
 #include "gpu_test_shaders/gpu_test_ms_depth_spv.h"
 #include "gpu_test_shaders/gpu_test_ray_query_spv.h"
 #include "gpu_test_shaders/gpu_test_stencil_bits_spv.h"
@@ -3041,6 +3043,19 @@ public:
   // cases need. The compute cases still run on such a device, so the harness
   // reports the capability instead of failing the whole binary before the first
   // case.
+  // Fragment shaders can use subgroup ballots, shuffles and quad operations.
+  [[nodiscard]] bool FragmentSubgroupQuadsSupported() const {
+    vk::PhysicalDeviceSubgroupProperties subgroup{};
+    vk::PhysicalDeviceProperties2 properties{};
+    properties.pNext = &subgroup;
+    m_physical_device.getProperties2(&properties);
+    const auto needed = vk::SubgroupFeatureFlagBits::eBallot |
+                        vk::SubgroupFeatureFlagBits::eShuffle |
+                        vk::SubgroupFeatureFlagBits::eQuad;
+    return (subgroup.supportedOperations & needed) == needed &&
+           static_cast<bool>(subgroup.supportedStages &
+                             vk::ShaderStageFlagBits::eFragment);
+  }
   [[nodiscard]] bool RasterizationSupported() const {
     return m_rasterization_supported;
   }
@@ -38318,6 +38333,7 @@ private:
                                 vk::ShaderStageFlagBits::eCompute)};
       m_subgroup_plan = PlanSubgroups(m_subgroup_device, false);
       g_pack_half_rounds_to_zero = properties.properties.vendorID == 0x1002u;
+      if (m_subgroup_plan.compute_size_control) {
         device_features13.subgroupSizeControl = true;
         std::printf("[host]    Compute pipelines require the subgroup size "
                     "they were translated for\n");
@@ -39086,6 +39102,108 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
   vulkan->DestroyBuffer(&buffer);
   CompareWords(test, "readback", test.expected, actual);
   std::printf("[compute] %-32s ok\n", test.name);
+}
+
+// Which values a covered pixel reads from the helper invocations of its 2x2
+// quad. A triangle covers pixel 0 of a 4x1 target only: pixel 1 (quad lane 1)
+// is a helper, pixels 0 and 1 of the row below (lanes 2 and 3) lie past the
+// target. The attribute is 4 * (x + 1) + 16 * (y + 1) in normalized
+// coordinates: 17 at pixel 0, 19 at pixel 1, 49 and 51 below. Vendor-dependent
+// answers (ballots and shuffles over helpers) are printed with the device;
+// only what Vulkan guarantees for quad operations is required.
+void CheckHelperInvocations(VulkanHarness &vulkan) {
+  constexpr const char *name = "HelperInvocations";
+  if (!vulkan.RasterizationSupported() ||
+      !vulkan.FragmentSubgroupQuadsSupported()) {
+    std::printf("[graphics] %-31s unavailable, skipped\n", name);
+    return;
+  }
+  const auto device = std::string(
+      vulkan.RuntimeContext().GetPhysicalDeviceProperties().deviceName.data());
+  GraphicsCase base;
+  base.width = 4;
+  base.vertices = {0xbf800000u, 0xbf800000u, 0x00000000u, 0, 0, 0,
+                   0xbf000000u, 0xbf800000u, 0x40000000u, 0, 0, 0,
+                   0xbf800000u, 0x40400000u, 0x42800000u, 0, 0, 0};
+  const auto value = [](u32 bits) { return std::bit_cast<float>(bits); };
+
+  // The translated guest form: v_mov_b32 with DPP quad_perm reading lane 1,
+  // lane 2 and lane 0 (itself): as is, after S_WQM_B64 EXEC, with FI (read
+  // lanes EXEC disables) and with BOUND_CTRL.
+  struct Variant {
+    const char *name;
+    bool wqm;
+    u32 dpp_bits;
+  };
+  for (const auto &variant :
+       {Variant{"HelperInvocationsGuestDpp", false, 0u},
+        Variant{"HelperInvocationsGuestDppWqm", true, 0u},
+        Variant{"HelperInvocationsGuestDppFi", false, 1u << 18u},
+        Variant{"HelperInvocationsGuestDppBound", false, 1u << 19u}}) {
+    auto test = base;
+    test.name = variant.name;
+    auto &code = test.fragment_code;
+    if (variant.wqm) {
+      code.push_back(EncodeSop1(0x0a, 126, 126)); // S_WQM_B64 exec, exec.
+    }
+    code.push_back(EncodeVintrp(0x00, 2, 0, 0, 0)); // attr0.x, I
+    code.push_back(EncodeVintrp(0x01, 2, 0, 0, 1)); // attr0.x, J
+    for (u32 reg = 4; reg < 7; reg++) {
+      AppendVMovLiteral(&code, reg, 0xbf800000u); // -1: no lane was read.
+    }
+    for (const auto [reg, quad_perm] :
+         {std::pair{4u, 0x55u}, std::pair{5u, 0xaau}, std::pair{6u, 0x00u}}) {
+      code.push_back(EncodeVop1(0x01, reg, 250));
+      code.push_back(EncodeVop1Dpp(2, quad_perm) | variant.dpp_bits);
+    }
+    code.push_back(EncodeExp0(0x00, 0xf));
+    code.push_back(EncodeExp1(2, 4, 5, 6));
+    AppendEnd(&code);
+    const auto compiled = CompileFragmentCase(test);
+    const auto pixel = vulkan.RenderFragment(test, compiled);
+    Require(name, test.name,
+            pixel.size() >= 4 && value(pixel[0]) == 17.0f &&
+                value(pixel[3]) == 17.0f,
+            "the covered pixel's own attribute or own-lane DPP read is wrong");
+    std::printf("[graphics] %s on %s: DPP quad_perm lane 1 (helper) %g, lane "
+                "2 (past the target) %g (expected 19 and 49; -1 = not read)\n",
+                test.name, device.c_str(), value(pixel[1]), value(pixel[2]));
+  }
+
+  // Hand-written shaders (not recompiler output): the same reads through a
+  // subgroup shuffle and through quad broadcasts, and which lanes a ballot
+  // counts.
+  const auto render = [&](const char *case_name, const uint32_t *spirv,
+                          size_t bytes) {
+    auto test = base;
+    test.name = case_name;
+    CompiledShader shader;
+    shader.spirv.assign(spirv, spirv + bytes / sizeof(uint32_t));
+    return vulkan.RenderFragment(test, shader);
+  };
+  const auto values =
+      render("HelperInvocationsValues", GPU_TEST_HELPER_VALUES_SPV,
+             sizeof(GPU_TEST_HELPER_VALUES_SPV));
+  const auto lanes = render("HelperInvocationsLanes", GPU_TEST_HELPER_LANES_SPV,
+                            sizeof(GPU_TEST_HELPER_LANES_SPV));
+  std::printf("[graphics] HelperInvocations on %s: shuffle lane 1 %g, quad "
+              "broadcast lane 1 %g, shuffle lane 2 %g, quad broadcast lane 2 "
+              "%g (expected 19, 19, 49, 49)\n",
+              device.c_str(), value(values[0]), value(values[1]),
+              value(values[2]), value(values[3]));
+  std::printf("[graphics] HelperInvocations on %s: ballot(true) quad lanes "
+              "0x%x (bit = lane counted), gl_HelperInvocation of lane 1 by "
+              "shuffle %g, by quad broadcast %g, dFdxFine %g\n",
+              device.c_str(), static_cast<u32>(value(lanes[0])),
+              value(lanes[1]), value(lanes[2]), value(lanes[3]));
+  // Helper invocations take part in quad operations, and derivatives are
+  // taken across the quad.
+  Require(name, "quad broadcast from a helper",
+          value(values[1]) == 19.0f && value(lanes[2]) == 1.0f,
+          "a quad broadcast did not read the helper invocation's value");
+  Require(name, "derivative across a helper", value(lanes[3]) == 2.0f,
+          "dFdxFine did not difference the helper invocation's value");
+  std::printf("[graphics] %-31s ok\n", name);
 }
 
 void RunGraphicsCase(VulkanHarness *vulkan, const GraphicsCase &test) {
@@ -70314,12 +70432,19 @@ void CheckImageTransitionState(RenderContext &renderer) {
   scheduler.Finish();
   download.Invalidate(download_offset, 128);
   download.Invalidate(buffered_download_offset, buffered_expected.size());
+  std::array<uint32_t, 4> copied_depth{};
+  std::array<uint8_t, 4> copied_stencil{};
+  std::memcpy(copied_depth.data(), download_data, sizeof(copied_depth));
+  std::memcpy(copied_stencil.data(), download_data + 64,
+              sizeof(copied_stencil));
   Require(name, "depth/stencil mip contents",
-          std::memcmp(download_data, expected_depth.data(),
-                      sizeof(expected_depth)) == 0 &&
-              std::memcmp(download_data + 64, expected_stencil.data(),
-                          sizeof(expected_stencil)) == 0,
-          "combined depth/stencil mip copy lost an aspect");
+          copied_depth == expected_depth && copied_stencil == expected_stencil,
+          fmt::format("combined depth/stencil mip copy lost an aspect: depth "
+                      "{:08x} {:08x} {:08x} {:08x}, stencil {:02x} {:02x} "
+                      "{:02x} {:02x}",
+                      copied_depth[0], copied_depth[1], copied_depth[2],
+                      copied_depth[3], copied_stencil[0], copied_stencil[1],
+                      copied_stencil[2], copied_stencil[3]));
   Require(name, "buffered-copy chunk contents",
           std::memcmp(buffered_download_data, buffered_expected.data(),
                       buffered_expected.size()) == 0,
@@ -76493,6 +76618,11 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsObjectPrimitiveId(true));
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--helper-invocations-only") == 0) {
+    VulkanHarness vulkan;
+    CheckHelperInvocations(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--centroid-only") == 0) {
     VulkanHarness vulkan;
     RunGraphicsCase(&vulkan, GraphicsPackedHalfCentroid());
@@ -77493,6 +77623,7 @@ int main(int argc, char **argv) {
   for (const auto &test : graphics_tests) {
     RunGraphicsCase(&vulkan, test);
   }
+  CheckHelperInvocations(vulkan);
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
   vulkan.CheckScalarLeafCall();

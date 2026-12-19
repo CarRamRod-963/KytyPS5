@@ -1052,6 +1052,8 @@ function(add_gpu_test_shader shader_name shader_file)
 endfunction()
 add_gpu_test_shader(gpu_test_stencil_plane gpu_test_stencil_plane.comp)
 add_gpu_test_shader(gpu_test_stencil_bits gpu_test_stencil_bits.frag)
+add_gpu_test_shader(gpu_test_helper_values gpu_test_helper_values.frag)
+add_gpu_test_shader(gpu_test_helper_lanes gpu_test_helper_lanes.frag)
 add_gpu_test_shader(gpu_test_store_word gpu_test_store_word.comp)
 add_gpu_test_shader(gpu_test_block_layers gpu_test_block_layers.comp)
 
