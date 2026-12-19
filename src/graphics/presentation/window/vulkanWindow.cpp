@@ -809,9 +809,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.pipeline_creation_cache_control_enabled =
 	    features13.pipelineCreationCacheControl == VK_TRUE;
 
-	LOGF("Vulkan robustness: robustImageAccess=%s robustImageAccess2=%s buffer bounds=%s\n",
+	LOGF("Vulkan robustness: robustImageAccess=%s robustImageAccess2=%s robustBufferAccess2=%s "
+	     "(storage alignment %llu, uniform alignment %llu) nullDescriptor=%s buffer bounds=%s\n",
 	     features13.robustImageAccess == VK_TRUE ? "true" : "false",
 	     robustness2.robustImageAccess2 == VK_TRUE ? "true" : "false",
+	     robustness2.robustBufferAccess2 == VK_TRUE ? "true" : "false",
+	     static_cast<unsigned long long>(robustness2_props.robustStorageBufferAccessSizeAlignment),
+	     static_cast<unsigned long long>(robustness2_props.robustUniformBufferAccessSizeAlignment),
+	     robustness2.nullDescriptor == VK_TRUE ? "true" : "false",
 	     graphics.robust_buffer_access_enabled ? "robustBufferAccess2" : "shader checks");
 
 	const float                     queue_priority = 1.0f;
