@@ -393,6 +393,18 @@ static vk::Result BuildPipeline(vk::Device device, vk::PipelineCache cache, Inpu
 	return result;
 }
 
+// A pipeline build the driver refused ends the run naming the driver's result, so a log from
+// another GPU says why.
+template <typename Inputs>
+static void RequireBuiltPipeline(vk::Result result, const PipelineCache::Pipeline& pipeline,
+                                 const char* mode) {
+	constexpr bool graphics = std::is_same_v<Inputs, GraphicsPipelineInputs>;
+	if (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) {
+		EXIT("vkCreate%sPipelines (%s) failed: %s\n", graphics ? "Graphics" : "Compute", mode,
+		     vk::to_string(result).c_str());
+	}
+}
+
 // Creates pipeline.pipeline from `inputs` (see PipelineBuildMode). Unless the build is
 // Optimized or Precompile, a pipeline the driver cache cannot provide is not optimized on the
 // calling thread: UnoptimizedFirst creates it without optimization, which some drivers do orders
@@ -423,7 +435,7 @@ static PipelineCompileQueue::Job CreatePipelineHandle(
 		result = BuildPipeline(device, nullptr, *inputs,
 		                       vk::PipelineCreateFlagBits::eDisableOptimization, "unoptimized-only",
 		                       pipeline.pipeline);
-		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || pipeline.pipeline == nullptr);
+		RequireBuiltPipeline<Inputs>(result, pipeline, "unoptimized-only");
 		return {};
 	}
 	if (driver_cache == nullptr) {
@@ -485,7 +497,7 @@ static PipelineCompileQueue::Job CreatePipelineHandle(
 	if (mode == PipelineBuildMode::Optimized || precompile) {
 		result = BuildPipeline(device, driver_cache, *inputs, {},
 		                       precompile ? "precompile" : "optimized", pipeline.pipeline);
-		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || pipeline.pipeline == nullptr);
+		RequireBuiltPipeline<Inputs>(result, pipeline, precompile ? "precompile" : "optimized");
 		if (history != nullptr) {
 			history->Built(fingerprint);
 		}
@@ -495,7 +507,7 @@ static PipelineCompileQueue::Job CreatePipelineHandle(
 		result = BuildPipeline(device, nullptr, *inputs,
 		                       vk::PipelineCreateFlagBits::eDisableOptimization, "unoptimized",
 		                       pipeline.pipeline);
-		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || pipeline.pipeline == nullptr);
+		RequireBuiltPipeline<Inputs>(result, pipeline, "unoptimized");
 	}
 	return [device, driver_cache, inputs = std::move(inputs), history = std::move(history),
 	        fingerprint]() -> uint64_t {
