@@ -244,6 +244,15 @@ void RecordBdaFault(EmitterState& state, uint32_t page) {
 uint32_t ConstructU32Composite(EmitterState& state, uint32_t components,
                                const std::array<uint32_t, 4>& values);
 
+// A coherent (GLC) DWORD load that reads memory each time it runs, also inside a poll loop.
+uint32_t EmitCoherentAtomicLoadU32(EmitterState& state, uint32_t pointer) {
+	const auto value = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer,
+	                          ConstantU32(state, spv::ScopeDevice),
+	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+	return value;
+}
+
 uint32_t LoadBdaDwordAt(EmitterState& state, uint32_t bda, bool coherent) {
 	auto pointer = state.builder.AllocateId();
 	if (coherent) {
@@ -263,6 +272,9 @@ uint32_t LoadBdaDwordAt(EmitterState& state, uint32_t bda, bool coherent) {
 	} else {
 		state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
 		                          bda);
+	}
+	if (coherent && state.profile.atomic_coherent_loads) {
+		return EmitCoherentAtomicLoadU32(state, pointer);
 	}
 	const auto         value     = state.builder.AllocateId();
 	constexpr uint32_t alignment = sizeof(uint32_t);
@@ -635,8 +647,12 @@ uint32_t LoadSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const 
 
 uint32_t LoadWordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& resource,
                           uint32_t index) {
-	const auto value   = ctx.state.builder.AllocateId();
 	const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
+	if ((resource.memory_access & spv::MemoryAccessVolatileMask) != 0 &&
+	    ctx.state.profile.atomic_coherent_loads) {
+		return EmitCoherentAtomicLoadU32(ctx.state, pointer);
+	}
+	const auto value = ctx.state.builder.AllocateId();
 	ctx.state.builder.AddFunction(spv::OpLoad, TypeU32(ctx.state), value, pointer,
 	                              resource.memory_access);
 	return value;
