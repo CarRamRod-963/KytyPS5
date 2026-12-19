@@ -354,7 +354,13 @@ InPlaceReadbacks GetInPlaceReadbacks() {
 }
 
 bool ShaderSimplificationDisabled() {
-	return g_config->no_shader_simplification;
+	return g_config->no_shader_simplification ||
+	       g_config->shader_simplification == ShaderSimplification::Off;
+}
+
+ShaderSimplification GetShaderSimplification() {
+	return ShaderSimplificationDisabled() ? ShaderSimplification::Off
+	                                      : g_config->shader_simplification;
 }
 
 bool SubgroupScopeFencesEnabled() {
