@@ -12,11 +12,15 @@ namespace {
 using Libs::Graphics::DecideMaximalReconvergence;
 using Libs::Graphics::DriverIdAmdOpenSource;
 using Libs::Graphics::DriverIdAmdProprietary;
+using Libs::Graphics::GraphicsSubgroupPlan;
 using Libs::Graphics::MaximalReconvergenceRequest;
+using Libs::Graphics::PlanGraphicsSubgroups;
 using Libs::Graphics::PlanSubgroups;
 using Libs::Graphics::RequiredComputeSubgroupSize;
+using Libs::Graphics::RequiredGraphicsSubgroupSize;
 using Libs::Graphics::SubgroupDevice;
 using Libs::Graphics::SubgroupPlan;
+using Libs::Graphics::SubgroupStageMesh;
 
 void Check(bool value, const char *text) {
   if (!value) {
@@ -134,6 +138,85 @@ void TestNarrowDevice() {
         "an 8-32 lane device requires a subgroup size");
 }
 
+// The size a mesh pipeline of a wave_size shader requires, translated for the
+// plan's mesh host subgroup.
+uint32_t RequiredMesh(const SubgroupDevice &device,
+                      const GraphicsSubgroupPlan &plan, uint32_t wave_size) {
+  return RequiredGraphicsSubgroupSize(plan, device, SubgroupStageMesh,
+                                      wave_size, plan.mesh_host_subgroup_size);
+}
+
+// RX 9070 XT: requiredSubgroupSizeStages PS CS TS MS (0xf0). Mesh shaders are
+// translated for 64-lane subgroups and require them; the option leaves the
+// width to the driver; emulation translates them for 32 lanes and requires
+// those.
+void TestGraphicsNativeWave64Device() {
+  const SubgroupDevice amd{.default_size = 64, .min_size = 32, .max_size = 64};
+  const auto required = PlanGraphicsSubgroups(amd, 0xf0, true, false);
+  Check(required.mesh_host_subgroup_size == 64,
+        "mesh shaders are not translated for the 64-lane default");
+  Check(required.required_stages == SubgroupStageMesh,
+        "a 32-64 device does not require the mesh width");
+  Check(!required.mesh_emulated && !required.mesh_emulation_unavailable,
+        "native mesh reports an emulation");
+  Check(RequiredMesh(amd, required, 64) == 64,
+        "a wave64 mesh shader does not require 64 lanes");
+  Check(RequiredMesh(amd, required, 32) == 32,
+        "a wave32 mesh shader does not require 32 lanes");
+  Check(RequiredGraphicsSubgroupSize(required, amd, 0x10, 64, 64) == 0,
+        "a pixel stage requires a width it was not translated for");
+
+  const auto free = PlanGraphicsSubgroups(amd, 0xf0, false, false);
+  Check(free.mesh_host_subgroup_size == 64 && free.required_stages == 0,
+        "--no-required-lane-widths still requires the mesh width");
+  Check(RequiredMesh(amd, free, 64) == 0,
+        "a free mesh pipeline requires a size");
+
+  for (const bool require : {true, false}) {
+    const auto emulated = PlanGraphicsSubgroups(amd, 0xf0, require, true);
+    Check(emulated.mesh_emulated && emulated.mesh_host_subgroup_size == 32,
+          "emulation does not translate mesh shaders for 32 lanes");
+    // Two guest lanes per invocation need 32-lane subgroups whatever the
+    // option says.
+    Check(RequiredMesh(amd, emulated, 64) == 32,
+          "an emulated wave64 mesh shader does not require 32 lanes");
+  }
+
+  // Size control without mesh: nothing can be required.
+  const auto compute_only = PlanGraphicsSubgroups(amd, 0x20, true, true);
+  Check(compute_only.required_stages == 0 &&
+            compute_only.mesh_host_subgroup_size == 64 &&
+            compute_only.mesh_emulation_unavailable,
+        "a device that cannot require mesh widths");
+  Check(PlanGraphicsSubgroups(amd, 0, true, false).required_stages == 0,
+        "no size control, but a mesh width is required");
+}
+
+// NVIDIA: one 32-lane width. Pipelines stay as they are whatever the options
+// say.
+void TestGraphicsWave32Device() {
+  const SubgroupDevice nvidia{
+      .default_size = 32, .min_size = 32, .max_size = 32};
+  for (const bool require : {false, true}) {
+    for (const bool emulate : {false, true}) {
+      const auto plan = PlanGraphicsSubgroups(nvidia, 0xff, require, emulate);
+      Check(plan.mesh_host_subgroup_size == 32 && plan.required_stages == 0 &&
+                !plan.mesh_emulated && !plan.mesh_emulation_unavailable,
+            "a 32-lane device changes its mesh pipelines");
+      Check(RequiredMesh(nvidia, plan, 64) == 0,
+            "a 32-lane device requires a mesh width");
+    }
+  }
+  // An 8-32 lane device translates mesh shaders for its default and requires
+  // it where mesh widths can be required.
+  const SubgroupDevice intel{.default_size = 32, .min_size = 8, .max_size = 32};
+  const auto plan = PlanGraphicsSubgroups(intel, 0xff, true, true);
+  Check(plan.mesh_host_subgroup_size == 32 && !plan.mesh_emulated,
+        "an 8-32 lane device emulates wave64 mesh shaders");
+  Check(RequiredMesh(intel, plan, 64) == 32,
+        "an 8-32 lane device does not require its mesh width");
+}
+
 // VkDriverId values of drivers that keep the request in Auto.
 constexpr uint32_t DriverIdMesaRadv = 3;
 constexpr uint32_t DriverIdNvidiaProprietary = 4;
@@ -237,6 +320,46 @@ void TestLaneJudgement() {
             "Pipeline lanes: CS 0000000000abcdef wave64 translated for 32 "
             "lanes, driver runs 32 (32 required, unoptimized)",
         "compute lane line");
+  // AMD reports 0 for graphics executables: no width, not a difference.
+  mesh.host_lanes = 0;
+  Check(Diagnostics::Judge(mesh) == Diagnostics::LaneMatch::NoWidth,
+        "a mesh stage without a reported width differs");
+  Check(Diagnostics::FormatLanes(mesh, "optimized") ==
+            "Pipeline lanes: MS 0000000000001234 wave64 translated for 64 "
+            "lanes, driver gives no width (no size required, optimized)",
+        "no width line");
+  // ... and 1, 128 or 256 for some compute executables of a 32-64 device.
+  compute.device_min = 32;
+  compute.device_max = 64;
+  for (const uint32_t odd : {1u, 128u, 256u, 48u}) {
+    compute.host_lanes = odd;
+    Check(Diagnostics::Judge(compute) == Diagnostics::LaneMatch::NoWidth,
+          "a reported value outside the device's widths is judged");
+  }
+  compute.host_lanes = 1;
+  Check(Contains(Diagnostics::FormatLanes(compute, "optimized"),
+                 "driver reports 1, not a lane width (32 required"),
+        "odd width line");
+  // A required size binds the driver; another reported width is a report
+  // quirk, not a difference.
+  compute.host_lanes = 64;
+  Check(Diagnostics::Judge(compute) == Diagnostics::LaneMatch::ReportDiffers,
+        "a required size reported otherwise is called a difference");
+  const auto quirk = Diagnostics::FormatLanes(compute, "optimized");
+  Check(!Contains(quirk, "DIFFERS") &&
+            Contains(quirk, "driver runs 64 (32 required, optimized) (report "
+                            "differs from the size required)"),
+        "report quirk line");
+  // Without device limits a power of two from 4 to 128 is a width.
+  Diagnostics::StageLanes unknown{.stage = Diagnostics::StageMesh,
+                                  .guest_wave = 64,
+                                  .translated_for = 64,
+                                  .host_lanes = 128};
+  Check(Diagnostics::Judge(unknown) == Diagnostics::LaneMatch::Differs,
+        "a 128-lane report of an unknown device");
+  unknown.host_lanes = 3;
+  Check(Diagnostics::Judge(unknown) == Diagnostics::LaneMatch::NoWidth,
+        "a non power of two is a width");
   Check(Contains(Diagnostics::FormatLanes(pixel, "optimized"),
                  "translated for any lane width, driver runs 32"),
         "pixel lane line");
@@ -269,8 +392,23 @@ void TestLaneReport() {
   Check(counts.wave32[4][0] == 1, "pixel counts");
   const auto text = Diagnostics::FormatLaneCounts(counts);
   Check(text == ", pipeline lanes: wave64 MS 1 at 32 lanes, 1 at 64; wave32 "
-                "PS 1 at 32 lanes, 0 at 64; 1 differ from their translation",
+                "PS 1 at 32 lanes, 0 at 64; no size required; 1 differ from "
+                "their translation",
         "count text");
+  // A required mesh case the driver gives no width.
+  mesh.shader_hash = 3;
+  mesh.host_lanes = 0;
+  mesh.required = 64;
+  Check(report.Record(mesh, "optimized").has_value(), "no width case logged");
+  counts = report.Snapshot();
+  Check(counts.wave64[7][3] == 1 && counts.required[7] == 1 &&
+            counts.differs == 1,
+        "no width counts");
+  Check(Diagnostics::FormatLaneCounts(counts) ==
+            ", pipeline lanes: wave64 MS 1 at 32 lanes, 1 at 64, 1 with no "
+            "width; wave32 PS 1 at 32 lanes, 0 at 64; required for MS 1; 1 "
+            "differ from their translation",
+        "no width count text");
   Check(Diagnostics::FormatLaneCounts({}).empty(), "no counts, no text");
 
   Diagnostics::LaneReport capped;
@@ -379,6 +517,8 @@ int main() {
   TestWave32Device();
   TestUncontrolledWave64Device();
   TestNarrowDevice();
+  TestGraphicsNativeWave64Device();
+  TestGraphicsWave32Device();
   TestMaximalReconvergence();
   TestRequiredSizeStages();
   TestLaneJudgement();

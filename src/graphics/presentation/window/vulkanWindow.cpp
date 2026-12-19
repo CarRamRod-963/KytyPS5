@@ -639,6 +639,17 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.compute_subgroup_size_control_enabled = subgroup_plan.compute_size_control;
 	graphics.compute_wave64_emulated =
 	    graphics.SupportsComputeWave64() && subgroup_plan.compute_host_subgroup_size == 32u;
+	const auto size_stages =
+	    supported13.subgroupSizeControl == VK_TRUE
+	        ? static_cast<uint32_t>(static_cast<vk::ShaderStageFlags::MaskType>(subgroup_stages))
+	        : 0u;
+	const auto graphics_plan = PlanGraphicsSubgroups(
+	    {.default_size = graphics.subgroup_size,
+	     .min_size     = graphics.min_subgroup_size,
+	     .max_size     = graphics.max_subgroup_size},
+	    size_stages, Config::RequiredLaneWidthsEnabled(), Config::EmulateWave64Enabled());
+	graphics.mesh_host_subgroup_size           = graphics_plan.mesh_host_subgroup_size;
+	graphics.graphics_required_subgroup_stages = graphics_plan.required_stages;
 
 	LOGF("Vulkan subgroup: default=%u min=%u max=%u stages=0x%08x size_control=%s wave64=%s%s\n",
 	     graphics.subgroup_size, graphics.min_subgroup_size, graphics.max_subgroup_size,
@@ -648,16 +659,24 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.compute_wave64_emulated ? " (compute emulated on 32 lanes)" : "");
 	// Which stages a pipeline could require a lane width for, and which the emulator requires one
 	// for: a mesh or pixel stage the driver may run at another width shows up here.
-	LOGF("Vulkan subgroup size control: %s; mesh stages translated for %u lanes\n",
+	LOGF("Vulkan subgroup size control: %s; mesh stages translated for %u lanes%s\n",
 	     DeviceDiagnostics::RequiredSizeStages(
 	         static_cast<vk::ShaderStageFlags::MaskType>(subgroup_stages),
 	         supported13.subgroupSizeControl == VK_TRUE,
-	         graphics.compute_subgroup_size_control_enabled ? DeviceDiagnostics::StageCompute : 0u)
+	         (graphics.compute_subgroup_size_control_enabled ? DeviceDiagnostics::StageCompute
+	                                                         : 0u) |
+	             graphics.graphics_required_subgroup_stages)
 	         .c_str(),
-	     graphics.subgroup_size);
+	     graphics.mesh_host_subgroup_size,
+	     Config::RequiredLaneWidthsEnabled() ? "" : " (--no-required-lane-widths)");
 	if (subgroup_plan.emulation_unavailable) {
 		LOGF("warning: --emulate-wave64 needs 32-lane compute subgroups this device cannot "
 		     "require; wave64 compute shaders run 64 lanes wide\n");
+	}
+	if (graphics_plan.mesh_emulation_unavailable) {
+		LOGF("warning: --emulate-wave64 needs 32-lane mesh subgroups this device cannot require; "
+		     "wave64 mesh shaders run %u lanes wide\n",
+		     graphics.mesh_host_subgroup_size);
 	}
 	graphics.provoking_vertex_last_enabled    = provoking_vertex.provokingVertexLast;
 	graphics.attachment_feedback_loop_enabled = feedback_layout.attachmentFeedbackLoopLayout &&
@@ -757,7 +776,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 
 	auto features13                = WindowContext::RequiredVulkan13Features();
 	features13.robustImageAccess   = supported13.robustImageAccess;
-	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;
+	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled ||
+	                                 graphics.graphics_required_subgroup_stages != 0u;
 	if (fsr) {
 		device_features.shaderInt16            = supported2.features.shaderInt16;
 		features12.shaderFloat16               = supported12.shaderFloat16;

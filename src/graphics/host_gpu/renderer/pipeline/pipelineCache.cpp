@@ -531,7 +531,7 @@ struct PipelineCache::ProgramCache {
 		vertex = record.vertex;
 		// The fields GetGraphicsPrograms derives from the device.
 		if (record.stage == ShaderType::Mesh) {
-			vertex.mesh.host_subgroup_size = graphics.subgroup_size;
+			vertex.mesh.host_subgroup_size = graphics.MeshHostSubgroupSize();
 		}
 		if (vertex.clip_space.enabled) {
 			const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
@@ -1581,7 +1581,7 @@ bool PipelineCache::TranslateRecordedStage(GraphicContext&            graphics,
 		out.vertex = record.vertex;
 		// The fields GetGraphicsPrograms derives from the device.
 		if (out.vertex.mesh.threads_num[0] != 0) {
-			out.vertex.mesh.host_subgroup_size = graphics.subgroup_size;
+			out.vertex.mesh.host_subgroup_size = graphics.MeshHostSubgroupSize();
 		}
 		if (out.vertex.clip_space.enabled) {
 			const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
@@ -3149,7 +3149,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
 		mesh.output_primitive_id = object_primitive_id;
-		mesh.host_subgroup_size = m_graphics.subgroup_size;
+		mesh.host_subgroup_size  = m_graphics.MeshHostSubgroupSize();
 		const auto& limits      = m_graphics.mesh_shader_properties;
 		const auto  logical_threads =
 		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];

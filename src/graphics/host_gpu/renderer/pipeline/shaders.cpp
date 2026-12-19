@@ -292,6 +292,8 @@ struct GraphicsPipelineInputs {
 	// Indirect mesh draw: reads the records and launches the groups (gpu_mesh_indirect.task).
 	vk::ShaderModule                                  task_shader_module = nullptr;
 	vk::PipelineShaderStageCreateInfo                 shader_stages[4] {};
+	// The subgroup size a stage requires (GraphicsSubgroupPlan), chained into its stage info.
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo stage_subgroup_sizes[4] {};
 	vk::VertexInputAttributeDescription               input_attr[ShaderVertexInputInfo::RES_MAX] {};
 	vk::VertexInputBindingDescription                 input_desc[ShaderVertexInputInfo::RES_MAX] {};
 	vk::PipelineVertexInputStateCreateInfo            vertex_input_info {};
@@ -564,6 +566,13 @@ static uint64_t GraphicsFingerprint(const GraphicsPipelineInputs&   inputs,
 	for (uint32_t i = 0; i < inputs.vertex_input_info.vertexAttributeDescriptionCount; i++) {
 		words.push_back(static_cast<uint32_t>(inputs.input_attr[i].format));
 	}
+	// Required subgroup sizes are part of the create info; pipelines without one keep their
+	// fingerprint.
+	for (uint32_t i = 0; i < std::size(inputs.stage_subgroup_sizes); i++) {
+		if (const auto size = inputs.stage_subgroup_sizes[i].requiredSubgroupSize; size != 0u) {
+			words.push_back((uint64_t {i} << 32u) | size);
+		}
+	}
 	return XXH3_64bits(words.data(), words.size() * sizeof(uint64_t));
 }
 
@@ -661,16 +670,34 @@ PipelineCompileQueue::Job CreatePipelineInternal(
 
 	auto&    shader_stages      = inputs->shader_stages;
 	uint32_t shader_stage_count = 0;
+	// A mesh stage runs each guest wave in min(wave, host subgroup) invocations of one host
+	// subgroup and requires that size where the device could pick another; the other stages
+	// assume no width.
+	std::array<uint32_t, 3> required_sizes {};
 	for (uint32_t i = 0; i < vertex_info.size(); i++) {
-		shader_stages[shader_stage_count++] = {.stage =
-		                                           NativeShaderStage(vertex_info[i].logical_stage),
-		                                       .module = vertex_info[i].stage.handle->module,
-		                                       .pName  = "main"};
+		const auto& stage   = vertex_info[i];
+		const auto  native  = NativeShaderStage(stage.logical_stage);
+		const bool  is_mesh = stage.logical_stage == ShaderType::Mesh;
+		required_sizes[i] =
+		    is_mesh ? RequiredGraphicsSubgroupSize(
+		                  {.required_stages = graphics.graphics_required_subgroup_stages},
+		                  {.min_size = graphics.min_subgroup_size,
+		                   .max_size = graphics.max_subgroup_size},
+		                  static_cast<uint32_t>(native), stage.stage.program->wave_size,
+		                  stage.mesh.host_subgroup_size)
+		            : 0u;
+		const void* next = nullptr;
+		if (required_sizes[i] != 0u) {
+			inputs->stage_subgroup_sizes[shader_stage_count].requiredSubgroupSize =
+			    required_sizes[i];
+			next = &inputs->stage_subgroup_sizes[shader_stage_count];
+		}
+		shader_stages[shader_stage_count++] = {
+		    .pNext = next, .stage = native, .module = stage.stage.handle->module, .pName = "main"};
 	}
 	if (graphics.pipeline_executable_info_enabled) {
-		// A mesh stage runs each guest wave in min(wave, host subgroup) invocations of one host
-		// subgroup; the other stages assume no width.
-		for (const auto& stage: vertex_info) {
+		for (uint32_t i = 0; i < vertex_info.size(); i++) {
+			const auto& stage   = vertex_info[i];
 			const auto& program = *stage.stage.program;
 			const bool  is_mesh = stage.logical_stage == ShaderType::Mesh;
 			inputs->lanes.push_back(
@@ -678,13 +705,18 @@ PipelineCompileQueue::Job CreatePipelineInternal(
 			     .shader_hash = program.shader_hash,
 			     .guest_wave  = program.wave_size,
 			     .translated_for =
-			         is_mesh ? std::min(stage.mesh.host_subgroup_size, program.wave_size) : 0u});
+			         is_mesh ? std::min(stage.mesh.host_subgroup_size, program.wave_size) : 0u,
+			     .required   = required_sizes[i],
+			     .device_min = graphics.min_subgroup_size,
+			     .device_max = graphics.max_subgroup_size});
 		}
 		if (ps_active) {
 			const auto& program = *ps_input_info->stage.program;
 			inputs->lanes.push_back({.stage       = DeviceDiagnostics::StageFragment,
 			                         .shader_hash = program.shader_hash,
-			                         .guest_wave  = program.wave_size});
+			                         .guest_wave  = program.wave_size,
+			                         .device_min  = graphics.min_subgroup_size,
+			                         .device_max  = graphics.max_subgroup_size});
 		}
 	}
 	if (inputs->task_shader_module) {
@@ -967,8 +999,13 @@ PipelineCompileQueue::Job CreatePipelineInternal(
 	if (mode != PipelineBuildMode::Precompile && mode != PipelineBuildMode::RebuildStale &&
 	    mode != PipelineBuildMode::Unoptimized) {
 		std::array<char, 160> stages {};
-		for (const auto& stage: vertex_info) {
-			AppendTraceStage(stages.data(), stages.size(), stage.stage);
+		for (uint32_t i = 0; i < vertex_info.size(); i++) {
+			AppendTraceStage(stages.data(), stages.size(), vertex_info[i].stage);
+			if (required_sizes[i] != 0u) {
+				const size_t used = std::strlen(stages.data());
+				std::snprintf(stages.data() + used, stages.size() - used, ":subgroup=%u",
+				              required_sizes[i]);
+			}
 		}
 		if (ps_active) {
 			AppendTraceStage(stages.data(), stages.size(), ps_input_info->stage);
@@ -1023,7 +1060,9 @@ CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeli
 		     .shader_hash    = program.shader_hash,
 		     .guest_wave     = program.wave_size,
 		     .translated_for = std::min(program.wave_size, input_info.host_subgroup_size),
-		     .required       = required_size});
+		     .required       = required_size,
+		     .device_min     = graphics.min_subgroup_size,
+		     .device_max     = graphics.max_subgroup_size});
 	}
 
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;

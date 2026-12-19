@@ -78,6 +78,11 @@ struct GraphicContext {
 	uint32_t                           subgroup_size                         = 0;
 	uint32_t                           min_subgroup_size                     = 0;
 	uint32_t                           max_subgroup_size                     = 0;
+	// The host subgroup size mesh shaders are translated for (ShaderMeshInputInfo; 0 = the
+	// device's subgroup size) and the graphics stages whose pipelines require the size they were
+	// translated for (GraphicsSubgroupPlan).
+	uint32_t                           mesh_host_subgroup_size               = 0;
+	uint32_t                           graphics_required_subgroup_stages     = 0;
 	uint32_t                           max_push_descriptors                  = 0;
 	uint32_t                           device_clock_period_ps                = 0;
 	vk::DescriptorSetLayout            image_heap_layout                     = nullptr;
@@ -136,6 +141,11 @@ struct GraphicContext {
 
 	[[nodiscard]] bool SupportsComputeWave64() const noexcept {
 		return subgroup_size == 64u || compute_subgroup_size_control_enabled;
+	}
+
+	// The host subgroup size mesh shaders are translated for (ShaderMeshInputInfo).
+	[[nodiscard]] uint32_t MeshHostSubgroupSize() const noexcept {
+		return mesh_host_subgroup_size != 0u ? mesh_host_subgroup_size : subgroup_size;
 	}
 
 	// The host subgroup size compute shaders are translated for (ShaderComputeInputInfo).

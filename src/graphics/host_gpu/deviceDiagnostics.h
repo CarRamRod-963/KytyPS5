@@ -92,18 +92,48 @@ struct StageLanes {
 	uint32_t translated_for = 0;
 	uint32_t host_lanes     = 0; // The executable's subgroupSize.
 	uint32_t required       = 0; // The required subgroup size requested, 0 = none.
+	// The device's subgroup size range (VkPhysicalDeviceSubgroupSizeControlProperties), 0 =
+	// unknown.
+	uint32_t device_min = 0;
+	uint32_t device_max = 0;
 
 	bool operator==(const StageLanes& other) const = default;
 };
 
-enum class LaneMatch : uint8_t { Matches, Differs, NotAssumed };
+// Whether a reported subgroupSize is a lane width the device runs: within its range when known,
+// else a power of two from 4 to 128. Drivers report 0 for executables they give no width (AMD
+// for every graphics stage) and other values (1, 128, 256) for some compute executables.
+[[nodiscard]] constexpr bool IsLaneWidth(const StageLanes& lanes) noexcept {
+	const uint32_t width = lanes.host_lanes;
+	if (width == 0u || (width & (width - 1u)) != 0u) {
+		return false;
+	}
+	if (lanes.device_min != 0u && lanes.device_max != 0u) {
+		return width >= lanes.device_min && width <= lanes.device_max;
+	}
+	return width >= 4u && width <= 128u;
+}
+
+enum class LaneMatch : uint8_t {
+	Matches,
+	Differs,      // No size required and the driver runs another width.
+	NotAssumed,   // The translation assumes no width.
+	NoWidth,      // The driver reports no usable width.
+	ReportDiffers // A size was required (which the driver must honour) but it reports another.
+};
 
 // Whether the driver runs the stage at the lane width its translation assumed.
 [[nodiscard]] constexpr LaneMatch Judge(const StageLanes& lanes) noexcept {
 	if (lanes.translated_for == 0u) {
 		return LaneMatch::NotAssumed;
 	}
-	return lanes.host_lanes == lanes.translated_for ? LaneMatch::Matches : LaneMatch::Differs;
+	if (!IsLaneWidth(lanes)) {
+		return LaneMatch::NoWidth;
+	}
+	if (lanes.host_lanes == lanes.translated_for) {
+		return LaneMatch::Matches;
+	}
+	return lanes.required != 0u ? LaneMatch::ReportDiffers : LaneMatch::Differs;
 }
 
 [[nodiscard]] inline uint64_t Mix(uint64_t hash, uint64_t value) noexcept {
@@ -120,9 +150,10 @@ enum class LaneMatch : uint8_t { Matches, Differs, NotAssumed };
 }
 
 // The line of a new case: "Pipeline lanes: MS 1234567890abcdef wave64 translated for 64 lanes,
-// driver runs 32 (no size required, optimized) DIFFERS".
+// driver runs 32 (no size required, optimized) DIFFERS", "... driver gives no width (64
+// required, optimized)", "... driver reports 1, not a lane width (...)".
 [[nodiscard]] inline std::string FormatLanes(const StageLanes& lanes, const char* build) {
-	char text[256];
+	char text[320];
 	char assumed[48];
 	if (lanes.translated_for == 0u) {
 		std::snprintf(assumed, sizeof(assumed), "any lane width");
@@ -135,13 +166,24 @@ enum class LaneMatch : uint8_t { Matches, Differs, NotAssumed };
 	} else {
 		std::snprintf(required, sizeof(required), "%u required", lanes.required);
 	}
+	char driver[48];
+	if (lanes.host_lanes == 0u) {
+		std::snprintf(driver, sizeof(driver), "driver gives no width");
+	} else if (!IsLaneWidth(lanes)) {
+		std::snprintf(driver, sizeof(driver), "driver reports %u, not a lane width",
+		              lanes.host_lanes);
+	} else {
+		std::snprintf(driver, sizeof(driver), "driver runs %u", lanes.host_lanes);
+	}
 	const auto  match  = Judge(lanes);
-	const char* suffix = match == LaneMatch::Differs ? " DIFFERS" : "";
+	const char* suffix = match == LaneMatch::Differs ? " DIFFERS"
+	                     : match == LaneMatch::ReportDiffers
+	                         ? " (report differs from the size required)"
+	                         : "";
 	std::snprintf(text, sizeof(text),
-	              "Pipeline lanes: %s %016" PRIx64
-	              " wave%u translated for %s, driver runs %u (%s, %s)%s",
-	              StageShortName(lanes.stage), lanes.shader_hash, lanes.guest_wave, assumed,
-	              lanes.host_lanes, required, build, suffix);
+	              "Pipeline lanes: %s %016" PRIx64 " wave%u translated for %s, %s (%s, %s)%s",
+	              StageShortName(lanes.stage), lanes.shader_hash, lanes.guest_wave, assumed, driver,
+	              required, build, suffix);
 	return text;
 }
 
@@ -152,9 +194,11 @@ public:
 	static constexpr uint32_t LineLimit = 128;
 
 	struct Counts {
-		// Per stage (index of StageNames) and lane width: [0] 32, [1] 64, [2] other.
-		std::array<std::array<uint32_t, 3>, 8> wave64 {};
-		std::array<std::array<uint32_t, 3>, 8> wave32 {};
+		// Per stage (index of StageNames) and lane width: [0] 32, [1] 64, [2] other, [3] no width.
+		std::array<std::array<uint32_t, 4>, 8> wave64 {};
+		std::array<std::array<uint32_t, 4>, 8> wave32 {};
+		// Per stage: cases built with a required subgroup size.
+		std::array<uint32_t, 8>                required {};
 		uint32_t                               differs  = 0;
 		uint32_t                               distinct = 0;
 	};
@@ -170,8 +214,14 @@ public:
 		for (size_t i = 0; i < StageNames.size(); i++) {
 			if (StageNames[i].bit == lanes.stage) {
 				auto&      row = lanes.guest_wave == 64u ? m_counts.wave64[i] : m_counts.wave32[i];
-				const auto column = lanes.host_lanes == 32u ? 0 : lanes.host_lanes == 64u ? 1 : 2;
+				const auto column = !IsLaneWidth(lanes)       ? 3
+				                    : lanes.host_lanes == 32u ? 0
+				                    : lanes.host_lanes == 64u ? 1
+				                                              : 2;
 				row[column]++;
+				if (lanes.required != 0u) {
+					m_counts.required[i]++;
+				}
 			}
 		}
 		if (Judge(lanes) == LaneMatch::Differs) {
@@ -204,20 +254,20 @@ private:
 	std::atomic<uint32_t>        m_distinct {0};
 };
 
-// ", pipeline lanes: wave64 MS 3 at 32 lanes, 12 at 64; CS 0 at 32 lanes, 140 at 64; wave32 PS 4
-// at 32 lanes, 0 at 64; 3 differ from their translation" for the GPU timing line; empty without
-// cases.
+// ", pipeline lanes: wave64 MS 3 at 32 lanes, 12 at 64, 2 with no width; CS 0 at 32 lanes, 140
+// at 64; wave32 PS 4 at 32 lanes, 0 at 64; required for MS 12, CS 140; 3 differ from their
+// translation" for the GPU timing line; empty without cases.
 [[nodiscard]] inline std::string FormatLaneCounts(const LaneReport::Counts& counts) {
 	if (counts.distinct == 0u) {
 		return {};
 	}
 	std::string text = ", pipeline lanes:";
 	bool        any  = false;
-	const auto  rows = [&](const char* wave, const std::array<std::array<uint32_t, 3>, 8>& table) {
+	const auto  rows = [&](const char* wave, const std::array<std::array<uint32_t, 4>, 8>& table) {
 		bool first = true;
 		for (size_t i = 0; i < table.size(); i++) {
 			const auto& row = table[i];
-			if (row[0] + row[1] + row[2] == 0u) {
+			if (row[0] + row[1] + row[2] + row[3] == 0u) {
 				continue;
 			}
 			text += any ? "; " : " ";
@@ -232,12 +282,23 @@ private:
 			if (row[2] != 0u) {
 				text += ", " + std::to_string(row[2]) + " at other widths";
 			}
+			if (row[3] != 0u) {
+				text += ", " + std::to_string(row[3]) + " with no width";
+			}
 			first = false;
 			any   = true;
 		}
 	};
 	rows("wave64", counts.wave64);
 	rows("wave32", counts.wave32);
+	std::string required;
+	for (size_t i = 0; i < counts.required.size(); i++) {
+		if (counts.required[i] != 0u) {
+			required += required.empty() ? "; required for " : ", ";
+			required += std::string(StageNames[i].name) + " " + std::to_string(counts.required[i]);
+		}
+	}
+	text += required.empty() ? "; no size required" : required;
 	text += "; " + std::to_string(counts.differs) + " differ from their translation";
 	return text;
 }

@@ -134,9 +134,9 @@ static void PrintUsage() {
 	    "                                       Default: counted (--occlusion-queries).\n");
 	::printf("  --relaxed-shader-float               Native GPU float ops in shaders; faster, can be inaccurate.\n");
 	::printf(
-	    "  --emulate-wave64                     Run wave64 compute shaders 32 lanes wide, two\n"
-	    "                                       guest lanes per invocation, also on GPUs with\n"
-	    "                                       64-lane subgroups. Default: off.\n");
+	    "  --emulate-wave64                     Run wave64 compute and mesh shaders 32 lanes\n"
+	    "                                       wide, two guest lanes per invocation, also on\n"
+	    "                                       GPUs with 64-lane subgroups. Default: off.\n");
 	::printf(
 	    "  --maximal-reconvergence <value>      Auto, On, or Off: request maximal reconvergence\n"
 	    "                                       in shaders where the GPU supports it. Auto asks\n"
@@ -154,6 +154,12 @@ static void PrintUsage() {
 	         "                                       driver simplification pass. Default: off.\n");
 	::printf("  --log-pipeline-executables           Log the lane width the GPU driver runs each\n"
 	         "                                       shader stage with. Default: off.\n");
+	::printf(
+	    "  --no-required-lane-widths            Let the GPU driver pick the lane width of mesh\n"
+	    "                                       shaders, which are translated for one width.\n"
+	    "                                       Default: the translated width is required\n"
+	    "                                       where the GPU could pick another\n"
+	    "                                       (--required-lane-widths).\n");
 	::printf("  --native-rt                         Use native RT on the GPU.\n");
 	::printf("  --lod-stats                          Report bound textures in mip statistics.\n");
 	::printf("  --shader-log-direction <value>       Silent, Console, or File.\n");
@@ -377,6 +383,8 @@ static constexpr Flag FLAGS[] = {
     {"--emulate-wave64", &ConfigOptions::emulate_wave64},
     {"--no-shader-simplification", &ConfigOptions::no_shader_simplification},
     {"--log-pipeline-executables", &ConfigOptions::log_pipeline_executables},
+    {"--required-lane-widths", &ConfigOptions::required_lane_widths},
+    {"--no-required-lane-widths", &ConfigOptions::required_lane_widths, false},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},

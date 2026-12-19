@@ -59,6 +59,66 @@ constexpr uint32_t RequiredComputeSubgroupSize(const SubgroupPlan&   plan,
 	return size >= device.min_size && size <= device.max_size ? size : 0u;
 }
 
+// Shader stage bits with the values of VkShaderStageFlagBits.
+inline constexpr uint32_t SubgroupStageMesh = 0x80;
+
+// How guest waves of graphics stages map onto host subgroups. Of the graphics stages only mesh
+// shaders are translated for a fixed host subgroup (a guest wave runs in min(wave, host)
+// invocations of one subgroup, like compute); vertex, hull, domain, geometry and pixel shaders
+// treat the host subgroup they land in as their wave.
+struct GraphicsSubgroupPlan {
+	// The host subgroup size mesh shaders are translated for.
+	uint32_t mesh_host_subgroup_size = 32;
+	// Stages whose pipelines require the subgroup size they were translated for
+	// (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo).
+	uint32_t required_stages = 0;
+	// Wave64 mesh shaders run 32 lanes wide (--emulate-wave64).
+	bool mesh_emulated = false;
+	// --emulate-wave64 was asked for but the device cannot require 32-lane mesh subgroups.
+	bool mesh_emulation_unavailable = false;
+};
+
+// size_stages: the stages a pipeline can require a subgroup size for (requiredSubgroupSizeStages,
+// 0 without subgroupSizeControl). require_sizes: require the translated size where the device
+// would otherwise pick one of several widths (--no-required-lane-widths turns it off).
+// emulate_wave64 translates wave64 mesh shaders for 32-lane subgroups, which then must be
+// required. A device with one subgroup size (min == max) needs no requirement, so its pipelines
+// stay as they are.
+constexpr GraphicsSubgroupPlan PlanGraphicsSubgroups(const SubgroupDevice& device,
+                                                     uint32_t size_stages, bool require_sizes,
+                                                     bool emulate_wave64) {
+	GraphicsSubgroupPlan plan;
+	plan.mesh_host_subgroup_size = device.default_size != 0u ? device.default_size : 32u;
+	const bool choice            = device.min_size < device.max_size;
+	const bool mesh_control      = choice && (size_stages & SubgroupStageMesh) != 0u;
+	if (emulate_wave64 && plan.mesh_host_subgroup_size > 32u) {
+		if (mesh_control && device.min_size <= 32u && device.max_size >= 32u) {
+			plan.mesh_host_subgroup_size = 32;
+			plan.mesh_emulated           = true;
+			plan.required_stages |= SubgroupStageMesh;
+			return plan;
+		}
+		plan.mesh_emulation_unavailable = true;
+	}
+	if (require_sizes && mesh_control && plan.mesh_host_subgroup_size >= device.min_size &&
+	    plan.mesh_host_subgroup_size <= device.max_size) {
+		plan.required_stages |= SubgroupStageMesh;
+	}
+	return plan;
+}
+
+// The subgroup size a graphics pipeline requires for a stage (stage bit) of wave_size lanes
+// translated for host_subgroup_size, or 0 for none (the driver's choice).
+constexpr uint32_t RequiredGraphicsSubgroupSize(const GraphicsSubgroupPlan& plan,
+                                                const SubgroupDevice& device, uint32_t stage,
+                                                uint32_t wave_size, uint32_t host_subgroup_size) {
+	if ((plan.required_stages & stage) == 0u || wave_size == 0u || host_subgroup_size == 0u) {
+		return 0;
+	}
+	const uint32_t size = wave_size < host_subgroup_size ? wave_size : host_subgroup_size;
+	return size >= device.min_size && size <= device.max_size ? size : 0u;
+}
+
 // The user's choice for the maximal reconvergence request (--maximal-reconvergence).
 enum class MaximalReconvergenceRequest { Auto, On, Off };
 
