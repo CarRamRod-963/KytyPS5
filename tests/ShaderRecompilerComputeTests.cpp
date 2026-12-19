@@ -29,6 +29,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
@@ -36126,6 +36127,23 @@ public:
         // indices remain.
         check("index buffer size", true, 2, 1, {0, 1}, 8, false);
         LibKernel::Memory::InstallGpuResources(nullptr);
+        if (m_required_mesh_subgroup_size != 0 &&
+            m_runtime_context.pipeline_executable_info_enabled) {
+          // The mesh pipelines drawn above were built with the size required.
+          namespace Diagnostics = Libs::Graphics::DeviceDiagnostics;
+          const auto counts = Diagnostics::Lanes().Snapshot();
+          size_t mesh = 0;
+          while (Diagnostics::StageNames[mesh].bit != Diagnostics::StageMesh) {
+            mesh++;
+          }
+          Require("GpuMeshIndirectDraw", "required subgroup size",
+                  counts.required[mesh] != 0 && counts.differs == 0,
+                  "the mesh pipelines did not require their subgroup size");
+          std::printf("[host]    %-32s ok (%u mesh pipelines required %u "
+                      "lanes)\n",
+                      "GpuMeshRequiredSubgroupSize", counts.required[mesh],
+                      m_required_mesh_subgroup_size);
+        }
       }
 
       // A fourth VS invocation reads beyond the descriptor instead of
@@ -38192,6 +38210,11 @@ private:
   bool m_calibrated_timestamps = false;
   // Acceleration structures and ray queries (VK_KHR_ray_query).
   bool m_ray_query = true;
+  // KYTY_TEST_REQUIRED_MESH_SUBGROUP=1: mesh pipelines require the subgroup
+  // size they were translated for (the device's), as the emulator does where a
+  // GPU could pick another.
+  u32 m_required_mesh_subgroup_size = 0;
+  bool m_pipeline_executables = false;
   u32 m_skipped_cases = 0;
 
   RenderContext &Renderer() {
@@ -38234,6 +38257,15 @@ private:
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.sparse_buffer_residency_enabled = m_sparse_residency;
     m_runtime_context.subgroup_size = SubgroupSize();
+    if (m_required_mesh_subgroup_size != 0) {
+      // As the emulator on a device that can pick its mesh width.
+      m_runtime_context.min_subgroup_size = m_required_mesh_subgroup_size;
+      m_runtime_context.max_subgroup_size = m_required_mesh_subgroup_size;
+      m_runtime_context.graphics_required_subgroup_stages =
+          static_cast<u32>(vk::ShaderStageFlagBits::eMeshEXT);
+      m_runtime_context.pipeline_executable_info_enabled =
+          m_pipeline_executables;
+    }
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
         .format = vk::Format::eBc1RgbaUnormBlock,
         .type = vk::ImageType::e2D,
@@ -38652,6 +38684,40 @@ private:
     device_features13.pNext = &barycentric;
     device_features13.dynamicRendering = true;
     device_features13.synchronization2 = true;
+    if (const char *required = std::getenv("KYTY_TEST_REQUIRED_MESH_SUBGROUP");
+        required != nullptr && std::strcmp(required, "1") == 0) {
+      vk::PhysicalDeviceSubgroupSizeControlProperties size_control{};
+      vk::PhysicalDeviceSubgroupProperties subgroup{};
+      subgroup.pNext = &size_control;
+      vk::PhysicalDeviceProperties2 properties{};
+      properties.pNext = &subgroup;
+      m_physical_device.getProperties2(&properties);
+      const bool mesh_stage =
+          static_cast<bool>(size_control.requiredSubgroupSizeStages &
+                            vk::ShaderStageFlagBits::eMeshEXT);
+      if (available_features13.subgroupSizeControl == true && mesh_stage &&
+          subgroup.subgroupSize >= size_control.minSubgroupSize &&
+          subgroup.subgroupSize <= size_control.maxSubgroupSize) {
+        device_features13.subgroupSizeControl = true;
+        m_required_mesh_subgroup_size = subgroup.subgroupSize;
+        // The built pipelines report the size they run with, where the
+        // driver can say.
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR
+            executable_features{};
+        vk::PhysicalDeviceFeatures2 query{};
+        query.pNext = &executable_features;
+        if (has(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+          m_physical_device.getFeatures2(&query);
+        }
+        m_pipeline_executables =
+            executable_features.pipelineExecutableInfo == true;
+        std::printf("[host]    Mesh pipelines require subgroup size %u\n",
+                    m_required_mesh_subgroup_size);
+      } else {
+        std::printf("[host]    RequiredMeshSubgroup      unavailable, mesh "
+                    "pipelines require no size\n");
+      }
+    }
     // Driver-cache probes
     // (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT).
     m_pipeline_cache_control =
@@ -38807,6 +38873,14 @@ private:
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
       device_extensions.push_back(
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+    }
+    vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR executables{};
+    if (m_pipeline_executables) {
+      device_extensions.push_back(
+          VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+      executables.pipelineExecutableInfo = true;
+      executables.pNext = const_cast<void *>(device_info.pNext);
+      device_info.pNext = &executables;
     }
     {
       std::string names;

@@ -164,6 +164,9 @@ struct ConfigOptions {
 	bool                   no_shader_simplification        = false;
 	// Log the lane width the GPU driver runs each guest shader stage with.
 	bool                   log_pipeline_executables        = false;
+	// Graphics stages translated for a fixed lane width require it where the GPU could pick
+	// another (--no-required-lane-widths: the driver picks).
+	bool                   required_lane_widths            = true;
 	bool                   native_rt                   = false;
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
@@ -280,6 +283,7 @@ MaximalReconvergence  GetMaximalReconvergence();
 InPlaceReadbacks      GetInPlaceReadbacks();
 bool                  ShaderSimplificationDisabled();
 bool                  LogPipelineExecutables();
+bool                  RequiredLaneWidthsEnabled();
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();
