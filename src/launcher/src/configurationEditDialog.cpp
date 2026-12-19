@@ -371,6 +371,8 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_profiler->setChecked(info.profiler_enabled);
 	m_ui->checkBox_log_pipeline_executables->setChecked(info.log_pipeline_executables);
 	m_ui->checkBox_no_required_lane_widths->setChecked(info.no_required_lane_widths);
+	m_ui->checkBox_no_quad_helper_reads->setChecked(info.no_quad_helper_reads);
+	m_ui->checkBox_no_bc_storage_shadow->setChecked(info.no_bc_storage_shadow);
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -616,6 +618,8 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.profiler_enabled = ui.checkBox_profiler->isChecked();
 	info.log_pipeline_executables = ui.checkBox_log_pipeline_executables->isChecked();
 	info.no_required_lane_widths  = ui.checkBox_no_required_lane_widths->isChecked();
+	info.no_quad_helper_reads     = ui.checkBox_no_quad_helper_reads->isChecked();
+	info.no_bc_storage_shadow     = ui.checkBox_no_bc_storage_shadow->isChecked();
 }
 
 void ConfigurationEditDialog::save() {

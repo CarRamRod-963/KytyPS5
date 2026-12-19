@@ -171,6 +171,8 @@ public:
 	bool                   profiler_enabled            = false;
 	bool                   log_pipeline_executables    = false;
 	bool                   no_required_lane_widths     = false;
+	bool                   no_quad_helper_reads        = false;
+	bool                   no_bc_storage_shadow        = false;
 	bool                   renderdoc_enabled           = false;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
@@ -233,6 +235,8 @@ public:
 		profiler_enabled            = other.profiler_enabled;
 		log_pipeline_executables    = other.log_pipeline_executables;
 		no_required_lane_widths     = other.no_required_lane_widths;
+		no_quad_helper_reads        = other.no_quad_helper_reads;
+		no_bc_storage_shadow        = other.no_bc_storage_shadow;
 		renderdoc_enabled           = other.renderdoc_enabled;
 		pro_enabled                 = other.pro_enabled;
 		pssr_upscaler               = other.pssr_upscaler;
