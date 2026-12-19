@@ -19,6 +19,8 @@
 #include "gpu_test_shaders/gpu_test_helper_values_spv.h"
 #include "gpu_test_shaders/gpu_test_ms_depth_spv.h"
 #include "gpu_test_shaders/gpu_test_ray_query_spv.h"
+#include "gpu_test_shaders/gpu_test_speculated_loads_mesh_spv.h"
+#include "gpu_test_shaders/gpu_test_speculated_loads_spv.h"
 #include "gpu_test_shaders/gpu_test_stencil_bits_spv.h"
 #include "gpu_test_shaders/gpu_test_stencil_plane_spv.h"
 #include "gpu_test_shaders/gpu_test_store_word_spv.h"
@@ -17403,6 +17405,319 @@ public:
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(
                 direct_offset, allocation_size) == 0,
             "block layer direct-memory release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // The driver simplification (SpirvDriverSimplify) speculates guarded loads of
+  // robust storage buffers and clamps guarded Workgroup / Function indices:
+  // a bounds-checked branch becomes an unconditional load and a select. AMD
+  // Radeon testers lost geometry and character pixels with the simplified
+  // modules and not with the raw ones. This case runs one module with the
+  // guard forms Saros' shaders use (gpu_test_speculated_loads.comp/.mesh),
+  // raw, fully simplified and simplified without load speculation, in a
+  // compute and a mesh stage, and compares every lane with the CPU: a wrong
+  // lane names the guard form and the variant that broke it.
+  void CheckSpeculatedGuardedLoads() {
+    constexpr const char *name = "SpeculatedGuardedLoads";
+    constexpr u32 lanes = 64;
+    constexpr u32 cases = 8;
+    constexpr u32 data_count = 37;
+    constexpr u32 index_count = 64;
+    constexpr u32 half_count = 29; // 58 bytes: not a multiple of 4
+    constexpr u32 shift = 32;
+    EnsureRuntimeContext();
+    const auto device = std::string(
+        m_runtime_context.GetPhysicalDeviceProperties().deviceName.data());
+
+    std::mt19937 random(0x5bec0de5u);
+    std::vector<u32> data(data_count);
+    for (auto &word : data) {
+      word = static_cast<u32>(random()) & 0x7fffffffu;
+    }
+    std::vector<u32> indices(index_count);
+    for (u32 i = 0; i < index_count; i++) {
+      indices[i] = (i % 5u) == 4u ? 0xffffffffu : (i * 13u) % 50u;
+    }
+    std::vector<uint16_t> halves(half_count);
+    for (auto &half : halves) {
+      half = static_cast<uint16_t>(random());
+    }
+    std::vector<u32> half_words((half_count * 2 + 3) / 4);
+    std::memcpy(half_words.data(), halves.data(), half_count * 2);
+
+    // The CPU's results, lane after lane, eight cases per lane.
+    std::vector<u32> expected(lanes * cases);
+    for (u32 lane = 0; lane < lanes; lane++) {
+      const std::array<u32, 8> picks{0u,
+                                     data_count - 1u,
+                                     data_count,
+                                     data_count + 1u,
+                                     0x40000000u,
+                                     0xffffffffu,
+                                     (lane * 7u) % data_count,
+                                     data_count / 2u};
+      const u32 index = picks[lane & 7u];
+      std::array<u32, 8> r{};
+      for (u32 c = 0; c < cases; c++) {
+        r[c] = 0xdead0000u + c;
+      }
+      if (index < data_count) {
+        r[0] = data[index];
+        r[7] = data[index];
+      }
+      const std::array<u32, 4> half_picks{half_count - 1u, half_count,
+                                          0xffffffffu, lane};
+      if (half_picks[lane & 3u] < half_count) {
+        r[1] = halves[half_picks[lane & 3u]];
+      }
+      if (lane < index_count && indices[lane] < data_count) {
+        r[2] = data[indices[lane]];
+      }
+      if (index < 64u) {
+        const u32 first = (index * 37u) & 127u;
+        if (first < 64u) {
+          r[3] = (first * 37u) & 127u;
+        }
+      }
+      if (index < 16u) {
+        const u32 first = (index * 5u + lane) & 31u;
+        if (first < 16u) {
+          r[4] = first * 5u + lane;
+        }
+      }
+      const u32 amount = ((lane & 4u) != 0u ? shift : 4u) + (lane & 1u);
+      if (amount < 32u && (1u << amount) < data_count) {
+        r[5] = data[1u << amount];
+      }
+      if ((lane & 2u) != 0u && (lane & 7u) < data_count) {
+        r[6] = data[lane & 7u];
+      }
+      std::copy(r.begin(), r.end(), expected.begin() + lane * cases);
+    }
+
+    struct Limits {
+      u32 data_count;
+      u32 index_count;
+      u32 half_count;
+      u32 shift;
+      float not_a_number;
+    };
+    const Limits limits{data_count, index_count, half_count, shift,
+                        std::numeric_limits<float>::quiet_NaN()};
+    const std::array<const char *, cases> case_names{
+        "32-bit element past the end",
+        "16-bit element at the end of a 58-byte buffer",
+        "chained load through a garbage index",
+        "nested Workgroup index",
+        "nested Function (scratch) index",
+        "index from a variable shift by 32 or 33",
+        "index from a float-to-int of NaN",
+        "volatile load"};
+
+    struct Variant {
+      const char *name;
+      bool simplify;
+      uint32_t skipped;
+    };
+    const std::array<Variant, 3> variants{
+        {{"raw", false, 0u},
+         {"simplified", true, ShaderRecompiler::Spirv::SkipNone},
+         {"simplified without load speculation", true,
+          ShaderRecompiler::Spirv::SkipMemorySpeculation}}};
+    std::string failures;
+    for (const bool mesh : {false, true}) {
+      const auto *code = mesh ? GPU_TEST_SPECULATED_LOADS_MESH_SPV
+                              : GPU_TEST_SPECULATED_LOADS_SPV;
+      const size_t bytes = mesh ? sizeof(GPU_TEST_SPECULATED_LOADS_MESH_SPV)
+                                : sizeof(GPU_TEST_SPECULATED_LOADS_SPV);
+      const char *stage = mesh ? "mesh" : "compute";
+      std::array<uint32_t, 3> speculated{};
+      for (size_t v = 0; v < variants.size(); v++) {
+        const auto &variant = variants[v];
+        std::vector<uint32_t> words(code, code + bytes / sizeof(uint32_t));
+        if (variant.simplify) {
+          ShaderRecompiler::Spirv::SetDriverSimplifySkipped(variant.skipped);
+          ShaderRecompiler::Spirv::DriverSimplifyStats stats;
+          const bool simplified =
+              ShaderRecompiler::Spirv::SimplifyForDriver(words, &stats);
+          ShaderRecompiler::Spirv::SetDriverSimplifySkipped(
+              ShaderRecompiler::Spirv::SkipNone);
+          Require(name, variant.name, simplified,
+                  "the test module did not parse for the simplification");
+          speculated[v] = stats.speculated_branches;
+        }
+
+        auto data_buffer =
+            CreateHostBuffer(name, data_count * 4,
+                             vk::BufferUsageFlagBits::eStorageBuffer, data);
+        auto index_buffer =
+            CreateHostBuffer(name, index_count * 4,
+                             vk::BufferUsageFlagBits::eStorageBuffer, indices);
+        auto half_buffer = CreateHostBuffer(
+            name, half_count * 2, vk::BufferUsageFlagBits::eStorageBuffer,
+            half_words);
+        auto coherent_buffer =
+            CreateHostBuffer(name, data_count * 4,
+                             vk::BufferUsageFlagBits::eStorageBuffer, data);
+        auto result_buffer = CreateHostBuffer(
+            name, lanes * cases * 4, vk::BufferUsageFlagBits::eStorageBuffer,
+            std::vector<u32>(lanes * cases, 0x0badf00du));
+        const std::array<vk::DescriptorBufferInfo, 5> buffer_infos{
+            {{data_buffer.buffer, 0, data_count * 4},
+             {index_buffer.buffer, 0, index_count * 4},
+             {half_buffer.buffer, 0, half_count * 2},
+             {coherent_buffer.buffer, 0, data_count * 4},
+             {result_buffer.buffer, 0, lanes * cases * 4}}};
+
+        const auto stage_flag = mesh ? vk::ShaderStageFlagBits::eMeshEXT
+                                     : vk::ShaderStageFlagBits::eCompute;
+        vk::ShaderModuleCreateInfo module_info{};
+        module_info.sType = vk::StructureType::eShaderModuleCreateInfo;
+        module_info.codeSize = words.size() * sizeof(uint32_t);
+        module_info.pCode = words.data();
+        vk::ShaderModule module = nullptr;
+        RequireVk(name, variant.name,
+                  m_device.createShaderModule(&module_info, nullptr, &module),
+                  "vkCreateShaderModule");
+        std::array<vk::DescriptorSetLayoutBinding, 5> set_bindings{};
+        for (u32 i = 0; i < set_bindings.size(); i++) {
+          set_bindings[i] = {i, vk::DescriptorType::eStorageBuffer, 1,
+                             stage_flag};
+        }
+        vk::DescriptorSetLayoutCreateInfo set_info{};
+        set_info.sType = vk::StructureType::eDescriptorSetLayoutCreateInfo;
+        set_info.flags =
+            vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+        set_info.bindingCount = static_cast<uint32_t>(set_bindings.size());
+        set_info.pBindings = set_bindings.data();
+        vk::DescriptorSetLayout set_layout = nullptr;
+        RequireVk(
+            name, variant.name,
+            m_device.createDescriptorSetLayout(&set_info, nullptr, &set_layout),
+            "vkCreateDescriptorSetLayout");
+        const vk::PushConstantRange push{stage_flag, 0, sizeof(Limits)};
+        vk::PipelineLayoutCreateInfo layout_info{};
+        layout_info.sType = vk::StructureType::ePipelineLayoutCreateInfo;
+        layout_info.setLayoutCount = 1;
+        layout_info.pSetLayouts = &set_layout;
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &push;
+        vk::PipelineLayout layout = nullptr;
+        RequireVk(name, variant.name,
+                  m_device.createPipelineLayout(&layout_info, nullptr, &layout),
+                  "vkCreatePipelineLayout");
+        vk::PipelineShaderStageCreateInfo stage_info{};
+        stage_info.sType = vk::StructureType::ePipelineShaderStageCreateInfo;
+        stage_info.stage = stage_flag;
+        stage_info.module = module;
+        stage_info.pName = "main";
+        vk::Pipeline pipeline = nullptr;
+        if (mesh) {
+          // No rasterization: the mesh stage only writes its results.
+          vk::PipelineRasterizationStateCreateInfo raster{};
+          raster.sType =
+              vk::StructureType::ePipelineRasterizationStateCreateInfo;
+          raster.rasterizerDiscardEnable = true;
+          raster.lineWidth = 1.0f;
+          vk::PipelineRenderingCreateInfo rendering{};
+          rendering.sType = vk::StructureType::ePipelineRenderingCreateInfo;
+          vk::GraphicsPipelineCreateInfo pipeline_info{};
+          pipeline_info.sType = vk::StructureType::eGraphicsPipelineCreateInfo;
+          pipeline_info.pNext = &rendering;
+          pipeline_info.stageCount = 1;
+          pipeline_info.pStages = &stage_info;
+          pipeline_info.pRasterizationState = &raster;
+          pipeline_info.layout = layout;
+          RequireVk(name, variant.name,
+                    m_device.createGraphicsPipelines(nullptr, 1, &pipeline_info,
+                                                     nullptr, &pipeline),
+                    "vkCreateGraphicsPipelines");
+        } else {
+          vk::ComputePipelineCreateInfo pipeline_info{};
+          pipeline_info.sType = vk::StructureType::eComputePipelineCreateInfo;
+          pipeline_info.stage = stage_info;
+          pipeline_info.layout = layout;
+          RequireVk(name, variant.name,
+                    m_device.createComputePipelines(nullptr, 1, &pipeline_info,
+                                                    nullptr, &pipeline),
+                    "vkCreateComputePipelines");
+        }
+
+        std::array<vk::WriteDescriptorSet, 5> writes{};
+        for (u32 i = 0; i < writes.size(); i++) {
+          writes[i].sType = vk::StructureType::eWriteDescriptorSet;
+          writes[i].dstBinding = i;
+          writes[i].descriptorCount = 1;
+          writes[i].descriptorType = vk::DescriptorType::eStorageBuffer;
+          writes[i].pBufferInfo = &buffer_infos[i];
+        }
+        const auto bind_point = mesh ? vk::PipelineBindPoint::eGraphics
+                                     : vk::PipelineBindPoint::eCompute;
+        auto command = BeginCommands(name, stage);
+        command.bindPipeline(bind_point, pipeline);
+        command.pushDescriptorSetKHR(bind_point, layout, 0,
+                                     static_cast<uint32_t>(writes.size()),
+                                     writes.data());
+        command.pushConstants(layout, stage_flag, 0, sizeof(Limits), &limits);
+        if (mesh) {
+          vk::RenderingInfo rendering{};
+          rendering.sType = vk::StructureType::eRenderingInfo;
+          rendering.renderArea = vk::Rect2D{{0, 0}, {1, 1}};
+          rendering.layerCount = 1;
+          command.beginRendering(rendering);
+          command.drawMeshTasksEXT(1, 1, 1);
+          command.endRendering();
+        } else {
+          command.dispatch(1, 1, 1);
+        }
+        vk::MemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                vk::PipelineStageFlagBits::eHost, {}, 1,
+                                &barrier, 0, nullptr, 0, nullptr);
+        EndSubmitAndFree(name, stage, command);
+        const auto actual = ReadBuffer(name, result_buffer, lanes * cases);
+
+        std::string wrong;
+        for (u32 c = 0; c < cases; c++) {
+          std::string lanes_wrong;
+          for (u32 lane = 0; lane < lanes; lane++) {
+            const auto at = lane * cases + c;
+            if (actual[at] != expected[at] && lanes_wrong.size() < 200) {
+              lanes_wrong +=
+                  fmt::format(" lane {} read 0x{:08x} (expected 0x{:08x})",
+                              lane, actual[at], expected[at]);
+            }
+          }
+          if (!lanes_wrong.empty()) {
+            wrong += fmt::format("\n  {} {} case {} ({}):{}", stage,
+                                 variant.name, c, case_names[c], lanes_wrong);
+          }
+        }
+        std::printf("[gpu]     %s on %s: %s %s: %s\n", name, device.c_str(),
+                    stage, variant.name,
+                    wrong.empty() ? "all lanes right" : "WRONG");
+        failures += wrong;
+
+        m_device.destroyPipeline(pipeline, nullptr);
+        m_device.destroyPipelineLayout(layout, nullptr);
+        m_device.destroyDescriptorSetLayout(set_layout, nullptr);
+        m_device.destroyShaderModule(module, nullptr);
+        for (auto *buffer : {&data_buffer, &index_buffer, &half_buffer,
+                             &coherent_buffer, &result_buffer}) {
+          DestroyBuffer(buffer);
+        }
+      }
+      std::printf("[gpu]     %s %s: guarded branches speculated %u fully, %u "
+                  "without load speculation\n",
+                  name, stage, speculated[1], speculated[2]);
+      Require(name, stage, speculated[1] > speculated[2],
+              "the module has no guarded load the simplification speculates "
+              "(or load speculation was not left out)");
+    }
+    Require(name, "results", failures.empty(),
+            "lanes differ from the CPU:" + failures);
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -77381,6 +77696,11 @@ int main(int argc, char **argv) {
     vulkan.CheckBcStorageShadow();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--speculated-loads-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckSpeculatedGuardedLoads();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--color-clear-check-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckColorClearCheck();
@@ -78160,6 +78480,7 @@ int main(int argc, char **argv) {
   vulkan.CheckStencilPlaneStorage();
   vulkan.CheckBlockLayerViews();
   vulkan.CheckBcStorageShadow();
+  vulkan.CheckSpeculatedGuardedLoads();
   vulkan.CheckUnifiedImageViewCache();
   vulkan.CheckPackedTextureComponents();
   vulkan.CheckCubeFaceStorage();

@@ -1059,6 +1059,8 @@ add_gpu_test_shader(gpu_test_block_layers gpu_test_block_layers.comp)
 add_gpu_test_shader(gpu_test_bc_shadow_write2d gpu_test_bc_shadow_write2d.comp)
 add_gpu_test_shader(gpu_test_bc_shadow_write3d gpu_test_bc_shadow_write3d.comp)
 add_gpu_test_shader(gpu_test_bc_shadow_read2d gpu_test_bc_shadow_read2d.comp)
+add_gpu_test_shader(gpu_test_speculated_loads gpu_test_speculated_loads.comp)
+add_gpu_test_shader(gpu_test_speculated_loads_mesh gpu_test_speculated_loads.mesh)
 
 add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp"
 	${kyty_emulator_src})
