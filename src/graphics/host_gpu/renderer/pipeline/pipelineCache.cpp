@@ -233,8 +233,31 @@ void DumpShaderOriginal(const char* stage_name, uint64_t shader_hash,
 	file.Write(code.data(), code.size_bytes());
 }
 
+// " (--shader-simplification NoLoads)" for a GPU-test step set, empty for the full pass.
+std::string SimplificationStepsText() {
+	const auto mode = Config::GetShaderSimplification();
+	if (mode == Config::ShaderSimplification::Full) {
+		return {};
+	}
+	return fmt::format(" (--shader-simplification {})", magic_enum::enum_name(mode));
+}
+
+uint32_t DriverSimplifySkips(Config::ShaderSimplification mode) {
+	using namespace ShaderRecompiler::Spirv;
+	switch (mode) {
+		case Config::ShaderSimplification::NoLoads: return SkipMemorySpeculation;
+		case Config::ShaderSimplification::NoPeephole: return SkipPeephole;
+		case Config::ShaderSimplification::NoCse: return SkipCse;
+		case Config::ShaderSimplification::NoSink: return SkipSink;
+		default: return SkipNone;
+	}
+}
+
 // The SPIR-V features of the host device every module of this run is emitted for.
 ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphics) {
+	// The steps of the driver simplification this run leaves out (--shader-simplification).
+	ShaderRecompiler::Spirv::SetDriverSimplifySkipped(
+	    DriverSimplifySkips(Config::GetShaderSimplification()));
 	// AMD GPUs (vendor 0x1002) run NMin/NMax as v_min/v_max, which give the guest's NaN and
 	// signed-zero results; GLSL.std.450 alone does not order -0 below +0. NVIDIA GPUs (vendor
 	// 0x10de) order the signed zeros and return the other operand of a single NaN as well, but
@@ -1949,7 +1972,8 @@ void PipelineCache::InitializeDriverCache() {
 		    std::filesystem::path("_PipelineCache") / (title_id + ".v1.simplified"),
 		    KYTY_GIT_VERSION);
 		ShaderRecompiler::Spirv::SetSimplifiedStore(m_simplified_store.get());
-		PipelineCacheLog("SPIR-V simplifications: {} stored", m_simplified_store->Loaded());
+		PipelineCacheLog("SPIR-V simplifications: {} stored{}", m_simplified_store->Loaded(),
+		                 SimplificationStepsText());
 	}
 	const auto path         = Common::PathToString(m_driver_cache_path);
 	const bool cache_exists = Common::File::IsFileExisting(m_driver_cache_path);

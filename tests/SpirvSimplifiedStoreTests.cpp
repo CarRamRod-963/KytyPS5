@@ -161,6 +161,26 @@ void TestSimplifyDecision() {
         "a disabled pass takes a module with any minimum size");
 }
 
+// Each GPU-test step set (--shader-simplification) has a key variant of its
+// own; the full pass keeps variant 0, the key of every store written before.
+void TestStepVariants() {
+  namespace Spirv = Libs::Graphics::ShaderRecompiler::Spirv;
+  Check(Spirv::DriverSimplifyVariant(Spirv::SkipNone) == 0,
+        "the full pass changed its key variant");
+  const uint32_t sets[] = {Spirv::SkipMemorySpeculation, Spirv::SkipPeephole,
+                           Spirv::SkipCse, Spirv::SkipSink,
+                           Spirv::SkipMemorySpeculation | Spirv::SkipSink};
+  for (const auto a : sets) {
+    Check(Spirv::DriverSimplifyVariant(a) != 0,
+          "a step set shares the full pass's key");
+    for (const auto b : sets) {
+      Check((a == b) == (Spirv::DriverSimplifyVariant(a) ==
+                         Spirv::DriverSimplifyVariant(b)),
+            "two step sets share a key variant");
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -169,6 +189,7 @@ int main() {
   TestWriterAppends();
   TestTornRecord();
   TestSimplifyDecision();
+  TestStepVariants();
   std::filesystem::remove_all(std::filesystem::temp_directory_path() /
                               "kyty_spirv_simplified_store_tests");
   std::printf("SpirvSimplifiedStoreTests: all tests passed\n");

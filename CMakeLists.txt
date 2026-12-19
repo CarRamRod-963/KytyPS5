@@ -1143,6 +1143,11 @@ if(BUILD_TESTING)
 	add_test(NAME emulator_maximal_reconvergence_invalid
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --maximal-reconvergence sometimes)
 	set_tests_properties(emulator_maximal_reconvergence_invalid PROPERTIES WILL_FAIL TRUE)
+	add_test(NAME emulator_shader_simplification_cli
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --shader-simplification noloads)
+	add_test(NAME emulator_shader_simplification_invalid
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --shader-simplification partly)
+	set_tests_properties(emulator_shader_simplification_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME emulator_occlusion_queries_off
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-occlusion-queries)
 	add_test(NAME emulator_lazy_bda_sync_off

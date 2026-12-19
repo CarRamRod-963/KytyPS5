@@ -152,6 +152,11 @@ static void PrintUsage() {
 	    "  --no-in-place-readbacks              Same as --in-place-readbacks Off.\n");
 	::printf("  --no-shader-simplification           Give the GPU driver shaders without the\n"
 	         "                                       driver simplification pass. Default: off.\n");
+	::printf("  --shader-simplification <value>      Full, NoLoads, NoPeephole, NoCse, NoSink, or\n"
+	         "                                       Off (GPU test): the steps of the driver\n"
+	         "                                       simplification that run. NoLoads keeps\n"
+	         "                                       bounds-checked loads behind their checks.\n"
+	         "                                       Default: Full.\n");
 	::printf("  --log-pipeline-executables           Log the lane width the GPU driver runs each\n"
 	         "                                       shader stage with. Default: off.\n");
 	::printf(
@@ -612,6 +617,11 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		} else if (arg == "--present-mode") {
 			if (!ParseEnum(value, options.config.present_mode)) {
 				::printf("invalid present mode: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--shader-simplification") {
+			if (!ParseEnum(value, options.config.shader_simplification)) {
+				::printf("invalid shader simplification: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--maximal-reconvergence") {
