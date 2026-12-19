@@ -183,6 +183,9 @@ struct ConfigOptions {
 	bool                   wave32_lane_groups              = true;
 	bool                   mesh_outputs_at_entry           = true;
 	MeshLayerWindows       mesh_layer_windows              = MeshLayerWindows::Auto;
+	// Quad DPP permutes of pixel shaders read through quad operations, which include helper
+	// invocations (--no-quad-helper-reads: subgroup shuffles as before).
+	bool                   quad_helper_reads               = true;
 	bool                   native_rt                   = false;
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
@@ -305,6 +308,7 @@ bool                  MeshLayerInBlockEnabled();
 bool                  Wave32LaneGroupsEnabled();
 bool                  MeshOutputsAtEntryEnabled();
 MeshLayerWindows      GetMeshLayerWindows();
+bool                  QuadHelperReadsEnabled();
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();
