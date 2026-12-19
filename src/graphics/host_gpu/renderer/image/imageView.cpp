@@ -4,8 +4,10 @@
 #include "common/logging/log.h"
 #include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 
+#include <cstdio>
 #include <optional>
 #include <string>
 
@@ -320,21 +322,35 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		// logged (a GPU without storage support for a format would otherwise drop them silently).
 		const auto                 format_name = vk::to_string(normalized.format);
 		const auto                 image_name  = vk::to_string(image.format);
-		std::optional<std::string> line;
+		std::optional<DeviceDiagnostics::FormatUse> refused;
 		if (!(image.usage & vk::ImageUsageFlagBits::eStorage)) {
-			line = DeviceDiagnostics::Formats().Record(
-			    static_cast<uint32_t>(normalized.format), format_name.c_str(),
-			    DeviceDiagnostics::FormatUse::StorageView, static_cast<uint32_t>(image.format),
-			    image_name.c_str(), "view created anyway; writes through it are undefined");
+			refused = DeviceDiagnostics::FormatUse::StorageView;
 		} else if (!(m_graphics.GetFormatProperties(normalized.format).optimalTilingFeatures &
 		             vk::FormatFeatureFlagBits::eStorageImage)) {
-			line = DeviceDiagnostics::Formats().Record(
-			    static_cast<uint32_t>(normalized.format), format_name.c_str(),
-			    DeviceDiagnostics::FormatUse::StorageFormat, static_cast<uint32_t>(image.format),
-			    image_name.c_str(), "view created anyway; writes through it are undefined");
+			refused = DeviceDiagnostics::FormatUse::StorageFormat;
 		}
-		if (line) {
-			LOGF("%s\n", line->c_str());
+		if (refused) {
+			auto& report = DeviceDiagnostics::Formats();
+			if (auto line =
+			        report.Record(static_cast<uint32_t>(normalized.format), format_name.c_str(),
+			                      *refused, static_cast<uint32_t>(image.format), image_name.c_str(),
+			                      "view created anyway; writes through it are undefined")) {
+				LOGF("%s\n", line->c_str());
+			}
+			char source[96];
+			ExtentReport::FormatSource(ExtentReport::t_request_source, source, sizeof(source));
+			char what[224];
+			std::snprintf(what, sizeof(what),
+			              "view of levels %u+%u, layers %u+%u of image %ux%ux%u at 0x%010llx, %s",
+			              normalized.base_level, normalized.level_count, normalized.base_layer,
+			              normalized.layer_count, info.extent.width, info.extent.height,
+			              info.extent.depth, static_cast<unsigned long long>(info.data.address),
+			              source);
+			if (auto use = report.RecordUse(
+			        static_cast<uint32_t>(normalized.format), format_name.c_str(), *refused,
+			        static_cast<uint32_t>(image.format), image_name.c_str(), what)) {
+				LOGF("%s\n", use->c_str());
+			}
 		}
 	}
 	vk::ImageViewUsageCreateInfo usage {};

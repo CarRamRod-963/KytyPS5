@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/deviceDiagnostics.h"
+#include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -54,19 +55,32 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	return static_cast<bool>(properties.optimalTilingFeatures & feature);
 }
 
-// Counts an image created without a use the device refuses for its format, and logs the first
-// image of each case (DeviceDiagnostics::FormatRefusals).
-void NoteRefusedFormat(vk::Format format, DeviceDiagnostics::FormatUse use, uint32_t detail_key,
+// Counts an image created without a use the device refuses for its format, logs the first image
+// of each case and names the first few images of each case with the shader binding they were
+// made for (DeviceDiagnostics::FormatRefusals).
+void NoteRefusedFormat(const ImageInfo& info, DeviceDiagnostics::FormatUse use, uint32_t detail_key,
                        const char* detail, const char* fallback, bool console = false) {
-	if (auto line = DeviceDiagnostics::Formats().Record(static_cast<uint32_t>(format),
-	                                                    vk::to_string(format).c_str(), use,
-	                                                    detail_key, detail, fallback)) {
+	const auto format      = info.pixel_format;
+	const auto format_name = vk::to_string(format);
+	auto&      report      = DeviceDiagnostics::Formats();
+	if (auto line = report.Record(static_cast<uint32_t>(format), format_name.c_str(), use,
+	                              detail_key, detail, fallback)) {
 		*line += "\n";
 		if (console) {
 			Log::WriteToConsoleAndLog(*line);
 		} else {
 			LOGF("%s", line->c_str());
 		}
+	}
+	char source[96];
+	ExtentReport::FormatSource(ExtentReport::t_request_source, source, sizeof(source));
+	const auto what =
+	    fmt::format("image {}x{}x{} ({} levels, {} layers) at 0x{:010x}, {}", info.extent.width,
+	                info.extent.height, info.extent.depth, info.resources.levels,
+	                info.resources.layers, info.data.address, source);
+	if (auto line = report.RecordUse(static_cast<uint32_t>(format), format_name.c_str(), use,
+	                                 detail_key, detail, what.c_str())) {
+		LOGF("%s\n", line->c_str());
 	}
 }
 
@@ -84,7 +98,7 @@ void NoteRefusedFormat(vk::Format format, DeviceDiagnostics::FormatUse use, uint
 				usage = storage;
 			} else {
 				NoteRefusedFormat(
-				    info.pixel_format, DeviceDiagnostics::FormatUse::Storage, volume ? 3u : 2u,
+				    info, DeviceDiagnostics::FormatUse::Storage, volume ? 3u : 2u,
 				    volume ? "block-compressed 3D" : "block-compressed 2D",
 				    "created without storage use; block-compressed textures written by "
 				    "the guest will not render",
@@ -97,7 +111,7 @@ void NoteRefusedFormat(vk::Format format, DeviceDiagnostics::FormatUse use, uint
 	if (HasFormatFeature(properties, vk::FormatFeatureFlagBits::eSampledImage)) {
 		usage |= vk::ImageUsageFlagBits::eSampled;
 	} else {
-		NoteRefusedFormat(info.pixel_format, DeviceDiagnostics::FormatUse::Sampled, 0, "",
+		NoteRefusedFormat(info, DeviceDiagnostics::FormatUse::Sampled, 0, "",
 		                  "created without sampled use; texture bindings of it cannot be made");
 	}
 	if (info.IsDepth()) {
@@ -110,7 +124,7 @@ void NoteRefusedFormat(vk::Format format, DeviceDiagnostics::FormatUse use, uint
 	if (HasFormatFeature(properties, vk::FormatFeatureFlagBits::eColorAttachment)) {
 		usage |= vk::ImageUsageFlagBits::eColorAttachment;
 	} else {
-		NoteRefusedFormat(info.pixel_format, DeviceDiagnostics::FormatUse::ColorAttachment, 0, "",
+		NoteRefusedFormat(info, DeviceDiagnostics::FormatUse::ColorAttachment, 0, "",
 		                  "created without color attachment use");
 	}
 	if (graphics.GetPhysicalDeviceProperties().limits.storageImageSampleCounts &
@@ -118,7 +132,7 @@ void NoteRefusedFormat(vk::Format format, DeviceDiagnostics::FormatUse use, uint
 		usage |= vk::ImageUsageFlagBits::eStorage;
 	} else {
 		const auto samples = fmt::format("{} samples", info.samples);
-		NoteRefusedFormat(info.pixel_format, DeviceDiagnostics::FormatUse::Storage, info.samples,
+		NoteRefusedFormat(info, DeviceDiagnostics::FormatUse::Storage, info.samples,
 		                  samples.c_str(),
 		                  "created without storage use; shader writes to it are lost");
 	}

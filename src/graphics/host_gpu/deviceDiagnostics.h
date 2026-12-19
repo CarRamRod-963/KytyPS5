@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 // What a release log cannot otherwise tell about how a GPU runs the translated shaders and which
@@ -347,10 +348,14 @@ enum class FormatUse : uint8_t {
 }
 
 // Distinct refused (format, use, detail) cases: the first LineLimit get a line; every affected
-// image or view is counted.
+// image or view is counted. The first UsesPerCase images or views of each case (UseLineLimit in
+// all) also get a use line naming the image and the shader binding it was made for, so that a
+// report from another GPU tells where a refused format is used.
 class FormatRefusals {
 public:
-	static constexpr uint32_t LineLimit = 64;
+	static constexpr uint32_t LineLimit    = 64;
+	static constexpr uint32_t UsesPerCase  = 4;
+	static constexpr uint32_t UseLineLimit = 32;
 
 	struct Counts {
 		uint64_t images   = 0;
@@ -364,13 +369,12 @@ public:
 	                                                FormatUse use, uint32_t detail_key,
 	                                                const char* detail, const char* fallback) {
 		(IsViewUse(use) ? m_views : m_images).fetch_add(1, std::memory_order_relaxed);
-		const uint64_t key =
-		    Mix(Mix(0, format), (uint64_t {static_cast<uint8_t>(use)} << 32u) | detail_key);
 		std::scoped_lock lock(m_mutex);
-		if (!m_seen.insert(key).second) {
+		const auto       uses = m_uses[CaseKey(format, use, detail_key)]++;
+		if (uses != 0u) {
 			return std::nullopt;
 		}
-		const auto index = static_cast<uint32_t>(m_seen.size() - 1);
+		const auto index = static_cast<uint32_t>(m_uses.size() - 1);
 		m_distinct.store(index + 1, std::memory_order_relaxed);
 		if (index < LineLimit) {
 			return FormatRefusal(format_name, use, detail, fallback);
@@ -381,6 +385,36 @@ public:
 		return std::nullopt;
 	}
 
+	// After Record() of the same case: the use line "Format refused use 3: Bc5UnormBlock for
+	// storage images (block-compressed 2D): <what>" while the case has had at most UsesPerCase
+	// images or views and fewer than UseLineLimit use lines were written in all; then one closing
+	// line; else nothing.
+	[[nodiscard]] std::optional<std::string> RecordUse(uint32_t format, const char* format_name,
+	                                                   FormatUse use, uint32_t detail_key,
+	                                                   const char* detail, const char* what) {
+		std::scoped_lock lock(m_mutex);
+		const auto       it = m_uses.find(CaseKey(format, use, detail_key));
+		if (it == m_uses.end() || it->second > UsesPerCase || m_use_lines > UseLineLimit) {
+			return std::nullopt;
+		}
+		const auto index = m_use_lines++;
+		if (index == UseLineLimit) {
+			return std::string("Format refused use: more uses are counted, not listed");
+		}
+		std::string text = "Format refused use " + std::to_string(index + 1) + ": ";
+		text += format_name;
+		text += " for ";
+		text += FormatUseName(use);
+		if (detail != nullptr && detail[0] != '\0') {
+			text += " (";
+			text += detail;
+			text += ")";
+		}
+		text += ": ";
+		text += what;
+		return text;
+	}
+
 	// Lock-free.
 	[[nodiscard]] Counts Totals() const noexcept {
 		return {m_images.load(std::memory_order_relaxed), m_views.load(std::memory_order_relaxed),
@@ -388,8 +422,13 @@ public:
 	}
 
 private:
-	std::mutex                   m_mutex;
-	std::unordered_set<uint64_t> m_seen;
+	[[nodiscard]] static uint64_t CaseKey(uint32_t format, FormatUse use, uint32_t detail_key) {
+		return Mix(Mix(0, format), (uint64_t {static_cast<uint8_t>(use)} << 32u) | detail_key);
+	}
+
+	std::mutex                             m_mutex;
+	std::unordered_map<uint64_t, uint32_t> m_uses; // images or views per case
+	uint32_t                               m_use_lines = 0;
 	std::atomic<uint64_t>        m_images {0};
 	std::atomic<uint64_t>        m_views {0};
 	std::atomic<uint32_t>        m_distinct {0};
