@@ -1583,6 +1583,57 @@ TestRecording TestRecordingMode() {
                                        : TestRecording::Off;
 }
 
+// KYTY_TEST_WITHOUT=<name>,<name>,...: device extensions (VK_...) and features
+// (robustBufferAccess2) the harness treats as absent, to run the cases as on a
+// device without them (an AMD driver lacks the attachment feedback loops).
+const std::set<std::string> &TestAbsentNames() {
+  static const std::set<std::string> names = [] {
+    std::set<std::string> result;
+    const char *list = std::getenv("KYTY_TEST_WITHOUT");
+    for (std::string_view rest = list != nullptr ? list : ""; !rest.empty();) {
+      const auto comma = rest.find(',');
+      const auto name = rest.substr(0, comma);
+      if (!name.empty()) {
+        result.emplace(name);
+      }
+      rest = comma == std::string_view::npos ? std::string_view{}
+                                             : rest.substr(comma + 1);
+    }
+    return result;
+  }();
+  return names;
+}
+
+bool TestPretendsAbsent(const char *name) {
+  return TestAbsentNames().count(name) != 0;
+}
+
+// Prints the VkBool32 members (by index) of a feature struct that are requested
+// but not available. `first` is the byte offset of the first member.
+template <typename Features>
+void PrintMissingFeatures(const char *struct_name, const Features &requested,
+                          const Features &available, size_t first) {
+  static_assert(std::is_trivially_copyable_v<Features>);
+  const size_t count = (sizeof(Features) - first) / sizeof(vk::Bool32);
+  for (size_t i = 0; i < count; i++) {
+    vk::Bool32 wanted = 0;
+    vk::Bool32 has = 0;
+    std::memcpy(&wanted,
+                reinterpret_cast<const char *>(&requested) + first +
+                    i * sizeof(vk::Bool32),
+                sizeof(wanted));
+    std::memcpy(&has,
+                reinterpret_cast<const char *>(&available) + first +
+                    i * sizeof(vk::Bool32),
+                sizeof(has));
+    if (wanted != 0 && has == 0) {
+      std::printf("[host]    vkCreateDevice: the device lacks requested "
+                  "feature %s member %zu\n",
+                  struct_name, i);
+    }
+  }
+}
+
 void LoadTestConfig(Config::ConfigOptions options) {
   options.lazy_bda_sync = TestLazyBdaSync();
   // No case asks for guest-thread copies through here; a case's own choice of
@@ -33407,7 +33458,10 @@ public:
         set_stencil(vk::StencilFaceFlagBits::eFront, depth.stencil_front);
         set_stencil(vk::StencilFaceFlagBits::eBack, depth.stencil_back);
       }
-      cmd.setAttachmentFeedbackLoopEnableEXT(feedback_aspects);
+      // Only pipelines of a device with feedback loops have the dynamic state.
+      if (m_feedback_loops) {
+        cmd.setAttachmentFeedbackLoopEnableEXT(feedback_aspects);
+      }
       const vk::DeviceSize offset = 0;
       cmd.bindVertexBuffers(0, 1, &buffer.buffer, &offset);
       cmd.draw(vertex_count, 1, 0, 0);
@@ -37668,6 +37722,8 @@ private:
   bool m_occlusion_queries = false;
   bool m_pipeline_cache_control = false;
   bool m_calibrated_timestamps = false;
+  // Acceleration structures and ray queries (VK_KHR_ray_query).
+  bool m_ray_query = true;
   u32 m_skipped_cases = 0;
 
   RenderContext &Renderer() {
@@ -37872,6 +37928,39 @@ private:
     }
     m_physical_device.getMemoryProperties(&m_memory_properties);
 
+    // The extensions the device lists, less those KYTY_TEST_WITHOUT takes
+    // away. Optional ones are requested only when listed; a missing one the
+    // cases cannot do without ends the run with its name.
+    std::set<std::string> listed_extensions;
+    for (const auto &extension :
+         m_physical_device.enumerateDeviceExtensionProperties().value) {
+      listed_extensions.emplace(extension.extensionName.data());
+    }
+    auto available_extensions = listed_extensions;
+    for (const auto &name : TestAbsentNames()) {
+      available_extensions.erase(name);
+      std::printf("[host]    %-32s treated as absent (KYTY_TEST_WITHOUT)\n",
+                  name.c_str());
+    }
+    const auto has = [&](const char *name) {
+      return available_extensions.count(name) != 0;
+    };
+    for (const char *name :
+         {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+          VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
+          VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
+          VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
+          VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
+          VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
+          VK_KHR_MAINTENANCE_8_EXTENSION_NAME,
+          VK_KHR_SHADER_CLOCK_EXTENSION_NAME,
+          VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME,
+          VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
+          VK_EXT_MESH_SHADER_EXTENSION_NAME}) {
+      Require("VulkanHarness", "device extensions", has(name),
+              std::string("the device lacks ") + name);
+    }
+
     vk::PhysicalDeviceFeatures available_features{};
     m_physical_device.getFeatures(&available_features);
     vk::PhysicalDeviceVulkan11Features available_features11{};
@@ -37916,10 +38005,41 @@ private:
     available_acceleration_structure.pNext = &available_mesh;
     vk::PhysicalDeviceRayQueryFeaturesKHR available_ray_query{};
     available_ray_query.pNext = &available_acceleration_structure;
+    vk::PhysicalDeviceConditionalRenderingFeaturesEXT
+        available_conditional_rendering{};
+    available_conditional_rendering.pNext = &available_ray_query;
     vk::PhysicalDeviceFeatures2 available_features2{};
     available_features2.sType = vk::StructureType::ePhysicalDeviceFeatures2;
-    available_features2.pNext = &available_ray_query;
+    available_features2.pNext = &available_conditional_rendering;
     m_physical_device.getFeatures2(&available_features2);
+    // Features of extensions that are absent (or treated as absent) are off.
+    if (!has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME)) {
+      available_feedback_layout.attachmentFeedbackLoopLayout = false;
+    }
+    if (!has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME)) {
+      available_feedback_dynamic.attachmentFeedbackLoopDynamicState = false;
+    }
+    if (!has(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME)) {
+      available_depth_clip.depthClipEnable = false;
+    }
+    if (!has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) {
+      available_clip_control.depthClipControl = false;
+    }
+    if (!has(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) {
+      available_provoking_vertex.provokingVertexLast = false;
+    }
+    if (!has(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME)) {
+      available_pipeline_robustness.pipelineRobustness = false;
+    }
+    if (!has(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) ||
+        !has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) ||
+        !has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+      available_acceleration_structure.accelerationStructure = false;
+      available_ray_query.rayQuery = false;
+    }
+    if (TestPretendsAbsent("robustBufferAccess2")) {
+      available_robustness2.robustBufferAccess2 = false;
+    }
     vk::PhysicalDeviceRobustness2PropertiesEXT robustness2_properties{};
     vk::PhysicalDeviceProperties2 properties2{};
     properties2.pNext = &robustness2_properties;
@@ -37992,10 +38112,16 @@ private:
             available_mesh.meshShader == true &&
                 available_mesh.taskShader == true,
             "mesh and task shaders are not supported");
-    Require("VulkanHarness", "ray query",
-            available_acceleration_structure.accelerationStructure == true &&
-                available_ray_query.rayQuery == true,
-            "acceleration structures and ray queries are not supported");
+    Require("VulkanHarness", "dispatch",
+            available_conditional_rendering.conditionalRendering == true,
+            "conditional rendering is not supported");
+    m_ray_query =
+        available_acceleration_structure.accelerationStructure == true &&
+        available_ray_query.rayQuery == true;
+    if (!m_ray_query) {
+      std::printf("[host]    RayQuery                  unavailable, ray query "
+                  "cases will be skipped\n");
+    }
     m_rasterization_supported = available_features.fillModeNonSolid &&
                                 available_features.tessellationShader &&
                                 available_features.drawIndirectFirstInstance &&
@@ -38106,9 +38232,13 @@ private:
     pipeline_robustness.pipelineRobustness =
         available_pipeline_robustness.pipelineRobustness;
     pipeline_robustness.pNext = &maintenance8;
+    const bool pipeline_robustness_extension =
+        has(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
     vk::PhysicalDeviceRobustness2FeaturesEXT robustness2{};
     robustness2.nullDescriptor = true;
-    robustness2.pNext = &pipeline_robustness;
+    robustness2.pNext = pipeline_robustness_extension
+                            ? static_cast<void *>(&pipeline_robustness)
+                            : static_cast<void *>(&maintenance8);
     vk::PhysicalDeviceConditionalRenderingFeaturesEXT conditional_rendering{};
     conditional_rendering.conditionalRendering = true;
     conditional_rendering.pNext = &robustness2;
@@ -38121,7 +38251,8 @@ private:
     vk::PhysicalDeviceRayQueryFeaturesKHR ray_query{};
     ray_query.rayQuery = true;
     ray_query.pNext = &acceleration_structure;
-    device_info.pNext = &ray_query;
+    device_info.pNext = m_ray_query ? static_cast<void *>(&ray_query)
+                                    : static_cast<void *>(&mesh);
     vk::PhysicalDeviceFeatures device_features{};
     // The emulator requires and enables it; speculated buffer loads rely on it.
     device_features.robustBufferAccess = true;
@@ -38155,40 +38286,87 @@ private:
         VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
         VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
         VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
-        VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
         VK_KHR_MAINTENANCE_8_EXTENSION_NAME,
         VK_KHR_SHADER_CLOCK_EXTENSION_NAME,
         VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME,
         VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
-        VK_EXT_MESH_SHADER_EXTENSION_NAME,
-        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
-        VK_KHR_RAY_QUERY_EXTENSION_NAME};
+        VK_EXT_MESH_SHADER_EXTENSION_NAME};
+    if (pipeline_robustness_extension) {
+      device_extensions.push_back(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+    }
+    if (m_ray_query) {
+      device_extensions.push_back(
+          VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+      device_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+      device_extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    }
     // As the emulator does: GPU timestamps mapped onto the host clock.
-    for (const auto &extension :
-         m_physical_device.enumerateDeviceExtensionProperties().value) {
-      if (std::strcmp(extension.extensionName,
-                      VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0) {
-        device_extensions.push_back(
-            VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
-        m_calibrated_timestamps = true;
-      }
+    if (has(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+      device_extensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+      m_calibrated_timestamps = true;
     }
     if (m_rasterization_supported) {
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+      device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    }
+    // Feedback loops take both extensions or neither, as in the emulator.
+    if (m_feedback_loops) {
       device_extensions.push_back(
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
       device_extensions.push_back(
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
-      device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    }
+    {
+      std::string names;
+      for (const char *name : device_extensions) {
+        names += names.empty() ? "" : " ";
+        names += name;
+      }
+      std::printf("[host]    Device extensions requested: %s\n", names.c_str());
+    }
+    // A device without one of them (or one KYTY_TEST_WITHOUT takes away) would
+    // refuse the device with ErrorExtensionNotPresent.
+    for (const char *name : device_extensions) {
+      Require("VulkanHarness", "device extensions", has(name),
+              std::string("requested extension ") + name +
+                  " is not available on the device");
     }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.data();
-    RequireVk("VulkanHarness", "dispatch",
-              m_physical_device.createDevice(&device_info, nullptr, &m_device),
-              "vkCreateDevice");
+    const auto created =
+        m_physical_device.createDevice(&device_info, nullptr, &m_device);
+    if (created == vk::Result::eErrorExtensionNotPresent) {
+      // Names what the device lacks (the harness checks every extension it
+      // requests, so this means the device's list and its driver disagree).
+      for (const char *name : device_extensions) {
+        if (listed_extensions.count(name) == 0) {
+          std::printf("[host]    vkCreateDevice: the device does not list "
+                      "requested extension %s\n",
+                      name);
+        }
+      }
+    }
+    if (created == vk::Result::eErrorFeatureNotPresent) {
+      // The core feature structs by member index (the extension features are
+      // checked before they are requested).
+      PrintMissingFeatures("VkPhysicalDeviceFeatures", device_features,
+                           available_features, 0);
+      PrintMissingFeatures(
+          "VkPhysicalDeviceVulkan11Features", device_features11,
+          available_features11,
+          offsetof(VkPhysicalDeviceVulkan11Features, storageBuffer16BitAccess));
+      PrintMissingFeatures(
+          "VkPhysicalDeviceVulkan12Features", device_features12,
+          available_features12,
+          offsetof(VkPhysicalDeviceVulkan12Features, samplerMirrorClampToEdge));
+      PrintMissingFeatures(
+          "VkPhysicalDeviceVulkan13Features", device_features13,
+          available_features13,
+          offsetof(VkPhysicalDeviceVulkan13Features, robustImageAccess));
+    }
+    RequireVk("VulkanHarness", "dispatch", created, "vkCreateDevice");
     VULKAN_HPP_DEFAULT_DISPATCHER.init(m_device);
     if (const auto mode = TestRecordingMode(); mode != TestRecording::Off) {
       Libs::Graphics::VulkanRecording::Install();

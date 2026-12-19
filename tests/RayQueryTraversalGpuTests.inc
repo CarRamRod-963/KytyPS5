@@ -404,6 +404,11 @@
 
   void CheckRayQueryTraversal() {
     constexpr const char *name = "RayQueryTraversal";
+    if (!m_ray_query) {
+      std::printf("[host]    %-32s unavailable, skipped\n", name);
+      m_skipped_cases++;
+      return;
+    }
     static constexpr ShaderProfile profile{.maintenance8 = true, .ray_query = true};
     const auto program = RayQueryTraversalProgram();
 
