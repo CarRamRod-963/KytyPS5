@@ -473,6 +473,45 @@ void TestFormatRefusals() {
   Check(Diagnostics::FormatRefusalCounts(totals) ==
             ", formats refused for a wanted use: 3 images, 1 views (3 cases)",
         "refusal count text");
+  // Use lines: the first UsesPerCase images of a case are named, then none.
+  Diagnostics::FormatRefusals uses;
+  Check(!uses.RecordUse(146, "Bc5UnormBlock", FormatUse::Storage, 2, "2D", "a")
+             .has_value(),
+        "a use line before its case was recorded");
+  uint32_t use_lines = 0;
+  for (uint32_t i = 0; i < Diagnostics::FormatRefusals::UsesPerCase + 3; i++) {
+    (void)uses.Record(146, "Bc5UnormBlock", FormatUse::Storage, 2, "2D", "x");
+    if (auto line =
+            uses.RecordUse(146, "Bc5UnormBlock", FormatUse::Storage, 2, "2D",
+                           "image 4x4x1 at 0x10, from CS 1 image 0 of 1")) {
+      if (use_lines == 0) {
+        Check(*line == "Format refused use 1: Bc5UnormBlock for storage images "
+                       "(2D): image 4x4x1 at 0x10, from CS 1 image 0 of 1",
+              "use line");
+      }
+      use_lines++;
+    }
+  }
+  Check(use_lines == Diagnostics::FormatRefusals::UsesPerCase,
+        "use lines per case");
+  // Another case still gets its use lines, up to the total, then one closing
+  // line.
+  uint32_t total = use_lines;
+  bool use_closing = false;
+  for (uint32_t format = 0; format < Diagnostics::FormatRefusals::UseLineLimit;
+       format++) {
+    (void)uses.Record(format, "F", FormatUse::Sampled, 0, "", "x");
+    if (auto line =
+            uses.RecordUse(format, "F", FormatUse::Sampled, 0, "", "y")) {
+      if (Contains(*line, "more uses")) {
+        use_closing = true;
+      } else {
+        total++;
+      }
+    }
+  }
+  Check(total == Diagnostics::FormatRefusals::UseLineLimit && use_closing,
+        "use line limit");
   Diagnostics::FormatRefusals capped;
   uint32_t lines = 0;
   for (uint32_t format = 0; format < Diagnostics::FormatRefusals::LineLimit + 5;
