@@ -112,6 +112,31 @@ uint32_t EmitSubgroupLocalInvocationId(EmitterState& state) {
 	return state.lane_half == 0 ? value : EmitAddU32(state, value, ConstantU32(state, 32));
 }
 
+uint32_t EmitLaneGroupBallot(EmitterState& state, uint32_t ballot) {
+	if (!state.lane_groups) {
+		return ballot;
+	}
+	const auto group = EmitBinaryU32(state, spv::OpShiftRightLogical,
+	                                 EmitSubgroupLocalInvocationId(state), ConstantU32(state, 5));
+	const auto word  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpVectorExtractDynamic, TypeU32(state), word, ballot, group);
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, word,
+	                          ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0));
+	return result;
+}
+
+uint32_t EmitLaneGroupLane(EmitterState& state, uint32_t lane) {
+	if (!state.lane_groups) {
+		return lane;
+	}
+	return EmitBinaryU32(state, spv::OpBitwiseOr,
+	                     EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31)),
+	                     EmitBinaryU32(state, spv::OpBitwiseAnd,
+	                                   EmitSubgroupLocalInvocationId(state),
+	                                   ConstantU32(state, ~31u)));
+}
+
 uint32_t InputVariableForKind(const EmitterState& state, IR::StageInputKind kind) {
 	for (const auto& input: state.inputs) {
 		if (input.kind == kind) {
@@ -189,7 +214,7 @@ uint32_t EmitSubgroupLaneActiveBool(EmitterState& state, uint32_t lane) {
 	const auto active_ballot = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4), active_ballot,
 	                          ConstantU32(state, spv::ScopeSubgroup), ConstantBool(state, true));
-	return EmitBallotLaneActiveBool(state, active_ballot, lane);
+	return EmitBallotLaneActiveBool(state, EmitLaneGroupBallot(state, active_ballot), lane);
 }
 uint32_t EmitBallotLaneActiveBool(EmitterState& state, uint32_t active_ballot, uint32_t lane) {
 	const auto low = state.builder.AllocateId();

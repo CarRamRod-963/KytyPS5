@@ -175,6 +175,9 @@ struct ConfigOptions {
 	// On AMD GPUs, mesh shaders write Layer as a block member and allocate their outputs before
 	// the guest program (--no-mesh-layer-block, --no-mesh-outputs-at-entry: as on other GPUs).
 	bool                   mesh_layer_in_block             = true;
+	// Wave32 shaders of stages whose host subgroup may hold more than 32 lanes treat each group
+	// of 32 lanes as a guest wave (--no-wave32-lane-groups: one wave per subgroup, diagnostic).
+	bool                   wave32_lane_groups              = true;
 	bool                   mesh_outputs_at_entry           = true;
 	MeshLayerWindows       mesh_layer_windows              = MeshLayerWindows::Auto;
 	bool                   native_rt                   = false;
@@ -295,6 +298,7 @@ bool                  LogPipelineExecutables();
 bool                  RequiredLaneWidthsEnabled();
 bool                  SubgroupScopeFencesEnabled();
 bool                  MeshLayerInBlockEnabled();
+bool                  Wave32LaneGroupsEnabled();
 bool                  MeshOutputsAtEntryEnabled();
 MeshLayerWindows      GetMeshLayerWindows();
 bool NativeRtEnabled();

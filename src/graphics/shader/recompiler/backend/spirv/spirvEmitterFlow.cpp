@@ -123,6 +123,7 @@ uint32_t EmitSourceLaneActive(ValueEmitContext& ctx, uint32_t exec, uint32_t lan
 	if (ctx.half != 0) {
 		lane = EmitAndConstant(state, lane, 31);
 	}
+	lane = EmitLaneGroupLane(state, lane);
 	return EmitNative<spv::OpGroupNonUniformBallotBitExtract, IR::Type::U1>(state, scope, ballot,
 	                                                                        lane);
 }
@@ -787,9 +788,11 @@ void EmitBarrier(EmitterState& state) {
 }
 
 uint32_t EmitLaneId(EmitterState& state) {
-	return state.program.stage == ShaderType::TessellationControl
-	           ? EmitBuiltinU32(state, IR::StageInputKind::InvocationId, 0)
-	           : EmitSubgroupLocalInvocationId(state);
+	if (state.program.stage == ShaderType::TessellationControl) {
+		return EmitBuiltinU32(state, IR::StageInputKind::InvocationId, 0);
+	}
+	const auto lane = EmitSubgroupLocalInvocationId(state);
+	return state.lane_groups ? EmitAndConstant(state, lane, 31) : lane;
 }
 
 uint32_t EmitMeshDrawParameter(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -877,6 +880,23 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 		predicate = Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr,
 		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
 	}
+	if (ctx.state.lane_groups) {
+		// The branch of the caller's guest wave: the lanes of its group decide it.
+		auto&      state = ctx.state;
+		const auto word  = [&](uint32_t value) {
+			const auto ballot = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
+			    state, ConstantU32(state, spv::ScopeSubgroup), value);
+			const auto bits = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), bits,
+			                          EmitLaneGroupBallot(state, ballot), 0);
+			return bits;
+		};
+		const auto taken = word(predicate);
+		return zero
+		           ? Binary(state, spv::OpIEqual, TypeBool(state), taken,
+		                    word(ConstantBool(state, true)))
+		           : Binary(state, spv::OpINotEqual, TypeBool(state), taken, ConstantU32(state, 0));
+	}
 	const auto result = ctx.state.builder.AllocateId();
 	ctx.state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
 	                              TypeBool(ctx.state), result,
@@ -891,8 +911,9 @@ uint32_t EmitBallot(ValueEmitContext& ctx, IR::Value predicate) {
 uint32_t EmitLiveMask(EmitterState& state) {
 	const auto helper =
 	    EmitNative<spv::OpLoad, IR::Type::U1>(state, state.helper_invocation_variable);
-	return EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
-	    state, ConstantU32(state, spv::ScopeSubgroup), EmitLogicalNotBool(state, helper));
+	return EmitLaneGroupBallot(state, EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
+	                                      state, ConstantU32(state, spv::ScopeSubgroup),
+	                                      EmitLogicalNotBool(state, helper)));
 }
 
 uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -927,6 +948,12 @@ uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 		value = combine(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
 	}
 	const auto result = state.builder.AllocateId();
+	if (state.lane_groups) {
+		state.builder.AddFunction(
+		    reduce, TypeU32(state), result, ConstantU32(state, spv::ScopeSubgroup),
+		    spv::GroupOperationClusteredReduce, value, ConstantU32(state, 32));
+		return result;
+	}
 	state.builder.AddFunction(reduce, TypeU32(state), result,
 	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
 	                          value);
@@ -937,7 +964,9 @@ uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto hit   = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), hit,
-	                          EmitSubgroupLocalInvocationId(state), ctx.Arg(inst, 2));
+	                          state.lane_groups ? EmitLaneId(state)
+	                                            : EmitSubgroupLocalInvocationId(state),
+	                          ctx.Arg(inst, 2));
 	return EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, hit, ctx.Arg(inst, 1),
 	                                                ctx.Arg(inst, 0));
 }

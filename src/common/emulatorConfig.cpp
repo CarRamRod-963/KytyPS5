@@ -357,6 +357,10 @@ bool SubgroupScopeFencesEnabled() {
 	return g_config->subgroup_scope_fences;
 }
 
+bool Wave32LaneGroupsEnabled() {
+	return g_config->wave32_lane_groups;
+}
+
 bool MeshLayerInBlockEnabled() {
 	return g_config->mesh_layer_in_block;
 }

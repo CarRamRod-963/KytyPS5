@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/pipeline/scalarReadCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/subgroupPlan.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvDriverSimplify.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
@@ -257,22 +258,51 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 		                               ? "at entry with the declared maxima\n"
 		                               : "after the guest program (--no-mesh-outputs-at-entry)\n"));
 	}
-	return {.maintenance8             = graphics.maintenance8_enabled,
-	        .native_float_min_max     = vendor == 0x1002u,
-	        .ordered_float_min_max    = vendor == 0x10deu,
-	        .pack_half_rounds_to_zero = vendor == 0x1002u,
-	        .atomic_coherent_loads    = vendor == 0x1002u,
-	        .subgroup_scope_fences    = vendor == 0x1002u && Config::SubgroupScopeFencesEnabled(),
-	        .mesh_layer_in_block      = vendor == 0x1002u && Config::MeshLayerInBlockEnabled(),
-	        .mesh_outputs_at_entry    = vendor == 0x1002u && Config::MeshOutputsAtEntryEnabled(),
-	        .mesh_layer_windows       = graphics.mesh_layer_windows,
-	        .device_clock_period_ps   = graphics.device_clock_period_ps,
-	        .robust_buffer_access     = graphics.robust_buffer_access_enabled,
-	        .r8_srgb_views            = graphics.r8_srgb_views,
-	        .r8g8_srgb_views          = graphics.r8g8_srgb_views,
-	        .relaxed_float            = Config::RelaxedShaderFloatEnabled(),
-	        .ray_query                = graphics.ray_query_enabled,
-	        .driver_simplify          = !Config::ShaderSimplificationDisabled()};
+	const auto lane_groups = PlanWave32LaneGroups({.default_size = graphics.subgroup_size,
+	                                               .min_size     = graphics.min_subgroup_size,
+	                                               .max_size     = graphics.max_subgroup_size},
+	                                              graphics.graphics_required_subgroup_stages,
+	                                              graphics.compute_subgroup_size_control_enabled,
+	                                              Config::Wave32LaneGroupsEnabled());
+	if (static std::atomic_bool logged_groups = false;
+	    !logged_groups.exchange(true, std::memory_order_relaxed)) {
+		if (lane_groups.widest <= 32u) {
+			Log::WriteToConsoleAndLog("Wave32 lane groups: not needed (subgroups of at most 32 "
+			                          "lanes)\n");
+		} else if (!Config::Wave32LaneGroupsEnabled()) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Wave32 lane groups: off (--no-wave32-lane-groups); vertex and pixel subgroups may "
+			    "hold up to {} lanes\n",
+			    lane_groups.widest));
+		} else {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Wave32 lane groups: wave32 shaders treat each 32 lanes of a subgroup as one wave "
+			    "in vertex, domain and pixel stages{}{} (subgroups of up to {} lanes; mesh width "
+			    "{}, compute width {})\n",
+			    lane_groups.mesh ? ", mesh" : "", lane_groups.compute ? ", compute" : "",
+			    lane_groups.widest, lane_groups.mesh ? "not required" : "required",
+			    lane_groups.compute ? "not required" : "required"));
+		}
+	}
+	return {.maintenance8               = graphics.maintenance8_enabled,
+	        .native_float_min_max       = vendor == 0x1002u,
+	        .ordered_float_min_max      = vendor == 0x10deu,
+	        .pack_half_rounds_to_zero   = vendor == 0x1002u,
+	        .atomic_coherent_loads      = vendor == 0x1002u,
+	        .subgroup_scope_fences      = vendor == 0x1002u && Config::SubgroupScopeFencesEnabled(),
+	        .mesh_layer_in_block        = vendor == 0x1002u && Config::MeshLayerInBlockEnabled(),
+	        .mesh_outputs_at_entry      = vendor == 0x1002u && Config::MeshOutputsAtEntryEnabled(),
+	        .mesh_layer_windows         = graphics.mesh_layer_windows,
+	        .device_clock_period_ps     = graphics.device_clock_period_ps,
+	        .robust_buffer_access       = graphics.robust_buffer_access_enabled,
+	        .r8_srgb_views              = graphics.r8_srgb_views,
+	        .r8g8_srgb_views            = graphics.r8g8_srgb_views,
+	        .relaxed_float              = Config::RelaxedShaderFloatEnabled(),
+	        .ray_query                  = graphics.ray_query_enabled,
+	        .driver_simplify            = !Config::ShaderSimplificationDisabled(),
+	        .wave32_lane_groups         = lane_groups.graphics,
+	        .wave32_lane_groups_mesh    = lane_groups.mesh,
+	        .wave32_lane_groups_compute = lane_groups.compute};
 }
 
 bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,

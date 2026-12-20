@@ -2512,6 +2512,15 @@ bool g_subgroup_scope_fences = false;
 // mesh outputs are allocated at entry (AMD); KYTY_TEST_NO_MESH_LAYER_BLOCK=1
 // and KYTY_TEST_NO_MESH_OUTPUTS_AT_ENTRY=1 emit them as for other GPUs.
 bool g_mesh_layer_in_block = false;
+// Wave32 programs of stages that may run in wider subgroups treat each 32 lanes
+// as a guest wave (Profile::wave32_lane_groups, set as by the emulator where
+// the device has subgroups of more than 32 lanes;
+// KYTY_TEST_NO_WAVE32_LANE_GROUPS=1 leaves the rule off).
+// g_free_compute_subgroup_size: compute pipelines leave the subgroup size to
+// the driver (CheckWave32LaneGroups).
+bool g_wave32_lane_groups = false;
+bool g_wave32_lane_groups_mesh = false;
+bool g_free_compute_subgroup_size = false;
 bool g_mesh_outputs_at_entry = false;
 // The test device keeps 3 bits of a mesh shader's Layer (ProbeMeshLayer, set by
 // MeshLayerProbe).
@@ -2596,6 +2605,8 @@ DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
   ret.atomic_coherent_loads |= g_atomic_coherent_loads;
   ret.subgroup_scope_fences |= g_subgroup_scope_fences;
   ret.mesh_layer_in_block |= g_mesh_layer_in_block;
+  ret.wave32_lane_groups |= g_wave32_lane_groups;
+  ret.wave32_lane_groups_mesh |= g_wave32_lane_groups_mesh;
   ret.mesh_outputs_at_entry |= g_mesh_outputs_at_entry;
   ret.mesh_layer_windows |= g_mesh_layer_windows;
   return ret;
@@ -32824,7 +32835,8 @@ public:
     required_size.requiredSubgroupSize =
         RequiredComputeSubgroupSize(m_subgroup_plan, m_subgroup_device,
                                     compiled.program.wave_size, SubgroupSize());
-    if (required_size.requiredSubgroupSize != 0) {
+    if (required_size.requiredSubgroupSize != 0 &&
+        !g_free_compute_subgroup_size) {
       stage.pNext = &required_size;
     }
 
@@ -38874,6 +38886,13 @@ private:
           properties.properties.vendorID == 0x1002u &&
           std::getenv("KYTY_TEST_NO_MESH_OUTPUTS_AT_ENTRY") == nullptr;
       m_amd_vendor = properties.properties.vendorID == 0x1002u;
+      {
+        const auto groups = PlanWave32LaneGroups(
+            m_subgroup_device, 0, m_subgroup_plan.compute_size_control,
+            std::getenv("KYTY_TEST_NO_WAVE32_LANE_GROUPS") == nullptr);
+        g_wave32_lane_groups = groups.graphics;
+        g_wave32_lane_groups_mesh = groups.mesh;
+      }
       if (m_subgroup_plan.compute_size_control) {
         device_features13.subgroupSizeControl = true;
         std::printf("[host]    Compute pipelines require the subgroup size "
@@ -39657,6 +39676,155 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
 // coordinates: 17 at pixel 0, 19 at pixel 1, 49 and 51 below. Vendor-dependent
 // answers (ballots and shuffles over helpers) are printed with the device;
 // only what Vulkan guarantees for quad operations is required.
+// Wave32 programs in host subgroups of more than 32 lanes (AMD runs vertex and
+// pixel shaders 64 lanes wide and cannot be told otherwise): each 32 lanes are
+// one guest wave. Compute pipelines here leave the width to the driver, so a
+// 64-lane device runs two guest waves of the 64-thread workgroup in one
+// subgroup, as it does for vertex shaders. Every lane stores what its own guest
+// wave computes: the lane (V_MBCNT), the VCC of a compare (ballot), the first
+// active lane's value, a fixed lane's value, a lane write and a VCCZ branch.
+TestCase Wave32LaneGroupCase(const ShaderProfile *profile) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "Wave32LaneGroups";
+  std::vector<u32> code;
+  // v2 = ~0, v4 = 0; v5 = mbcnt_lo(~0, 0) = the lane in the guest wave.
+  AppendVMovLiteral(&code, 2, 0xffffffffu);
+  code.push_back(EncodeVop1(0x01, 4, InlineU32(0)));
+  code.push_back(EncodeVop2(0x23, 5, Vgpr(2), 4));
+  AppendStoreVgprAtLaneDwordOffset(&code, 5, 0, 0);
+  // VCC = threads below 40: all of wave 0, lanes 0-7 of wave 1.
+  code.push_back(EncodeVopc(0xc4, InlineU32(40), 0));
+  code.push_back(EncodeVop1(0x01, 6, 106));
+  AppendStoreVgprAtLaneDwordOffset(&code, 6, 0, 64);
+  // EXEC = threads with (id & 7) == 5; readfirstlane of the thread id.
+  code.push_back(EncodeVop2(0x1b, 7, InlineU32(7), 0));
+  code.push_back(EncodeVopc(0xc2, InlineU32(5), 7));
+  code.push_back(EncodeSop1(0x3c, 8, 106));
+  code.push_back(EncodeVop1(0x02, 9, Vgpr(0)));
+  code.push_back(EncodeSMovB32(126, 8));
+  AppendStoreSgprAtLaneDwordOffset(&code, 9, 0, 128);
+  // readlane lane 7 of the thread id.
+  AppendVop3(&code, 0x360, 10, Vgpr(0), InlineU32(7));
+  AppendStoreSgprAtLaneDwordOffset(&code, 10, 0, 192);
+  // writelane 9 into lane 3 of v10 = 0.
+  code.push_back(EncodeVop1(0x01, 10, InlineU32(0)));
+  AppendVop3(&code, 0x361, 10, InlineU32(9), InlineU32(3));
+  AppendStoreVgprAtLaneDwordOffset(&code, 10, 0, 256);
+  // s11 = 1 unless VCC (threads >= 32) is zero in the guest wave.
+  code.push_back(EncodeSMovB32(11, InlineU32(0)));
+  code.push_back(EncodeVopc(0xc3, InlineU32(32), 0));
+  code.push_back(EncodeSopp(0x06, 1));
+  code.push_back(EncodeSMovB32(11, InlineU32(1)));
+  AppendStoreSgprAtLaneDwordOffset(&code, 11, 0, 320);
+  AppendEnd(&code);
+  test.code = std::move(code);
+  for (u32 part = 0; part < 6; part++) {
+    for (u32 thread = 0; thread < 64; thread++) {
+      const u32 lane = thread % 32u;
+      const u32 wave_base = thread & ~31u;
+      u32 value = 0;
+      switch (part) {
+      case 0:
+        value = lane;
+        break;
+      case 1:
+        value = wave_base == 0 ? 0xffffffffu : 0xffu;
+        break;
+      case 2:
+        value = wave_base + 5u;
+        break;
+      case 3:
+        value = wave_base + 7u;
+        break;
+      case 4:
+        value = lane == 3u ? 9u : 0u;
+        break;
+      default:
+        value = wave_base == 0 ? 0u : 1u;
+        break;
+      }
+      test.expected.push_back(value);
+    }
+  }
+  test.opcodes = {O::V_MOV_B32,           O::V_MBCNT_LO_U32_B32,
+                  O::V_CMP_GT_U32,        O::V_AND_B32,
+                  O::V_CMP_EQ_U32,        O::S_AND_SAVEEXEC_B32,
+                  O::V_READFIRSTLANE_B32, O::V_READLANE_B32,
+                  O::V_WRITELANE_B32,     O::V_CMP_LE_U32,
+                  O::S_CBRANCH_VCCZ,      O::S_MOV_B32,
+                  O::BUFFER_STORE_DWORD,  O::S_ENDPGM};
+  test.profile = profile;
+  test.has_compute_info = true;
+  test.compute_info.wave_size = 32;
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  return test;
+}
+
+void CheckWave32LaneGroups(VulkanHarness *vulkan) {
+  static const ShaderProfile groups{
+      .maintenance8 = true,
+      .wave32_lane_groups_compute =
+          std::getenv("KYTY_TEST_NO_WAVE32_LANE_GROUPS") == nullptr};
+  // The emitted form: a wave32 vertex shader's ballots, votes and lanes come
+  // from its group of 32 host lanes.
+  {
+    const char *name = "Wave32LaneGroupEmission";
+    std::vector<u32> code;
+    AppendVMovLiteral(&code, 2, 0xffffffffu);
+    code.push_back(EncodeVop1(0x01, 4, InlineU32(0)));
+    code.push_back(EncodeVop2(0x23, 5, Vgpr(2), 4));
+    code.push_back(EncodeVopc(0xc4, InlineU32(20), 5));
+    code.push_back(EncodeSopp(0x06, 1));
+    code.push_back(EncodeVop1(0x01, 5, InlineU32(1)));
+    code.push_back(EncodeExp0(0x0c, 0xf));
+    code.push_back(EncodeExp1(5, 5, 5, 5));
+    AppendEnd(&code);
+    ShaderVertexInputInfo vertex{};
+    for (const bool on : {false, true}) {
+      ShaderRecompiler::CompileOptions options;
+      options.stage = ShaderType::Vertex;
+      options.wave_size = 32;
+      ShaderProfile profile{.maintenance8 = true, .wave32_lane_groups = on};
+      options.profile = &profile;
+      options.input_info.vertex = &vertex;
+      auto translated = ShaderRecompiler::TranslateProgram(code, options);
+      auto result =
+          ShaderRecompiler::CompileProgram(std::move(translated), options, {});
+      ValidateSpirv(name, result.spirv);
+      spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+      std::string text;
+      Require(name, "disassembly", tools.Disassemble(result.spirv, &text),
+              "failed to disassemble");
+      const bool grouped =
+          text.find("OpVectorExtractDynamic") != std::string::npos &&
+          text.find("SubgroupLocalInvocationId") != std::string::npos;
+      const bool votes =
+          text.find("OpGroupNonUniformAny") != std::string::npos ||
+          text.find("OpGroupNonUniformAll") != std::string::npos;
+      Require(name, on ? "grouped" : "ungrouped",
+              on ? grouped && !votes : !grouped,
+              on ? "a wave32 vertex shader read ballots or votes of the whole "
+                   "host subgroup"
+                 : "the rule changed a program it does not apply to");
+    }
+    std::printf("[compute] %-32s ok\n", name);
+  }
+  if (vulkan == nullptr) {
+    return;
+  }
+  std::printf("[host]    Wave32 lane groups: device subgroups of %u lanes, "
+              "compute width left to the driver, rule %s\n",
+              vulkan->SubgroupSize(),
+              groups.wave32_lane_groups_compute ? "on" : "off");
+  g_free_compute_subgroup_size = true;
+  RunCase(vulkan, Wave32LaneGroupCase(&groups));
+  g_free_compute_subgroup_size = false;
+}
+
 void CheckHelperInvocations(VulkanHarness &vulkan) {
   constexpr const char *name = "HelperInvocations";
   if (!vulkan.RasterizationSupported() ||
@@ -77649,6 +77817,11 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsObjectPrimitiveId(true));
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--wave32-lane-groups-only") == 0) {
+    VulkanHarness vulkan;
+    CheckWave32LaneGroups(&vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--helper-invocations-only") == 0) {
     VulkanHarness vulkan;
     CheckHelperInvocations(vulkan);
@@ -78681,6 +78854,7 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, test);
   }
   CheckHelperInvocations(vulkan);
+  CheckWave32LaneGroups(&vulkan);
   CheckMeshOutputEmission();
   vulkan.CheckMeshLayers();
   vulkan.CheckGpuSuspendPoint();

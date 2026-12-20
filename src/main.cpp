@@ -156,6 +156,11 @@ static void PrintUsage() {
 	         "                                       ordered atomics of other GPUs, which AMD's\n"
 	         "                                       compiler turns into workgroup barriers\n"
 	         "                                       (diagnostic). Default: off.\n");
+	::printf(
+	    "  --no-wave32-lane-groups              Run a wave32 shader as one guest wave per host\n"
+	    "                                       subgroup also where the subgroup holds more\n"
+	    "                                       than 32 lanes (AMD vertex and pixel shaders;\n"
+	    "                                       diagnostic). Default: off.\n");
 	::printf("  --no-mesh-layer-block                On AMD GPUs, declare a mesh shader's Layer\n"
 	         "                                       output as its own array, which AMD's\n"
 	         "                                       compiler crashes on (diagnostic).\n"
@@ -404,6 +409,7 @@ static constexpr Flag FLAGS[] = {
     {"--no-required-lane-widths", &ConfigOptions::required_lane_widths, false},
     {"--no-subgroup-scope-fences", &ConfigOptions::subgroup_scope_fences, false},
     {"--no-mesh-layer-block", &ConfigOptions::mesh_layer_in_block, false},
+    {"--no-wave32-lane-groups", &ConfigOptions::wave32_lane_groups, false},
     {"--no-mesh-outputs-at-entry", &ConfigOptions::mesh_outputs_at_entry, false},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
