@@ -58,9 +58,24 @@ struct Profile {
 	bool ray_query = false;
 	// Emitted modules go through SimplifyForDriver (see SimplifiesForDriver).
 	bool driver_simplify = true;
+	// The host subgroup of a stage may hold more lanes than a wave32 guest wave (AMD runs vertex
+	// and pixel shaders 64 lanes wide; their width cannot be required). A wave32 program of such a
+	// stage then treats each group of 32 host lanes as a guest wave: the guest lane is the host
+	// lane % 32, and EXEC words, ballots, votes, lane reads and reductions stay inside the
+	// caller's group. The emitted code works for any host width. wave32_lane_groups covers the
+	// vertex, export, local, domain and pixel stages; the other two compute and mesh stages
+	// whose width is not required.
+	bool wave32_lane_groups         = false;
+	bool wave32_lane_groups_mesh    = false;
+	bool wave32_lane_groups_compute = false;
 };
 
 inline constexpr Profile DefaultProfile {};
+
+// Whether a program's host subgroup is split into groups of 32 lanes, one guest wave each
+// (Profile::wave32_lane_groups). Hull shaders read their lane from the invocation ID and are not
+// covered.
+bool UsesLaneGroups(const IR::Program& program, const Profile& profile, uint32_t lane_count);
 
 // Resets and writes backend IDs and descriptor indices; do not emit the same program concurrently.
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,

@@ -133,6 +133,9 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// A wave32 program whose host subgroup may hold several guest waves (Profile::
+	// wave32_lane_groups): each group of 32 host lanes is one guest wave.
+	bool lane_groups = false;
 	// Profile::subgroup_scope_fences for a workgroup of more than one host subgroup.
 	bool                                             subgroup_scope_fences = false;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
@@ -363,6 +366,11 @@ uint32_t MrtOutputType(EmitterState& state, uint32_t index);
 uint32_t ConstantU32(EmitterState& state, uint32_t value);
 
 uint32_t EmitSubgroupLocalInvocationId(EmitterState& state);
+// The ballot word of the caller's lane group in word 0 (EmitterState::lane_groups); the ballot
+// itself otherwise.
+uint32_t EmitLaneGroupBallot(EmitterState& state, uint32_t ballot);
+// A lane of the caller's guest wave as a host lane: the same lane of the caller's group.
+uint32_t EmitLaneGroupLane(EmitterState& state, uint32_t lane);
 
 [[noreturn]] void ExitDescriptorBindingFailure(const EmitterState&       state,
                                                IR::DescriptorBindingKind kind, uint32_t resource,

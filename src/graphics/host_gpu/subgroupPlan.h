@@ -119,6 +119,34 @@ constexpr uint32_t RequiredGraphicsSubgroupSize(const GraphicsSubgroupPlan& plan
 	return size >= device.min_size && size <= device.max_size ? size : 0u;
 }
 
+// Which wave32 programs treat each group of 32 host lanes as a guest wave
+// (Spirv::Profile::wave32_lane_groups): those of stages that may run in subgroups of more than 32
+// lanes. Vertex, domain and pixel stages cannot require a width, so they may whenever the device
+// has wider subgroups (AMD runs them 64 lanes wide); mesh and compute stages only where their
+// width is not required. The emitted code works for any width, so a stage the driver runs 32 lanes
+// wide after all is still correct.
+struct Wave32LaneGroupPlan {
+	bool graphics = false;
+	bool mesh     = false;
+	bool compute  = false;
+	// The widest subgroup any stage may run in.
+	uint32_t widest = 0;
+};
+
+constexpr Wave32LaneGroupPlan PlanWave32LaneGroups(const SubgroupDevice& device,
+                                                   uint32_t              required_graphics_stages,
+                                                   bool compute_size_control, bool enabled) {
+	Wave32LaneGroupPlan plan;
+	plan.widest = device.default_size > device.max_size ? device.default_size : device.max_size;
+	if (!enabled || plan.widest <= 32u) {
+		return plan;
+	}
+	plan.graphics = true;
+	plan.mesh     = (required_graphics_stages & SubgroupStageMesh) == 0u;
+	plan.compute  = !compute_size_control;
+	return plan;
+}
+
 // The user's choice for the maximal reconvergence request (--maximal-reconvergence).
 enum class MaximalReconvergenceRequest { Auto, On, Off };
 

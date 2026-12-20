@@ -477,7 +477,7 @@ uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
 	                          other_half == nullptr || half == 0 ? Def(predicate)
 	                                                             : other_half->Def(predicate));
 	if (other_half == nullptr) {
-		return low;
+		return EmitLaneGroupBallot(state, low);
 	}
 	const auto high      = state.builder.AllocateId();
 	const auto low_word  = state.builder.AllocateId();
@@ -540,8 +540,16 @@ uint32_t ValueEmitContext::ExistingLaneAtOrBelow(uint32_t lane) {
 		    Binary(state, spv::OpUGreaterThanEqual, boolean, lane, ConstantU32(state, base + 31u));
 		const auto inside =
 		    Binary(state, spv::OpUGreaterThanEqual, boolean, lane, ConstantU32(state, base));
-		const auto mask = Select(state, u32, full, ConstantU32(state, UINT32_MAX),
-		                         Select(state, u32, inside, partial, ConstantU32(state, 0)));
+		auto mask = Select(state, u32, full, ConstantU32(state, UINT32_MAX),
+		                   Select(state, u32, inside, partial, ConstantU32(state, 0)));
+		if (state.lane_groups) {
+			// Only lanes of the caller's guest wave (its group of 32 host lanes).
+			const auto own =
+			    Binary(state, spv::OpIEqual, boolean,
+			           EmitBinaryU32(state, spv::OpShiftRightLogical, lane, ConstantU32(state, 5)),
+			           ConstantU32(state, word));
+			mask = Select(state, u32, own, partial, ConstantU32(state, 0));
+		}
 		masked[word]    = EmitBinaryU32(state, spv::OpBitwiseAnd, bits, mask);
 		any = word == 0u ? masked[word] : EmitBinaryU32(state, spv::OpBitwiseOr, any, masked[word]);
 	}
@@ -570,6 +578,7 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 			lane = EmitBinaryU32(state, spv::OpBitwiseAnd, lane,
 			                     EmitBinaryU32(state, spv::OpISub, size, ConstantU32(state, 1)));
 		}
+		lane = EmitLaneGroupLane(state, lane);
 		if (state.program.stage == ShaderType::Pixel) lane = ExistingLaneAtOrBelow(lane);
 		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, low, scope, Arg(inst, index),
 		                          lane);

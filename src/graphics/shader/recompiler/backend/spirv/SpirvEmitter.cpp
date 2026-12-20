@@ -47,6 +47,7 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u
 	        ? 2u
 	        : 1u;
+	state.lane_groups = UsesLaneGroups(program, profile, state.lane_count);
 	state.subgroup_scope_fences =
 	    profile.subgroup_scope_fences && workgroup != nullptr &&
 	    WorkgroupSpansSubgroups(program.stage, *workgroup, program.wave_size, state.lane_count);
@@ -56,6 +57,21 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	                            "main", state.interface_variables);
 
 	return state.builder.Build();
+}
+
+bool UsesLaneGroups(const IR::Program& program, const Profile& profile, uint32_t lane_count) {
+	if (program.wave_size != 32u || lane_count != 1u) {
+		return false;
+	}
+	switch (program.stage) {
+		case ShaderType::Vertex:
+		case ShaderType::Pixel:
+		case ShaderType::Local:
+		case ShaderType::TessellationEvaluation: return profile.wave32_lane_groups;
+		case ShaderType::Mesh: return profile.wave32_lane_groups_mesh;
+		case ShaderType::Compute: return profile.wave32_lane_groups_compute;
+		default: return false;
+	}
 }
 
 void SetMaximalReconvergence(bool enabled) {
