@@ -369,6 +369,10 @@ bool MeshOutputsAtEntryEnabled() {
 	return g_config->mesh_outputs_at_entry;
 }
 
+MeshLayerWindows GetMeshLayerWindows() {
+	return g_config->mesh_layer_windows;
+}
+
 bool LogPipelineExecutables() {
 	return g_config->log_pipeline_executables;
 }

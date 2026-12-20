@@ -1120,6 +1120,13 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
+static bool WritesLayer(const ShaderStageRuntime& stage) {
+	return stage.program != nullptr &&
+	       std::ranges::any_of(stage.program->info.outputs, [](const auto& output) {
+		       return output.kind == ShaderRecompiler::IR::StageOutputKind::Layer;
+	       });
+}
+
 static bool StageWritesMemory(const ShaderStageRuntime& stage) {
 	const auto& program = *stage.program;
 	const auto& info    = program.info;
@@ -1348,6 +1355,33 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                        buffer.GetRegisters().GetUserClipPlanes().data());
 	}
 
+	// Layered mesh draws where the driver keeps 3 bits of the Layer: one pass per window of 8
+	// layers, unless the draw writes memory (each pass would repeat it).
+	uint32_t layer_windows = 0;
+	if (mesh_active && m_context.GetGraphics().mesh_layer_windows &&
+	    WritesLayer(vertex_stages.back().stage)) {
+		uint32_t window = UINT32_MAX;
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+		                        PushData::MeshLayerWindowDword * sizeof(uint32_t), sizeof(window),
+		                        &window);
+		if (rendering.num_layers > 8u) {
+			if (std::ranges::none_of(
+			        vertex_stages,
+			        [](const auto& stage) { return StageWritesMemory(stage.stage); }) &&
+			    !(state.ps_active && StageWritesMemory(state.ps_input_info.stage))) {
+				layer_windows = (rendering.num_layers + 7u) / 8u;
+			} else {
+				static std::atomic_bool warned = false;
+				if (!warned.exchange(true, std::memory_order_relaxed)) {
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "Mesh shaders: MS {:016x} writes memory and draws into {} layers: drawn "
+					    "once, layers past 7 wrap on this driver\n",
+					    vertex_stages.back().stage.program->shader_hash, rendering.num_layers));
+				}
+			}
+		}
+	}
+
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
 	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), state.depth_info,
 	                           rendering);
@@ -1371,56 +1405,90 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (emit.indirect_source != nullptr || emit.indirect.address != 0) {
 		buffer.OrderIndirectReads();
 	}
-	buffer.BeginRendering(rendering);
-	buffer.BindGraphicsPipeline(pipeline.pipeline);
-	auto&         occlusion_queries = m_context.GetOcclusionQueries();
-	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
-	{
-		CommandLog::Command noted {};
-		noted.shader0 = vertex_stages.back().stage.program != nullptr
-		                    ? vertex_stages.back().stage.program->shader_hash
-		                    : 0;
-		noted.shader1 = state.ps_active && state.ps_input_info.stage.program != nullptr
-		                    ? state.ps_input_info.stage.program->shader_hash
-		                    : 0;
-		if (mesh_task) {
-			noted.kind = CommandLog::Kind::DrawMeshIndirect;
-			noted.x    = emit.indirect.count;
-		} else if (mesh_active) {
-			noted.kind = CommandLog::Kind::DrawMesh;
-			noted.x    = mesh_groups;
-			noted.y    = draw.instance_count;
-			noted.z    = 1;
-		} else if (emit.indirect_source != nullptr) {
-			noted.kind = CommandLog::Kind::DrawIndirect;
-			noted.x    = emit.indirect_source->max_draw_count;
-		} else if (args_buffer.first != nullptr) {
-			noted.kind = CommandLog::Kind::DrawIndirect;
-			noted.x    = emit.indirect.count;
-		} else {
-			noted.kind = draw.indexed ? CommandLog::Kind::DrawIndexed : CommandLog::Kind::Draw;
-			noted.x    = draw.index_count;
-			noted.y    = draw.instance_count;
+	auto&      occlusion_queries = m_context.GetOcclusionQueries();
+	const auto record            = [&](const RenderState& pass) {
+		buffer.BeginRendering(pass);
+		buffer.BindGraphicsPipeline(pipeline.pipeline);
+		const int32_t occlusion_query = occlusion_queries.Begin(vk_buffer);
+		{
+			CommandLog::Command noted {};
+			noted.shader0 = vertex_stages.back().stage.program != nullptr
+			                    ? vertex_stages.back().stage.program->shader_hash
+			                    : 0;
+			noted.shader1 = state.ps_active && state.ps_input_info.stage.program != nullptr
+			                    ? state.ps_input_info.stage.program->shader_hash
+			                    : 0;
+			if (mesh_task) {
+				noted.kind = CommandLog::Kind::DrawMeshIndirect;
+				noted.x    = emit.indirect.count;
+			} else if (mesh_active) {
+				noted.kind = CommandLog::Kind::DrawMesh;
+				noted.x    = mesh_groups;
+				noted.y    = draw.instance_count;
+				noted.z    = 1;
+			} else if (emit.indirect_source != nullptr) {
+				noted.kind = CommandLog::Kind::DrawIndirect;
+				noted.x    = emit.indirect_source->max_draw_count;
+			} else if (args_buffer.first != nullptr) {
+				noted.kind = CommandLog::Kind::DrawIndirect;
+				noted.x    = emit.indirect.count;
+			} else {
+				noted.kind = draw.indexed ? CommandLog::Kind::DrawIndexed : CommandLog::Kind::Draw;
+				noted.x    = draw.index_count;
+				noted.y    = draw.instance_count;
+			}
+			NoteBindless(noted);
+			buffer.Note(vk_buffer, noted);
 		}
-		NoteBindless(noted);
-		buffer.Note(vk_buffer, noted);
-	}
-	if (mesh_task) {
-		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
-	} else if (mesh_active) {
-		vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
-	} else if (emit.indirect_source != nullptr) {
-		EmitIndirectDraw(vk_buffer, *emit.indirect_source, indirect_binding);
-	} else if (args_buffer.first == nullptr) {
-		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
-	} else if (draw.indexed) {
-		vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
-		                              emit.indirect.count, emit.indirect.stride);
+		if (mesh_task) {
+			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+		} else if (mesh_active) {
+			vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
+		} else if (emit.indirect_source != nullptr) {
+			EmitIndirectDraw(vk_buffer, *emit.indirect_source, indirect_binding);
+		} else if (args_buffer.first == nullptr) {
+			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+		} else if (draw.indexed) {
+			vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
+			                              emit.indirect.count, emit.indirect.stride);
+		} else {
+			vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
+			                       emit.indirect.count, emit.indirect.stride);
+		}
+		occlusion_queries.End(vk_buffer, occlusion_query);
+	};
+	if (layer_windows == 0) {
+		record(rendering);
 	} else {
-		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
-		                       emit.indirect.count, emit.indirect.stride);
+		// The driver keeps 3 bits of a mesh shader's Layer: each window views 8 layers of the
+		// targets, and the mesh stage draws only its primitives there
+		// (Profile::mesh_layer_windows).
+		auto& cache = m_context.GetTextureCache();
+		for (uint32_t window = 0; window < layer_windows; window++) {
+			auto       pass  = rendering;
+			const auto first = window * 8u;
+			pass.num_layers  = std::min(8u, rendering.num_layers - first);
+			const auto view  = [&](ImageId id, ImageViewInfo info) {
+				info.type = vk::ImageViewType::e2DArray;
+				info.base_layer += first;
+				info.layer_count = pass.num_layers;
+				return cache.FindTargetView(id, info);
+			};
+			for (uint32_t i = 0; i < state.color_count; i++) {
+				const auto& target = state.color_info[i];
+				pass.color_attachments[target.target_slot].image_view =
+				    view(target.image_id, target.desc.view_info);
+			}
+			if (state.depth_info.image_id) {
+				pass.depth_stencil_attachment.image_view =
+				    view(state.depth_info.image_id, state.depth_info.desc.view_info);
+			}
+			vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+			                        PushData::MeshLayerWindowDword * sizeof(uint32_t),
+			                        sizeof(window), &window);
+			record(pass);
+		}
 	}
-	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 

@@ -73,6 +73,9 @@ struct GraphicContext {
 	bool                               pipeline_creation_cache_control_enabled = false;
 	bool                               supports_block_texel_view              = false;
 	bool                                      mesh_shader_enabled                   = false;
+	// Layered mesh draws are drawn once per window of 8 layers: the driver keeps only the low
+	// 3 bits of a mesh shader's Layer (startup probe, --mesh-layer-windows).
+	bool                                      mesh_layer_windows                    = false;
 	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};
 	// Descriptor indexing with update-after-bind sampled images (BindlessTable), and the
 	// table's set layout once a renderer created it.

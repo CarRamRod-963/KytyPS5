@@ -34,6 +34,7 @@
 #include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
+#include "graphics/host_gpu/meshLayerProbe.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/dccRetile.h"
@@ -2512,6 +2513,9 @@ bool g_subgroup_scope_fences = false;
 // and KYTY_TEST_NO_MESH_OUTPUTS_AT_ENTRY=1 emit them as for other GPUs.
 bool g_mesh_layer_in_block = false;
 bool g_mesh_outputs_at_entry = false;
+// The test device keeps 3 bits of a mesh shader's Layer (ProbeMeshLayer, set by
+// MeshLayerProbe).
+bool g_mesh_layer_windows = false;
 // Enable VK_AMD_shader_info on AMD devices (--one-wave-ordering-only or
 // KYTY_TEST_AMD_SHADER_INFO=1): with it, AMD's driver refuses some pipelines
 // it builds without it (DsReadWriteVariants, ErrorUnknown).
@@ -2593,6 +2597,7 @@ DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
   ret.subgroup_scope_fences |= g_subgroup_scope_fences;
   ret.mesh_layer_in_block |= g_mesh_layer_in_block;
   ret.mesh_outputs_at_entry |= g_mesh_outputs_at_entry;
+  ret.mesh_layer_windows |= g_mesh_layer_windows;
   return ret;
 }
 
@@ -36647,16 +36652,64 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
-  // Instances 0..3 of a translated mesh program each write their instance as
-  // the render-target array index; every layer of a 4-layer target holds its
-  // instance's colour on the left half, where the allocated primitive lies,
-  // and nothing on the right half, where the primitive the guest did not
-  // allocate lies. On other GPUs the AMD form (block member Layer, outputs at
-  // entry) is drawn as well.
-  void CheckMeshLayers(u32 layers) {
-    const std::string label = "MeshLayers" + std::to_string(layers);
+  // Where a mesh shader's Layer lands on this device (ProbeMeshLayer): AMD's
+  // RDNA2 driver keeps 3 bits of it, NVIDIA's the whole value. The emitter's
+  // and the renderer's layer windows follow it.
+  void CheckMeshLayerProbe() {
+    constexpr const char *name = "MeshLayerProbe";
+    const auto result =
+        ProbeMeshLayer(m_physical_device, m_device, m_queue, m_queue_family);
+    Require(name, "probe", result != MeshLayerProbeResult::Failed,
+            "the probe draw failed");
+    const bool wraps = result == MeshLayerProbeResult::Wraps;
+    std::printf("[gpu]     %-32s %s\n", name,
+                wraps ? "Layer wraps at 8 (layer windows)"
+                      : "full Layer range");
+    Require(name, "NVIDIA", !(wraps && !m_amd_vendor),
+            "a non-AMD device wraps the mesh Layer");
+    g_mesh_layer_windows = wraps;
+    int probes = 0;
+    const auto count = [&] {
+      ++probes;
+      return result;
+    };
+    using Mode = Config::MeshLayerWindows;
+    const auto decide = [&](Mode mode, bool mesh, uint32_t vendor) {
+      return DecideMeshLayerWindows(mode, mesh, vendor, count).enabled;
+    };
+    Require(name, "decision",
+            decide(Mode::Auto, true, 0x1002u) == wraps &&
+                !decide(Mode::Auto, true, 0x10deu) &&
+                decide(Mode::On, true, 0x10deu) &&
+                !decide(Mode::Off, true, 0x1002u) &&
+                !decide(Mode::On, false, 0x1002u) && probes == 1,
+            "--mesh-layer-windows decided against the probe or probed twice");
+  }
+
+  struct MeshLayersCase {
+    u32 layers = 4;
+    bool depth = false; // a depth target of as many layers, written 0
+    bool clear = false; // the pass clears the colour target to 7
+    bool volume =
+        false; // a 3D image drawn through 2D-array views of its slices
+  };
+
+  // A translated mesh program draws `layers` instances that each write their
+  // instance as the render-target array index and colour; every layer must hold
+  // its instance's colour on the left half, where the allocated primitive
+  // lies, and the clear value on the right half, where the primitive the guest
+  // did not allocate lies. The pixel stage outputs the Layer it reads in z. On
+  // a device that keeps 3 bits of the Layer, targets of more than 8 layers are
+  // drawn once per window of 8 layers (Profile::mesh_layer_windows), as
+  // RenderExecutor does. Other GPUs also draw the AMD form.
+  void CheckMeshLayers(const MeshLayersCase &test) {
+    const std::string label = "MeshLayers" + std::to_string(test.layers) +
+                              (test.depth ? "Depth" : "") +
+                              (test.clear ? "Clear" : "") +
+                              (test.volume ? "Volume" : "");
     const char *name = label.c_str();
     constexpr u32 width = 8;
+    const u32 layers = test.layers;
     std::vector<ShaderRecompiler::Spirv::Profile> profiles{
         DeviceProfile(Maintenance8Profile)};
     if (!m_amd_vendor) {
@@ -36664,20 +36717,20 @@ public:
                           .mesh_layer_in_block = true,
                           .mesh_outputs_at_entry = true});
     }
-    // Flat colour from location 0.
+    // Flat colour from location 0, with the Layer the pixel stage reads in z.
     const auto fragment_spirv = [] {
       using ShaderRecompiler::Spirv::Builder;
       Builder b;
       const auto void_type = b.Type(spv::OpTypeVoid);
       const auto float_type = b.Type(spv::OpTypeFloat, 32);
       const auto vec4_type = b.Type(spv::OpTypeVector, float_type, 4);
+      const auto int_type = b.Type(spv::OpTypeInt, 32, 1);
       const auto in_color = b.DefineGlobalVariable(
           b.Type(spv::OpTypePointer, spv::StorageClassInput, vec4_type),
           spv::StorageClassInput);
       const auto out_color = b.DefineGlobalVariable(
           b.Type(spv::OpTypePointer, spv::StorageClassOutput, vec4_type),
           spv::StorageClassOutput);
-      const auto int_type = b.Type(spv::OpTypeInt, 32, 1);
       const auto in_layer = b.DefineGlobalVariable(
           b.Type(spv::OpTypePointer, spv::StorageClassInput, int_type),
           spv::StorageClassInput);
@@ -36702,8 +36755,6 @@ public:
                     spv::FunctionControlMaskNone,
                     b.Type(spv::OpTypeFunction, void_type));
       b.AddFunction(spv::OpLabel, b.AllocateId());
-      // x keeps the instance the mesh stage wrote; z takes the Layer the pixel
-      // stage reads.
       b.AddFunction(spv::OpLoad, vec4_type, color, in_color);
       b.AddFunction(spv::OpLoad, int_type, layer, in_layer);
       b.AddFunction(spv::OpConvertSToF, float_type, layer_float, layer);
@@ -36715,15 +36766,107 @@ public:
       return b.Build();
     }();
     ValidateSpirv(name, fragment_spirv);
+    const auto make_image = [&](vk::Format format, bool volume,
+                                vk::ImageUsageFlags usage) {
+      Image ret;
+      ret.format = format;
+      ret.width = width;
+      ret.height = 1;
+      ret.layers = layers;
+      vk::ImageCreateInfo info{};
+      info.imageType = volume ? vk::ImageType::e3D : vk::ImageType::e2D;
+      info.flags = volume ? vk::ImageCreateFlagBits::e2DArrayCompatible
+                          : vk::ImageCreateFlags{};
+      info.format = format;
+      info.extent = vk::Extent3D{width, 1, volume ? layers : 1u};
+      info.mipLevels = 1;
+      info.arrayLayers = volume ? 1u : layers;
+      info.samples = vk::SampleCountFlagBits::e1;
+      info.tiling = vk::ImageTiling::eOptimal;
+      info.usage = usage | vk::ImageUsageFlagBits::eTransferSrc |
+                   vk::ImageUsageFlagBits::eTransferDst;
+      RequireVk(name, "image", m_device.createImage(&info, nullptr, &ret.image),
+                "vkCreateImage");
+      vk::MemoryRequirements req{};
+      m_device.getImageMemoryRequirements(ret.image, &req);
+      u32 type = 0;
+      Require(name, "image",
+              FindMemoryType(req.memoryTypeBits,
+                             vk::MemoryPropertyFlagBits::eDeviceLocal, &type),
+              "no device-local memory for the target");
+      vk::MemoryAllocateInfo alloc{};
+      alloc.allocationSize = req.size;
+      alloc.memoryTypeIndex = type;
+      RequireVk(name, "image",
+                m_device.allocateMemory(&alloc, nullptr, &ret.memory),
+                "vkAllocateMemory");
+      RequireVk(name, "image",
+                m_device.bindImageMemory(ret.image, ret.memory, 0),
+                "vkBindImageMemory");
+      return ret;
+    };
+    const auto aspect_of = [](vk::Format format) {
+      return format == vk::Format::eD32Sfloat ? vk::ImageAspectFlagBits::eDepth
+                                              : vk::ImageAspectFlagBits::eColor;
+    };
+    std::vector<vk::ImageView> views;
+    const auto make_view = [&](const Image &image, u32 base, u32 count) {
+      vk::ImageViewCreateInfo info{};
+      info.image = image.image;
+      info.viewType = vk::ImageViewType::e2DArray;
+      info.format = image.format;
+      info.subresourceRange = {aspect_of(image.format), 0, 1, base, count};
+      vk::ImageView view = nullptr;
+      RequireVk(name, "view", m_device.createImageView(&info, nullptr, &view),
+                "vkCreateImageView");
+      views.push_back(view);
+      return view;
+    };
+    const auto read = [&](const Image &image) {
+      const u32 texel = image.format == vk::Format::eD32Sfloat ? 1u : 4u;
+      auto staging = CreateHostBuffer(
+          name, static_cast<vk::DeviceSize>(width) * layers * texel * 4u,
+          vk::BufferUsageFlagBits::eTransferDst, {});
+      vk::CommandBuffer cmd = BeginCommands(name, "readback");
+      vk::ImageMemoryBarrier barrier{};
+      barrier.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite |
+                              vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+      barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+      barrier.oldLayout = vk::ImageLayout::eGeneral;
+      barrier.newLayout = vk::ImageLayout::eGeneral;
+      barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.image = image.image;
+      barrier.subresourceRange = {aspect_of(image.format), 0, 1, 0,
+                                  test.volume && texel == 4u ? 1u : layers};
+      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics,
+                          vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
+                          0, nullptr, 1, &barrier);
+      vk::BufferImageCopy copy{};
+      const bool volume = test.volume && texel == 4u;
+      copy.imageSubresource = {aspect_of(image.format), 0, 0,
+                               volume ? 1u : layers};
+      copy.imageExtent = vk::Extent3D{width, 1, volume ? layers : 1u};
+      cmd.copyImageToBuffer(image.image, vk::ImageLayout::eGeneral,
+                            staging.buffer, 1, &copy);
+      EndSubmitAndFree(name, "readback", cmd);
+      auto words = ReadBuffer(name, staging, width * layers * texel);
+      DestroyBuffer(&staging);
+      return words;
+    };
     for (const auto &profile : profiles) {
-      const char *form =
-          profile.mesh_layer_in_block ? "AMD form" : "standalone Layer";
+      const char *form = profile.mesh_layer_windows ? "AMD form, layer windows"
+                         : profile.mesh_layer_in_block ? "AMD form"
+                                                       : "standalone Layer";
+      const bool windowed = profile.mesh_layer_windows && layers > 8u;
       const auto mesh_spirv = CompileLayeredMesh(name, profile);
-      Image target =
-          CreateImageMips(name, width, 1, vk::Format::eR32G32B32A32Sfloat,
-                          vk::ImageUsageFlagBits::eColorAttachment, {}, 4,
-                          vk::ImageLayout::eGeneral, vk::ImageType::e2D,
-                          vk::ImageViewType::e2DArray, layers);
+      Image target = make_image(vk::Format::eR32G32B32A32Sfloat, test.volume,
+                                vk::ImageUsageFlagBits::eColorAttachment);
+      Image depth;
+      if (test.depth) {
+        depth = make_image(vk::Format::eD32Sfloat, false,
+                           vk::ImageUsageFlagBits::eDepthStencilAttachment);
+      }
       const auto mesh_module = CreateShaderModule(name, mesh_spirv);
       const auto fragment_module = CreateShaderModule(name, fragment_spirv);
       vk::PushConstantRange push_range{};
@@ -36759,6 +36902,10 @@ public:
       raster.lineWidth = 1.0f;
       vk::PipelineMultisampleStateCreateInfo multisample{};
       multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
+      vk::PipelineDepthStencilStateCreateInfo depth_state{};
+      depth_state.depthTestEnable = test.depth;
+      depth_state.depthWriteEnable = test.depth;
+      depth_state.depthCompareOp = vk::CompareOp::eAlways;
       vk::PipelineColorBlendAttachmentState blend{};
       blend.colorWriteMask =
           vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
@@ -36769,6 +36916,9 @@ public:
       vk::PipelineRenderingCreateInfo rendering_pipeline{};
       rendering_pipeline.colorAttachmentCount = 1;
       rendering_pipeline.pColorAttachmentFormats = &target.format;
+      if (test.depth) {
+        rendering_pipeline.depthAttachmentFormat = depth.format;
+      }
       vk::GraphicsPipelineCreateInfo pipeline_info{};
       pipeline_info.pNext = &rendering_pipeline;
       pipeline_info.stageCount = 2;
@@ -36776,6 +36926,7 @@ public:
       pipeline_info.pViewportState = &viewport_state;
       pipeline_info.pRasterizationState = &raster;
       pipeline_info.pMultisampleState = &multisample;
+      pipeline_info.pDepthStencilState = &depth_state;
       pipeline_info.pColorBlendState = &color_blend;
       pipeline_info.layout = pipeline_layout;
       vk::Pipeline pipeline = nullptr;
@@ -36783,26 +36934,86 @@ public:
                 m_device.createGraphicsPipelines(nullptr, 1, &pipeline_info,
                                                  nullptr, &pipeline),
                 "vkCreateGraphicsPipelines");
-      vk::RenderingAttachmentInfo color{};
-      color.imageView = target.view;
-      color.imageLayout = vk::ImageLayout::eGeneral;
-      color.loadOp = vk::AttachmentLoadOp::eClear;
-      color.storeOp = vk::AttachmentStoreOp::eStore;
-      vk::RenderingInfo rendering{};
-      rendering.renderArea.extent = vk::Extent2D{width, 1};
-      rendering.layerCount = layers;
-      rendering.colorAttachmentCount = 1;
-      rendering.pColorAttachments = &color;
       vk::CommandBuffer cmd = BeginCommands(name, form);
-      cmd.beginRendering(rendering);
-      cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
-      const ShaderRecompiler::IR::PushData push_data{};
-      cmd.pushConstants(pipeline_layout, push_range.stageFlags, 0,
-                        sizeof(push_data), push_data.dwords.data());
-      cmd.drawMeshTasksEXT(1, layers, 1);
-      cmd.endRendering();
+      for (Image *image : {&target, &depth}) {
+        if (image->image == nullptr)
+          continue;
+        vk::ImageMemoryBarrier barrier{};
+        barrier.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+        barrier.oldLayout = vk::ImageLayout::eUndefined;
+        barrier.newLayout = vk::ImageLayout::eGeneral;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image->image;
+        const bool volume = test.volume && image == &target;
+        barrier.subresourceRange = {aspect_of(image->format), 0, 1, 0,
+                                    volume ? 1u : layers};
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+                            vk::PipelineStageFlagBits::eTransfer, {}, 0,
+                            nullptr, 0, nullptr, 1, &barrier);
+      }
+      // Without a pass clear the target holds 3 everywhere before the draw.
+      if (!test.clear) {
+        vk::ClearColorValue three{};
+        three.float32[0] = three.float32[1] = three.float32[2] =
+            three.float32[3] = 3.0f;
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor,
+                                              0, 1, 0, 1};
+        auto ranges = std::vector<vk::ImageSubresourceRange>(
+            test.volume ? 1u : layers, range);
+        for (u32 i = 0; i < ranges.size(); i++)
+          ranges[i].baseArrayLayer = i;
+        cmd.clearColorImage(target.image, vk::ImageLayout::eGeneral, &three,
+                            static_cast<u32>(ranges.size()), ranges.data());
+      }
+      vk::MemoryBarrier to_draw{};
+      to_draw.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+      to_draw.dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite |
+                              vk::AccessFlagBits::eColorAttachmentRead |
+                              vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                          vk::PipelineStageFlagBits::eAllGraphics, {}, 1,
+                          &to_draw, 0, nullptr, 0, nullptr);
+      const u32 windows = windowed ? (layers + 7u) / 8u : 1u;
+      for (u32 window = 0; window < windows; window++) {
+        const u32 first = windowed ? window * 8u : 0u;
+        const u32 count = windowed ? std::min(8u, layers - first) : layers;
+        vk::RenderingAttachmentInfo color{};
+        color.imageView = make_view(target, first, count);
+        color.imageLayout = vk::ImageLayout::eGeneral;
+        color.loadOp = test.clear ? vk::AttachmentLoadOp::eClear
+                                  : vk::AttachmentLoadOp::eLoad;
+        color.storeOp = vk::AttachmentStoreOp::eStore;
+        color.clearValue.color.float32[0] = color.clearValue.color.float32[1] =
+            color.clearValue.color.float32[2] =
+                color.clearValue.color.float32[3] = 7.0f;
+        vk::RenderingAttachmentInfo depth_attachment{};
+        if (test.depth) {
+          depth_attachment.imageView = make_view(depth, first, count);
+          depth_attachment.imageLayout = vk::ImageLayout::eGeneral;
+          depth_attachment.loadOp = vk::AttachmentLoadOp::eClear;
+          depth_attachment.storeOp = vk::AttachmentStoreOp::eStore;
+          depth_attachment.clearValue.depthStencil.depth = 1.0f;
+        }
+        vk::RenderingInfo rendering{};
+        rendering.renderArea.extent = vk::Extent2D{width, 1};
+        rendering.layerCount = count;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachments = &color;
+        rendering.pDepthAttachment = test.depth ? &depth_attachment : nullptr;
+        cmd.beginRendering(rendering);
+        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        ShaderRecompiler::IR::PushData push_data{};
+        push_data.dwords[ShaderRecompiler::IR::PushData::MeshLayerWindowDword] =
+            windowed ? window : UINT32_MAX;
+        cmd.pushConstants(pipeline_layout, push_range.stageFlags, 0,
+                          sizeof(push_data), push_data.dwords.data());
+        cmd.drawMeshTasksEXT(1, layers, 1);
+        cmd.endRendering();
+      }
       EndSubmitAndFree(name, form, cmd);
-      const auto texels = ReadImage(name, &target);
+      const auto texels = read(target);
+      const float background = test.clear ? 7.0f : 3.0f;
       // Per layer: the instance (x) and the Layer read by the pixel stage (z),
       // printed when any layer is wrong.
       std::string table;
@@ -36810,13 +37021,13 @@ public:
       for (u32 layer = 0; layer < layers; layer++) {
         const auto *texel = &texels[layer * width * 4];
         const float instance = std::bit_cast<float>(texel[0]);
-        const float read = std::bit_cast<float>(texel[2]);
+        const float read_layer = std::bit_cast<float>(texel[2]);
         const bool marked = std::bit_cast<float>(texel[1]) == 1.0f;
         wrong |= !marked || instance != static_cast<float>(layer) ||
-                 read != static_cast<float>(layer);
+                 read_layer != static_cast<float>(layer);
         table += " " + std::to_string(layer) + ":" +
                  (marked ? std::to_string(static_cast<int>(instance)) + "/" +
-                               std::to_string(static_cast<int>(read))
+                               std::to_string(static_cast<int>(read_layer))
                          : std::string("-"));
       }
       if (wrong) {
@@ -36830,7 +37041,8 @@ public:
           const std::array<float, 4> expected =
               covered ? std::array<float, 4>{static_cast<float>(layer), 1.0f,
                                              static_cast<float>(layer), 1.0f}
-                      : std::array<float, 4>{};
+                      : std::array<float, 4>{background, background, background,
+                                             background};
           for (u32 c = 0; c < 4; c++) {
             Require(name, form, std::bit_cast<float>(texel[c]) == expected[c],
                     "layer " + std::to_string(layer) + " x " +
@@ -36841,13 +37053,42 @@ public:
           }
         }
       }
+      if (test.depth) {
+        const auto depths = read(depth);
+        for (u32 layer = 0; layer < layers; layer++) {
+          for (u32 x = 0; x < width; x++) {
+            const float expected = x < width / 2 ? 0.0f : 1.0f;
+            Require(name, form,
+                    std::bit_cast<float>(depths[layer * width + x]) == expected,
+                    "depth layer " + std::to_string(layer) + " x " +
+                        std::to_string(x) + " is " +
+                        std::to_string(
+                            std::bit_cast<float>(depths[layer * width + x])));
+          }
+        }
+      }
+      for (const auto view : views)
+        m_device.destroyImageView(view, nullptr);
+      views.clear();
       m_device.destroyPipeline(pipeline, nullptr);
       m_device.destroyPipelineLayout(pipeline_layout, nullptr);
       m_device.destroyShaderModule(fragment_module, nullptr);
       m_device.destroyShaderModule(mesh_module, nullptr);
+      DestroyImage(&depth);
       DestroyImage(&target);
     }
     std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckMeshLayers() {
+    CheckMeshLayerProbe();
+    for (const auto test :
+         {MeshLayersCase{.layers = 4}, MeshLayersCase{.layers = 57},
+          MeshLayersCase{.layers = 100},
+          MeshLayersCase{.layers = 57, .depth = true},
+          MeshLayersCase{.layers = 57, .clear = true},
+          MeshLayersCase{.layers = 57, .volume = true}})
+      CheckMeshLayers(test);
   }
 
   std::vector<u32> RenderFragment(const GraphicsCase &test,
@@ -59118,8 +59359,9 @@ CompileLayeredMesh(const char *name,
   options.profile = &profile;
   options.input_info.vertex = &vertex;
   auto translated = TranslateProgram(code, options);
-  auto compiled = CompileProgram(std::move(translated), options, {},
-                                 IR::PushData::GraphicsWindow(true, false));
+  auto compiled = CompileProgram(
+      std::move(translated), options, {},
+      IR::PushData::GraphicsWindow(true, false, 0, profile.mesh_layer_windows));
   ValidateSpirv(name, compiled.spirv);
   Require(name, "bindings", compiled.program.bindings.descriptor_mask == 0,
           "the layered mesh program binds descriptors");
@@ -78430,8 +78672,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--mesh-layers-only") == 0) {
     CheckMeshOutputEmission();
     VulkanHarness vulkan;
-    for (const u32 layers : {4u, 57u, 100u})
-      vulkan.CheckMeshLayers(layers);
+    vulkan.CheckMeshLayers();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--polygon-mode-only") == 0) {
@@ -78940,8 +79181,7 @@ int main(int argc, char **argv) {
   }
   CheckHelperInvocations(vulkan);
   CheckMeshOutputEmission();
-  for (const u32 layers : {4u, 57u, 100u})
-    vulkan.CheckMeshLayers(layers);
+  vulkan.CheckMeshLayers();
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
   vulkan.CheckScalarLeafCall();

@@ -112,6 +112,9 @@ public:
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
+	// Another view of a target FindRenderTarget/FindDepthTarget acquired for this draw (a window
+	// of its layers, RenderExecutor's mesh layer windows).
+	[[nodiscard]] vk::ImageView FindTargetView(ImageId id, const ImageViewInfo& view);
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];

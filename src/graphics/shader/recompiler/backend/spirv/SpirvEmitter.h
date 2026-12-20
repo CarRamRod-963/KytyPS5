@@ -39,6 +39,12 @@ struct Profile {
 	// and cull the primitives the guest did not allocate.
 	bool mesh_layer_in_block   = false;
 	bool mesh_outputs_at_entry = false;
+	// The driver keeps only the low 3 bits of a mesh shader's Layer for the attachment (the pixel
+	// stage reads the whole value). A mesh shader that writes Layer reads its window from
+	// PushData::MeshLayerWindowDword: UINT32_MAX draws every primitive, window k culls the
+	// primitives whose Layer / 8 is not k, for attachments viewed from layer 8k (RenderExecutor
+	// draws once per window). Only correct on such a driver.
+	bool mesh_layer_windows = false;
 	// OpReadClockKHR Device tick in picoseconds; 0 without shaderDeviceClock.
 	uint32_t device_clock_period_ps = 0;
 	// Storage buffer elements past the descriptor range, to the byte, read zero and drop writes.

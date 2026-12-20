@@ -266,6 +266,7 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 	        .subgroup_scope_fences    = vendor == 0x1002u && Config::SubgroupScopeFencesEnabled(),
 	        .mesh_layer_in_block      = vendor == 0x1002u && Config::MeshLayerInBlockEnabled(),
 	        .mesh_outputs_at_entry    = vendor == 0x1002u && Config::MeshOutputsAtEntryEnabled(),
+	        .mesh_layer_windows       = graphics.mesh_layer_windows,
 	        .device_clock_period_ps   = graphics.device_clock_period_ps,
 	        .robust_buffer_access     = graphics.robust_buffer_access_enabled,
 	        .r8_srgb_views            = graphics.r8_srgb_views,
@@ -3524,8 +3525,12 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		                     Prospero::IsRectList(user_config.GetPrimType()));
 		last_stage.user_clip_planes = clip_control.user_clip_planes;
 	}
-	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
-	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
+	// A mesh stage that may write Layer (USE_VTX_RENDER_TARGET_INDX) keeps its layer window
+	// dword free where the driver keeps only 3 bits of the Layer.
+	const bool layer_windows = mesh_active && m_graphics.mesh_layer_windows &&
+	                           (last_stage.pa_cl_vs_out_cntl & (1u << 18u)) != 0;
+	auto       push_data     = ShaderRecompiler::IR::PushData::GraphicsWindow(
+	    mesh_active, object_primitive_id, last_stage.user_clip_planes, layer_windows);
 	if (pixel_active) {
 		if (!m_program_cache->Get(pixel_params, pixel_info, push_data)) {
 			state.unavailable = true;

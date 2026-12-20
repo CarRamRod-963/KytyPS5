@@ -420,6 +420,8 @@ struct PushData {
 	// opposite end so both stages can use their draw data in the same pipeline.
 	static constexpr uint32_t UserClipPlaneDword = MeshDrawDwordCount;
 	static constexpr uint32_t ObjectIdDword      = DwordCount - 1;
+	// The layer window of a mesh draw with Profile::mesh_layer_windows; no stage takes it then.
+	static constexpr uint32_t MeshLayerWindowDword = DwordCount - 2;
 
 	// The dwords [begin, end) no stage has taken. The pixel stage takes the end, so where the
 	// other stages start does not depend on its size.
@@ -436,9 +438,12 @@ struct PushData {
 	};
 
 	[[nodiscard]] static constexpr Window GraphicsWindow(bool mesh, bool object_id,
-	                                                     uint32_t user_clip_planes = 0) {
+	                                                     uint32_t user_clip_planes = 0,
+	                                                     bool     layer_windows    = false) {
 		Window window {.begin = mesh ? MeshDrawDwordCount : 0u,
-		               .end = object_id ? ObjectIdDword : DwordCount};
+		               .end   = layer_windows ? MeshLayerWindowDword
+		                        : object_id   ? ObjectIdDword
+		                                      : DwordCount};
 		if (user_clip_planes != 0) {
 			window.begin = UserClipPlaneDword + 4u * std::bit_width(user_clip_planes);
 		}
