@@ -374,6 +374,11 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_no_quad_helper_reads->setChecked(info.no_quad_helper_reads);
 	m_ui->checkBox_no_bc_storage_shadow->setChecked(info.no_bc_storage_shadow);
 	ListInit(m_ui->comboBox_shader_simplification, info.shader_simplification);
+	m_ui->checkBox_no_wave32_lane_groups->setChecked(info.no_wave32_lane_groups);
+	m_ui->checkBox_no_subgroup_scope_fences->setChecked(info.no_subgroup_scope_fences);
+	m_ui->checkBox_no_mesh_layer_block->setChecked(info.no_mesh_layer_block);
+	m_ui->checkBox_no_mesh_outputs_at_entry->setChecked(info.no_mesh_outputs_at_entry);
+	ListInit(m_ui->comboBox_mesh_layer_windows, info.mesh_layer_windows);
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -623,6 +628,12 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.no_bc_storage_shadow     = ui.checkBox_no_bc_storage_shadow->isChecked();
 	info.shader_simplification    = TextToEnum<Configuration::ShaderSimplification>(
 	    ui.comboBox_shader_simplification->currentText());
+	info.no_wave32_lane_groups    = ui.checkBox_no_wave32_lane_groups->isChecked();
+	info.no_subgroup_scope_fences = ui.checkBox_no_subgroup_scope_fences->isChecked();
+	info.no_mesh_layer_block      = ui.checkBox_no_mesh_layer_block->isChecked();
+	info.no_mesh_outputs_at_entry = ui.checkBox_no_mesh_outputs_at_entry->isChecked();
+	info.mesh_layer_windows =
+	    TextToEnum<Configuration::MeshLayerWindows>(ui.comboBox_mesh_layer_windows->currentText());
 }
 
 void ConfigurationEditDialog::save() {

@@ -317,6 +317,13 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	if (info.shader_simplification != Configuration::ShaderSimplification::Full) {
 		args << "--shader-simplification" << EnumToText(info.shader_simplification);
 	}
+	AddFlag(args, info.no_wave32_lane_groups, "--no-wave32-lane-groups");
+	AddFlag(args, info.no_subgroup_scope_fences, "--no-subgroup-scope-fences");
+	AddFlag(args, info.no_mesh_layer_block, "--no-mesh-layer-block");
+	AddFlag(args, info.no_mesh_outputs_at_entry, "--no-mesh-outputs-at-entry");
+	if (info.mesh_layer_windows != Configuration::MeshLayerWindows::Auto) {
+		args << "--mesh-layer-windows" << EnumToText(info.mesh_layer_windows);
+	}
 	AddFlag(args, info.pro_enabled, "--trinity");
 	if (info.pro_enabled) {
 		args << "--pssr-upscaler" << EnumToText(info.pssr_upscaler);

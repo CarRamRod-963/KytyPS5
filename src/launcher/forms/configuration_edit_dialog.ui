@@ -696,6 +696,62 @@
         </widget>
        </item>
        <item>
+        <widget class="QGroupBox" name="radeon_fixes_group">
+         <property name="title"><string>Radeon fixes (GPU test)</string></property>
+         <layout class="QVBoxLayout" name="radeonFixesLayout">
+          <item>
+           <widget class="QLabel" name="label_radeon_fixes">
+            <property name="text"><string>All fixes are on when these are left as they are. Change one at a time only to compare pictures in a report.</string></property>
+            <property name="wordWrap"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="checkBox_no_wave32_lane_groups">
+            <property name="toolTip"><string>Turns off the fix for holes in the character on AMD Radeon: wave32 shaders treat each 32 lanes of a 64-lane subgroup as one wave. Ticked = as in earlier builds. For comparing pictures in a report; off for normal play.</string></property>
+            <property name="text"><string>Run wave32 shaders as one wave per subgroup (Radeon holes fix off)</string></property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="checkBox_no_subgroup_scope_fences">
+            <property name="toolTip"><string>Turns off the fix for the hang at the start of gameplay on older AMD Radeon cards (RX 6000 and older): memory barriers and ordered atomics inside one wave get subgroup scope. Ticked = as in earlier builds; may hang. For comparing in a report; off for normal play.</string></property>
+            <property name="text"><string>Emit memory orderings as on other GPUs (Radeon start hang fix off)</string></property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="checkBox_no_mesh_layer_block">
+            <property name="toolTip"><string>Turns off the fix for a driver compiler crash on older AMD Radeon cards: mesh shaders write their Layer output as a block member. Ticked = as in earlier builds; may crash older cards. For comparing in a report; off for normal play.</string></property>
+            <property name="text"><string>Declare mesh Layer outputs on their own (Radeon compiler crash fix off)</string></property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="checkBox_no_mesh_outputs_at_entry">
+            <property name="toolTip"><string>Turns off allocating mesh shader outputs at the start of the shader with the declared maxima on AMD Radeon. Ticked = as in earlier builds. For comparing in a report; off for normal play.</string></property>
+            <property name="text"><string>Allocate mesh outputs after the shader (Radeon mesh output fix off)</string></property>
+           </widget>
+          </item>
+          <item>
+           <layout class="QHBoxLayout" name="meshLayerWindowsLayout">
+            <item>
+             <widget class="QLabel" name="label_mesh_layer_windows">
+              <property name="text"><string>Mesh layer windows (Radeon colour fix):</string></property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QComboBox" name="comboBox_mesh_layer_windows">
+              <property name="toolTip"><string>Fix for wrong colours (white or black world) on older AMD Radeon cards, whose driver keeps only 3 bits of a mesh shader's Layer: layered mesh draws are drawn in windows of 8 layers. Auto (normal) decides with a test at start; On always; Off = as in earlier builds.</string></property>
+             </widget>
+            </item>
+            <item>
+             <spacer name="meshLayerWindowsSpacer">
+              <property name="orientation"><enum>Qt::Horizontal</enum></property>
+             </spacer>
+            </item>
+           </layout>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
         <widget class="QGroupBox" name="rendering_compatibility_group">
          <property name="title"><string>Rendering compatibility</string></property>
          <layout class="QVBoxLayout" name="renderingCompatibilityLayout">

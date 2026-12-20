@@ -97,6 +97,10 @@ public:
 	enum class ShaderSimplification { Full, NoLoads, NoPeephole, NoCse, NoSink, Off };
 	Q_ENUM(ShaderSimplification)
 
+	// --mesh-layer-windows (Radeon fix, GPU test).
+	enum class MeshLayerWindows { Auto, On, Off };
+	Q_ENUM(MeshLayerWindows)
+
 	enum class InPlaceReadbacks { Auto, On, Off };
 	Q_ENUM(InPlaceReadbacks)
 
@@ -178,6 +182,11 @@ public:
 	bool                   no_quad_helper_reads        = false;
 	bool                   no_bc_storage_shadow        = false;
 	ShaderSimplification   shader_simplification       = ShaderSimplification::Full;
+	bool                   no_wave32_lane_groups       = false;
+	bool                   no_subgroup_scope_fences    = false;
+	bool                   no_mesh_layer_block         = false;
+	bool                   no_mesh_outputs_at_entry    = false;
+	MeshLayerWindows       mesh_layer_windows          = MeshLayerWindows::Auto;
 	bool                   renderdoc_enabled           = false;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
@@ -243,6 +252,11 @@ public:
 		no_quad_helper_reads        = other.no_quad_helper_reads;
 		no_bc_storage_shadow        = other.no_bc_storage_shadow;
 		shader_simplification       = other.shader_simplification;
+		no_wave32_lane_groups       = other.no_wave32_lane_groups;
+		no_subgroup_scope_fences    = other.no_subgroup_scope_fences;
+		no_mesh_layer_block         = other.no_mesh_layer_block;
+		no_mesh_outputs_at_entry    = other.no_mesh_outputs_at_entry;
+		mesh_layer_windows          = other.mesh_layer_windows;
 		renderdoc_enabled           = other.renderdoc_enabled;
 		pro_enabled                 = other.pro_enabled;
 		pssr_upscaler               = other.pssr_upscaler;
