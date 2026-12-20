@@ -772,7 +772,12 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 }
 
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
-	const auto scope  = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
+	// The guest's atomics order nothing by themselves, and the barrier runs inside the atomic's
+	// lane guard, where only some waves of a workgroup may reach it
+	// (Profile::subgroup_scope_fences).
+	const auto scope  = state.subgroup_scope_fences     ? spv::ScopeSubgroup
+	                    : kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup
+	                                                    : spv::ScopeDevice;
 	const auto memory = [&] {
 		switch (kind) {
 			case IR::ResourceKind::Lds:

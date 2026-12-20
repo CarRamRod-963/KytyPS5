@@ -715,7 +715,35 @@ uint32_t EmitIdentity(ValueEmitContext&, uint32_t value) {
 
 void EmitVoid(ValueEmitContext&) {}
 
+namespace {
+
+// Whether every wave of the workgroup runs the current block as often as the others: it holds a
+// guest workgroup barrier, which the guest must reach in all of them.
+bool BlockRunsInEveryWave(const EmitterState& state) {
+	return state.current_block != nullptr &&
+	       std::ranges::any_of(*state.current_block, [](const IR::Inst& inst) {
+		       return inst.GetOpcode() == IR::ValueOpcode::Barrier;
+	       });
+}
+
+// A memory barrier the emitter adds for a guest instruction: device scope where AMD's compiler
+// (Profile::subgroup_scope_fences) cannot turn it into an S_BARRIER that only some waves run.
+uint32_t GuestOrderingScope(const EmitterState& state) {
+	return state.subgroup_scope_fences && !BlockRunsInEveryWave(state) ? spv::ScopeSubgroup
+	                                                                   : spv::ScopeDevice;
+}
+
+} // namespace
+
 void EmitStoreCompletion(EmitterState& state) {
+	if (GuestOrderingScope(state) == spv::ScopeSubgroup) {
+		// The stores complete at the next guest barrier at the latest (EmitBarrier).
+		state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeSubgroup),
+		                          ConstantU32(state, spv::MemorySemanticsReleaseMask |
+		                                                 spv::MemorySemanticsUniformMemoryMask |
+		                                                 spv::MemorySemanticsImageMemoryMask));
+		return;
+	}
 	state.builder.AddFunction(
 	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
 	    ConstantU32(state, spv::ScopeDevice),
@@ -725,10 +753,10 @@ void EmitStoreCompletion(EmitterState& state) {
 
 void EmitDataCacheInvalidate(EmitterState& state) {
 	// RDNA2 GL0/GL1 invalidation makes vector memory visible without a workgroup rendezvous.
-	state.builder.AddFunction(
-	    spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice),
-	    ConstantU32(state, spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask |
-	                          spv::MemorySemanticsImageMemoryMask));
+	state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, GuestOrderingScope(state)),
+	                          ConstantU32(state, spv::MemorySemanticsAcquireMask |
+	                                                 spv::MemorySemanticsUniformMemoryMask |
+	                                                 spv::MemorySemanticsImageMemoryMask));
 }
 
 void EmitBarrier(EmitterState& state) {
@@ -737,13 +765,17 @@ void EmitBarrier(EmitterState& state) {
 		// Independent graphics invocations have no native workgroup left to synchronize.
 		return;
 	}
-	const auto memory_scope = tessellation ? spv::ScopeInvocation : spv::ScopeWorkgroup;
+	// With subgroup-scope orderings outside guest barrier blocks, each guest barrier completes and
+	// makes visible the device memory accesses before it (Profile::subgroup_scope_fences).
+	const auto memory_scope = tessellation                  ? spv::ScopeInvocation
+	                          : state.subgroup_scope_fences ? spv::ScopeDevice
+	                                                        : spv::ScopeWorkgroup;
 	auto memory = state.lds_storage_class == spv::StorageClassStorageBuffer
 	                  ? spv::MemorySemanticsUniformMemoryMask
 	                  : spv::MemorySemanticsWorkgroupMemoryMask;
 	// Shaders read other waves' buffer and image stores with plain loads right after S_BARRIER.
 	const auto written = [](const auto& resource) { return resource.written; };
-	if (std::ranges::any_of(state.program.info.buffers, written) ||
+	if (state.subgroup_scope_fences || std::ranges::any_of(state.program.info.buffers, written) ||
 	    std::ranges::any_of(state.program.info.images, written)) {
 		memory = memory | spv::MemorySemanticsUniformMemoryMask |
 		         spv::MemorySemanticsImageMemoryMask;

@@ -78,6 +78,23 @@ struct ImageDefinition {
 	uint32_t sampled_type = 0;
 };
 
+// Whether a workgroup can run as more than one host subgroup. Compute stages get the subgroup
+// size they were translated for (the guest wave, at most the host's wave64 subgroup); other
+// stages may run in subgroups of 32 invocations.
+inline bool WorkgroupSpansSubgroups(ShaderType stage, const ShaderWorkgroupInputInfo& workgroup,
+                                    uint32_t wave_size, uint32_t lane_count) {
+	uint64_t threads = 1;
+	for (const auto axis: workgroup.threads_num) {
+		threads *= std::max(axis, 1u);
+	}
+	// Two guest lanes run in one host invocation.
+	threads              = (threads + lane_count - 1u) / lane_count;
+	const uint32_t width = stage == ShaderType::Compute
+	                           ? std::min({wave_size, workgroup.host_subgroup_size, 64u})
+	                           : 32u;
+	return threads > width;
+}
+
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
@@ -116,6 +133,8 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// Profile::subgroup_scope_fences for a workgroup of more than one host subgroup.
+	bool                                             subgroup_scope_fences = false;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	// Storage buffer accesses use BufferDefinition::coherent_variable (stores, atomics, GLC/DLC
 	// loads) unless an ordinary load clears this for its emission.

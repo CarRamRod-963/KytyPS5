@@ -167,6 +167,10 @@ struct ConfigOptions {
 	// Graphics stages translated for a fixed lane width require it where the GPU could pick
 	// another (--no-required-lane-widths: the driver picks).
 	bool                   required_lane_widths            = true;
+	// On AMD GPUs, workgroups of more than one subgroup get only relaxed atomics and
+	// subgroup-scope memory barriers from the emulator (--no-subgroup-scope-fences: as on other
+	// GPUs, for an A/B test).
+	bool                   subgroup_scope_fences           = true;
 	bool                   native_rt                   = false;
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
@@ -284,6 +288,7 @@ InPlaceReadbacks      GetInPlaceReadbacks();
 bool                  ShaderSimplificationDisabled();
 bool                  LogPipelineExecutables();
 bool                  RequiredLaneWidthsEnabled();
+bool                  SubgroupScopeFencesEnabled();
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();

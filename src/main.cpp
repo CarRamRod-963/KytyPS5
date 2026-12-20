@@ -153,6 +153,10 @@ static void PrintUsage() {
 	    "  --no-in-place-readbacks              Same as --in-place-readbacks Off.\n");
 	::printf("  --no-shader-simplification           Give the GPU driver shaders without the\n"
 	         "                                       driver simplification pass. Default: off.\n");
+	::printf("  --no-subgroup-scope-fences           On AMD GPUs, emit the memory barriers and\n"
+	         "                                       ordered atomics of other GPUs, which AMD's\n"
+	         "                                       compiler turns into workgroup barriers\n"
+	         "                                       (diagnostic). Default: off.\n");
 	::printf("  --log-pipeline-executables           Log the lane width the GPU driver runs each\n"
 	         "                                       shader stage with. Default: off.\n");
 	::printf(
@@ -398,6 +402,7 @@ static constexpr Flag FLAGS[] = {
     {"--log-pipeline-executables", &ConfigOptions::log_pipeline_executables},
     {"--required-lane-widths", &ConfigOptions::required_lane_widths},
     {"--no-required-lane-widths", &ConfigOptions::required_lane_widths, false},
+    {"--no-subgroup-scope-fences", &ConfigOptions::subgroup_scope_fences, false},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},

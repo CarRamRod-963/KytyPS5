@@ -357,6 +357,10 @@ bool ShaderSimplificationDisabled() {
 	return g_config->no_shader_simplification;
 }
 
+bool SubgroupScopeFencesEnabled() {
+	return g_config->subgroup_scope_fences;
+}
+
 bool LogPipelineExecutables() {
 	return g_config->log_pipeline_executables;
 }
