@@ -89,6 +89,11 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(no_quad_helper_reads);
 	KYTY_CFG_SET(no_bc_storage_shadow);
 	KYTY_CFG_SET(shader_simplification);
+	KYTY_CFG_SET(no_wave32_lane_groups);
+	KYTY_CFG_SET(no_subgroup_scope_fences);
+	KYTY_CFG_SET(no_mesh_layer_block);
+	KYTY_CFG_SET(no_mesh_outputs_at_entry);
+	KYTY_CFG_SET(mesh_layer_windows);
 	KYTY_CFG_SET(renderdoc_enabled);
 	KYTY_CFG_SET(pro_enabled);
 	KYTY_CFG_SET(pssr_upscaler);
@@ -200,6 +205,14 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(shader_simplification);
 	if (EnumToText(shader_simplification).isEmpty()) {
 		shader_simplification = ShaderSimplification::Full;
+	}
+	KYTY_CFG_GET(no_wave32_lane_groups);
+	KYTY_CFG_GET(no_subgroup_scope_fences);
+	KYTY_CFG_GET(no_mesh_layer_block);
+	KYTY_CFG_GET(no_mesh_outputs_at_entry);
+	KYTY_CFG_GET(mesh_layer_windows);
+	if (EnumToText(mesh_layer_windows).isEmpty()) {
+		mesh_layer_windows = MeshLayerWindows::Auto;
 	}
 	KYTY_CFG_GET(renderdoc_enabled);
 	KYTY_CFG_GET(guest_tsc_enabled);
