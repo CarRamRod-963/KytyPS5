@@ -36185,9 +36185,10 @@ public:
   // and nothing on the right half, where the primitive the guest did not
   // allocate lies. On other GPUs the AMD form (block member Layer, outputs at
   // entry) is drawn as well.
-  void CheckMeshLayers() {
-    constexpr const char *name = "MeshLayers";
-    constexpr u32 width = 8, layers = 4;
+  void CheckMeshLayers(u32 layers) {
+    const std::string label = "MeshLayers" + std::to_string(layers);
+    const char *name = label.c_str();
+    constexpr u32 width = 8;
     std::vector<ShaderRecompiler::Spirv::Profile> profiles{
         DeviceProfile(Maintenance8Profile)};
     if (!m_amd_vendor) {
@@ -36208,22 +36209,39 @@ public:
       const auto out_color = b.DefineGlobalVariable(
           b.Type(spv::OpTypePointer, spv::StorageClassOutput, vec4_type),
           spv::StorageClassOutput);
+      const auto int_type = b.Type(spv::OpTypeInt, 32, 1);
+      const auto in_layer = b.DefineGlobalVariable(
+          b.Type(spv::OpTypePointer, spv::StorageClassInput, int_type),
+          spv::StorageClassInput);
       const auto main = b.AllocateId();
       const auto color = b.AllocateId();
+      const auto layer = b.AllocateId();
+      const auto layer_float = b.AllocateId();
+      const auto written = b.AllocateId();
       b.RequireCapability(spv::CapabilityShader);
+      b.RequireCapability(spv::CapabilityGeometry);
       b.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
       b.AddEntryPoint(spv::ExecutionModelFragment, main, "main",
-                      {in_color, out_color});
+                      {in_color, out_color, in_layer});
       b.AddExecutionMode(main, spv::ExecutionModeOriginUpperLeft);
       b.AddAnnotation(spv::OpDecorate, in_color, spv::DecorationLocation, 0);
       b.AddAnnotation(spv::OpDecorate, in_color, spv::DecorationFlat);
       b.AddAnnotation(spv::OpDecorate, out_color, spv::DecorationLocation, 0);
+      b.AddAnnotation(spv::OpDecorate, in_layer, spv::DecorationBuiltIn,
+                      spv::BuiltInLayer);
+      b.AddAnnotation(spv::OpDecorate, in_layer, spv::DecorationFlat);
       b.AddFunction(spv::OpFunction, void_type, main,
                     spv::FunctionControlMaskNone,
                     b.Type(spv::OpTypeFunction, void_type));
       b.AddFunction(spv::OpLabel, b.AllocateId());
+      // x keeps the instance the mesh stage wrote; z takes the Layer the pixel
+      // stage reads.
       b.AddFunction(spv::OpLoad, vec4_type, color, in_color);
-      b.AddFunction(spv::OpStore, out_color, color);
+      b.AddFunction(spv::OpLoad, int_type, layer, in_layer);
+      b.AddFunction(spv::OpConvertSToF, float_type, layer_float, layer);
+      b.AddFunction(spv::OpCompositeInsert, vec4_type, written, layer_float,
+                    color, 2);
+      b.AddFunction(spv::OpStore, out_color, written);
       b.AddFunction(spv::OpReturn);
       b.AddFunction(spv::OpFunctionEnd);
       return b.Build();
@@ -36317,13 +36335,33 @@ public:
       cmd.endRendering();
       EndSubmitAndFree(name, form, cmd);
       const auto texels = ReadImage(name, &target);
+      // Per layer: the instance (x) and the Layer read by the pixel stage (z),
+      // printed when any layer is wrong.
+      std::string table;
+      bool wrong = false;
+      for (u32 layer = 0; layer < layers; layer++) {
+        const auto *texel = &texels[layer * width * 4];
+        const float instance = std::bit_cast<float>(texel[0]);
+        const float read = std::bit_cast<float>(texel[2]);
+        const bool marked = std::bit_cast<float>(texel[1]) == 1.0f;
+        wrong |= !marked || instance != static_cast<float>(layer) ||
+                 read != static_cast<float>(layer);
+        table += " " + std::to_string(layer) + ":" +
+                 (marked ? std::to_string(static_cast<int>(instance)) + "/" +
+                               std::to_string(static_cast<int>(read))
+                         : std::string("-"));
+      }
+      if (wrong) {
+        std::printf("[gpu]     %s %s layer:instance/read%s\n", name, form,
+                    table.c_str());
+      }
       for (u32 layer = 0; layer < layers; layer++) {
         for (u32 x = 0; x < width; x++) {
           const auto *texel = &texels[(layer * width + x) * 4];
           const bool covered = x < width / 2;
           const std::array<float, 4> expected =
               covered ? std::array<float, 4>{static_cast<float>(layer), 1.0f,
-                                             0.25f, 1.0f}
+                                             static_cast<float>(layer), 1.0f}
                       : std::array<float, 4>{};
           for (u32 c = 0; c < 4; c++) {
             Require(name, form, std::bit_cast<float>(texel[c]) == expected[c],
@@ -77899,7 +77937,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--mesh-layers-only") == 0) {
     CheckMeshOutputEmission();
     VulkanHarness vulkan;
-    vulkan.CheckMeshLayers();
+    for (const u32 layers : {4u, 57u, 100u})
+      vulkan.CheckMeshLayers(layers);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--polygon-mode-only") == 0) {
@@ -78402,7 +78441,8 @@ int main(int argc, char **argv) {
   }
   CheckHelperInvocations(vulkan);
   CheckMeshOutputEmission();
-  vulkan.CheckMeshLayers();
+  for (const u32 layers : {4u, 57u, 100u})
+    vulkan.CheckMeshLayers(layers);
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
   vulkan.CheckScalarLeafCall();
