@@ -357,6 +357,14 @@ bool SubgroupScopeFencesEnabled() {
 	return g_config->subgroup_scope_fences;
 }
 
+bool MeshLayerInBlockEnabled() {
+	return g_config->mesh_layer_in_block;
+}
+
+bool MeshOutputsAtEntryEnabled() {
+	return g_config->mesh_outputs_at_entry;
+}
+
 bool LogPipelineExecutables() {
 	return g_config->log_pipeline_executables;
 }
