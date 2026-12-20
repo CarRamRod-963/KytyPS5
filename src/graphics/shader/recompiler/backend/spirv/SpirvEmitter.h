@@ -24,6 +24,14 @@ struct Profile {
 	// driver (a workgroup polling its predecessor's published value never saw it on RDNA2), so
 	// coherent (GLC) DWORD loads are emitted as relaxed device-scope atomic loads, which do.
 	bool atomic_coherent_loads = false;
+	// AMD's compiler turns every memory barrier of workgroup or wider scope, every subgroup
+	// control barrier and every atomic that orders buffer or image memory into an S_BARRIER.
+	// A wave that runs one where the other waves of its workgroup do not pairs each later
+	// workgroup barrier with the wrong one. In workgroups of more than one subgroup, the
+	// orderings the emitter adds (after atomics, for S_WAITCNT_VSCNT and BUFFER_GL*_INV outside
+	// a block with a guest barrier) are then subgroup-scope memory barriers, and guest barriers
+	// order device memory.
+	bool subgroup_scope_fences = false;
 	// OpReadClockKHR Device tick in picoseconds; 0 without shaderDeviceClock.
 	uint32_t device_clock_period_ps = 0;
 	// Storage buffer elements past the descriptor range, to the byte, read zero and drop writes.

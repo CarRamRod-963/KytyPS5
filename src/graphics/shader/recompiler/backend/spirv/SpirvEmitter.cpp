@@ -47,6 +47,9 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u
 	        ? 2u
 	        : 1u;
+	state.subgroup_scope_fences =
+	    profile.subgroup_scope_fences && workgroup != nullptr &&
+	    WorkgroupSpansSubgroups(program.stage, *workgroup, program.wave_size, state.lane_count);
 	DefineModule(state);
 	EmitProgram(state);
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,

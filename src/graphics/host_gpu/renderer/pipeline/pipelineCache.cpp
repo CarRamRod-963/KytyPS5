@@ -241,11 +241,20 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 	// give a canonical NaN for two NaN operands. AMD's PackHalf2x16 rounds toward zero, and AMD
 	// reads coherent loads again only when they are atomic.
 	const auto vendor = graphics.physical_device_properties.vendorID;
+	if (static std::atomic_bool logged = false;
+	    vendor == 0x1002u && !logged.exchange(true, std::memory_order_relaxed)) {
+		Log::WriteToConsoleAndLog(Config::SubgroupScopeFencesEnabled()
+		                              ? "Shader orderings: subgroup scope in workgroups of more "
+		                                "than one subgroup\n"
+		                              : "Shader orderings: as on other GPUs "
+		                                "(--no-subgroup-scope-fences)\n");
+	}
 	return {.maintenance8             = graphics.maintenance8_enabled,
 	        .native_float_min_max     = vendor == 0x1002u,
 	        .ordered_float_min_max    = vendor == 0x10deu,
 	        .pack_half_rounds_to_zero = vendor == 0x1002u,
 	        .atomic_coherent_loads    = vendor == 0x1002u,
+	        .subgroup_scope_fences    = vendor == 0x1002u && Config::SubgroupScopeFencesEnabled(),
 	        .device_clock_period_ps   = graphics.device_clock_period_ps,
 	        .robust_buffer_access     = graphics.robust_buffer_access_enabled,
 	        .r8_srgb_views            = graphics.r8_srgb_views,

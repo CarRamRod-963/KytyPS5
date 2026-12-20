@@ -2144,6 +2144,8 @@ constexpr ShaderProfile RelaxedFloatProfile{.maintenance8 = true,
                                             .relaxed_float = true};
 constexpr ShaderProfile CoherentAtomicLoadProfile{
     .maintenance8 = true, .atomic_coherent_loads = true};
+constexpr ShaderProfile SubgroupScopeFenceProfile{
+    .maintenance8 = true, .subgroup_scope_fences = true};
 
 struct TestCase {
   const char *name = "";
@@ -2188,6 +2190,8 @@ struct TestCase {
   bool has_user_data = false;
   u32 image_descriptor_swizzle = DstSel(4, 5, 6, 7);
   bool compile_only = false;
+  // AMD GPUs with VK_AMD_shader_info: S_BARRIER instructions in the pipeline.
+  int expected_amd_barriers = -1;
   size_t storage_buffer_range_bytes = 0;
   std::vector<u32> storage_buffer_offsets;
   std::vector<std::pair<u32, u32>> storage_buffer_ranges;
@@ -2499,6 +2503,13 @@ size_t SpirvCodeWords(const std::vector<u32> &spirv) {
 bool g_pack_half_rounds_to_zero = false;
 // The test device reads coherent loads again only as atomics (AMD).
 bool g_atomic_coherent_loads = false;
+// The test device turns ordered memory accesses into S_BARRIERs (AMD);
+// KYTY_TEST_NO_SUBGROUP_FENCES=1 emits them as for other GPUs.
+bool g_subgroup_scope_fences = false;
+// Enable VK_AMD_shader_info on AMD devices (--one-wave-ordering-only or
+// KYTY_TEST_AMD_SHADER_INFO=1): with it, AMD's driver refuses some pipelines
+// it builds without it (DsReadWriteVariants, ErrorUnknown).
+bool g_amd_shader_info = std::getenv("KYTY_TEST_AMD_SHADER_INFO") != nullptr;
 
 void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
   std::vector<u32> result_types(spirv[3]);
@@ -2573,6 +2584,7 @@ DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
   auto ret = profile;
   ret.pack_half_rounds_to_zero |= g_pack_half_rounds_to_zero;
   ret.atomic_coherent_loads |= g_atomic_coherent_loads;
+  ret.subgroup_scope_fences |= g_subgroup_scope_fences;
   return ret;
 }
 
@@ -32815,6 +32827,19 @@ public:
               m_device.createComputePipelines(nullptr, 1, &pipeline_info,
                                               nullptr, &pipeline),
               "vkCreateComputePipelines");
+    // KYTY_TEST_NO_SUBGROUP_FENCES=1 leaves the extra S_BARRIERs in to show
+    // what the dispatch then reads.
+    if (test.expected_amd_barriers >= 0 && m_amd_shader_info &&
+        g_subgroup_scope_fences) {
+      const auto barriers = CountAmdBarriers(test.name, pipeline);
+      std::printf("[amd-isa] %s: %d S_BARRIER instructions\n", test.name,
+                  barriers);
+      Require(test.name, "AMD disassembly",
+              barriers == test.expected_amd_barriers,
+              "expected " + std::to_string(test.expected_amd_barriers) +
+                  " S_BARRIER instructions, the pipeline has " +
+                  std::to_string(barriers));
+    }
 
     std::vector<vk::DescriptorPoolSize> pool_sizes;
     auto add_pool_size = [&pool_sizes](vk::DescriptorType type, u32 count) {
@@ -37851,6 +37876,44 @@ private:
   Libs::Graphics::SubgroupDevice m_subgroup_device{};
   Libs::Graphics::SubgroupPlan m_subgroup_plan{};
   bool m_pipeline_executables = false;
+  bool m_amd_vendor = false;
+
+  // The S_BARRIER instructions of a compute pipeline's AMD disassembly.
+  int CountAmdBarriers(const char *name, vk::Pipeline pipeline) {
+    const auto get_info = reinterpret_cast<PFN_vkGetShaderInfoAMD>(
+        m_device.getProcAddr("vkGetShaderInfoAMD"));
+    Require(name, "AMD disassembly", get_info != nullptr,
+            "vkGetShaderInfoAMD is missing");
+    size_t size = 0;
+    const auto pipeline_handle = static_cast<VkPipeline>(pipeline);
+    RequireVk(name, "AMD disassembly",
+              static_cast<vk::Result>(get_info(
+                  static_cast<VkDevice>(m_device), pipeline_handle,
+                  VK_SHADER_STAGE_COMPUTE_BIT,
+                  VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &size, nullptr)),
+              "vkGetShaderInfoAMD");
+    std::string text(size, '\0');
+    RequireVk(name, "AMD disassembly",
+              static_cast<vk::Result>(get_info(
+                  static_cast<VkDevice>(m_device), pipeline_handle,
+                  VK_SHADER_STAGE_COMPUTE_BIT,
+                  VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &size, text.data())),
+              "vkGetShaderInfoAMD");
+    int count = 0;
+    for (size_t line = 0; line < text.size();) {
+      const auto end = std::min(text.find('\n', line), text.size());
+      const auto first = text.find_first_not_of(" \t", line);
+      if (first < end && text.compare(first, 9, "s_barrier") == 0 &&
+          (first + 9 == end || text[first + 9] == ' ' ||
+           text[first + 9] == '\t' || text[first + 9] == '\r')) {
+        ++count;
+      }
+      line = end + 1;
+    }
+    return count;
+  }
+  // VK_AMD_shader_info: cases check the S_BARRIERs of their pipelines.
+  bool m_amd_shader_info = false;
   u32 m_skipped_cases = 0;
 
   RenderContext &Renderer() {
@@ -38345,6 +38408,10 @@ private:
       m_subgroup_plan = PlanSubgroups(m_subgroup_device, false);
       g_pack_half_rounds_to_zero = properties.properties.vendorID == 0x1002u;
       g_atomic_coherent_loads = properties.properties.vendorID == 0x1002u;
+      g_subgroup_scope_fences =
+          properties.properties.vendorID == 0x1002u &&
+          std::getenv("KYTY_TEST_NO_SUBGROUP_FENCES") == nullptr;
+      m_amd_vendor = properties.properties.vendorID == 0x1002u;
       if (m_subgroup_plan.compute_size_control) {
         device_features13.subgroupSizeControl = true;
         std::printf("[host]    Compute pipelines require the subgroup size "
@@ -38518,6 +38585,11 @@ private:
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
       device_extensions.push_back(
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+    }
+    if (g_amd_shader_info && m_amd_vendor &&
+        has(VK_AMD_SHADER_INFO_EXTENSION_NAME)) {
+      device_extensions.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
+      m_amd_shader_info = true;
     }
     vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR executables{};
     if (m_pipeline_executables) {
@@ -58096,6 +58168,267 @@ TestCase BufferGlcAndOrdinaryLoads() {
   return test;
 }
 
+// What the first wave of a two-wave workgroup does after taking its round's
+// token, while the second wave skips that block (EXEC = 0).
+enum class OneWaveOrdering {
+  BufferAtomic,     // A buffer atomic, after which the emitter orders memory.
+  StoreCompletion,  // S_WAITCNT_VSCNT null, 0.
+  CacheInvalidate,  // BUFFER_GL0_INV.
+  LdsAtomic,        // DS_ADD_U32.
+  PairLoad,         // A GLC BUFFER_LOAD_DWORDX2 (a 64-bit atomic load).
+  CommonCompletion, // A buffer atomic, and S_WAITCNT_VSCNT before the barrier.
+};
+
+// A 64-thread wave32 workgroup hands a token from its first wave to its second
+// through LDS between workgroup barriers, 32 rounds, as the persistent culling
+// passes of Saros hand their work claims (CS ef5e760db85b8359): S_BARRIER,
+// S_BARRIER, the first lane alone writes the round's token, S_BARRIER, every
+// lane reads it. AMD's compiler makes each memory barrier of workgroup or wider
+// scope, each subgroup control barrier and each atomic that orders buffer
+// memory an S_BARRIER: one the second wave skips pairs every later barrier of
+// the workgroup with the wrong one, and the second wave reads each token one
+// barrier early (found with a standalone reproducer on an RX 6800S). Each
+// lane counts the rounds it read a stale token; the loop is bounded.
+TestCase WorkgroupOneWaveOrdering(OneWaveOrdering kind,
+                                  bool fence_profile = false) {
+  using O = ShaderOpcode;
+  constexpr u32 groups = 64;
+  constexpr u32 threads = 64;
+  constexpr u32 rounds = 32;
+  static constexpr const char *names[] = {
+      "OneWaveBufferAtomic",    "OneWaveStoreCompletion",
+      "OneWaveCacheInvalidate", "OneWaveLdsAtomic",
+      "OneWavePairLoad",        "OneWaveAtomicCommonCompletion"};
+  static constexpr const char *fence_names[] = {
+      "OneWaveBufferAtomicFences",    "OneWaveStoreCompletionFences",
+      "OneWaveCacheInvalidateFences", "OneWaveLdsAtomicFences",
+      "OneWavePairLoadFences",        "OneWaveAtomicCommonCompletionFences"};
+  const auto index = static_cast<u32>(kind);
+  const bool atomic = kind == OneWaveOrdering::BufferAtomic ||
+                      kind == OneWaveOrdering::CommonCompletion;
+  TestCase test;
+  test.name = fence_profile ? fence_names[index] : names[index];
+  auto &code = test.code;
+  AppendVMovU32(&code, 1, 0); // LDS DWORD 0: the token.
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 1, 1)});
+  AppendVMovU32(&code, 10, 0); // Stale rounds.
+  AppendVMovU32(&code, 11, 1);
+  code.push_back(EncodeVop1(0x01, 2, 4));               // v2 = workgroup id
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 2)); // Its counter.
+  code.push_back(EncodeSMovB32(20, InlineU32(0)));
+  code.push_back(EncodeSopp(0x0c, 0));
+  code.push_back(EncodeSopp(0x0a));
+  const auto loop = static_cast<u32>(code.size());
+  code.push_back(EncodeSop2(0x00, 20, 20, InlineU32(1)));
+  code.push_back(EncodeSopp(0x0c, 0));
+  code.push_back(EncodeSopp(0x0a));
+  code.push_back(EncodeSopp(0x0a));
+  code.push_back(EncodeVopc(0xc2, InlineU32(0), 0)); // vcc = lane 0
+  code.push_back(EncodeSop1(0x3c, 30, 106)); // s_and_saveexec_b32 s30, vcc_lo
+  const auto skip = static_cast<u32>(code.size());
+  code.push_back(0);
+  code.push_back(EncodeVop1(0x01, 4, 20)); // v4 = round
+  switch (kind) {
+  case OneWaveOrdering::BufferAtomic:
+  case OneWaveOrdering::CommonCompletion:
+    AppendVMovU32(&code, 5, 1);
+    AppendBufferStoreOpcode(&code, 0x32, 5, 2, true);
+    code.push_back(EncodeSopp(0x0c, 0));
+    code.push_back(EncodeVop2(0x25, 4, InlineU32(1), 5));
+    break;
+  case OneWaveOrdering::StoreCompletion:
+    code.push_back(0xbbfd0000u); // S_WAITCNT_VSCNT null, 0.
+    break;
+  case OneWaveOrdering::CacheInvalidate:
+    code.push_back(EncodeMubuf0(0x71));
+    code.push_back(EncodeMubuf1(0, 0, 0));
+    break;
+  case OneWaveOrdering::LdsAtomic:
+    AppendVMovU32(&code, 6, 4);
+    code.insert(code.end(), {EncodeDs0(0x00), EncodeDs1(0, 11, 6)});
+    break;
+  case OneWaveOrdering::PairLoad:
+    AppendVMovU32(&code, 6, 0);
+    code.push_back(EncodeMubuf0(0x0d, 0, false, true, true));
+    code.push_back(EncodeMubuf1(8, 12, 6));
+    code.push_back(EncodeSopp(0x0c, 0));
+    AppendVMovU32(&code, 6, 8);
+    code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 8, 6)});
+    break;
+  }
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 4, 1)});
+  code[skip] = EncodeSopp(0x08, static_cast<u32>(code.size()) - skip - 1u);
+  code.push_back(EncodeSop1(0x03, 126, 30)); // exec_lo = s30
+  if (kind == OneWaveOrdering::CommonCompletion)
+    code.push_back(0xbbfd0000u); // S_WAITCNT_VSCNT null, 0.
+  code.push_back(EncodeSopp(0x0c, 0));
+  code.push_back(EncodeSopp(0x0a));
+  code.insert(code.end(), {EncodeDs0(0x36), EncodeDs1(5, 0, 1)});
+  code.push_back(EncodeSopp(0x0c, 0));
+  code.push_back(EncodeVop1(0x01, 6, 20));
+  code.push_back(EncodeVopc(0xc5, Vgpr(5), 6));          // vcc = token != round
+  code.push_back(EncodeVop2(0x01, 7, InlineU32(0), 11)); // v7 = vcc ? 1 : 0
+  code.push_back(EncodeVop2(0x25, 10, Vgpr(7), 10));
+  code.push_back(EncodeSopc(0x0a, 20, InlineU32(rounds)));
+  code.push_back(
+      EncodeSopp(0x05, (loop - static_cast<u32>(code.size()) - 1u) & 0xffffu));
+  code.push_back(EncodeVop1(0x01, 12, 4));
+  code.push_back(EncodeVop2(0x1a, 12, InlineU32(6), 12));
+  code.push_back(EncodeVop2(0x25, 12, Vgpr(0), 12));
+  AppendVMovU32(&code, 13, groups);
+  code.push_back(EncodeVop2(0x25, 12, Vgpr(13), 12));
+  code.push_back(EncodeVop2(0x1a, 12, InlineU32(2), 12));
+  AppendBufferStoreDword(&code, 10, 12);
+  AppendEnd(&code);
+
+  test.initial.assign(groups + groups * threads, 0);
+  test.expected = test.initial;
+  if (atomic)
+    std::fill_n(test.expected.begin(), groups, rounds);
+  test.opcodes = {
+      O::V_MOV_B32,       O::DS_WRITE_B32,       O::V_LSHLREV_B32,
+      O::S_MOV_B32,       O::S_WAITCNT,          O::S_BARRIER,
+      O::S_ADD_U32,       O::V_CMP_EQ_U32,       O::S_AND_SAVEEXEC_B32,
+      O::S_CBRANCH_EXECZ, O::DS_READ_B32,        O::V_CMP_NE_U32,
+      O::V_CNDMASK_B32,   O::V_ADD_NC_U32,       O::S_CMP_LT_U32,
+      O::S_CBRANCH_SCC1,  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  switch (kind) {
+  case OneWaveOrdering::BufferAtomic:
+    test.opcodes.push_back(O::BUFFER_ATOMIC_ADD);
+    break;
+  case OneWaveOrdering::CommonCompletion:
+    test.opcodes.push_back(O::BUFFER_ATOMIC_ADD);
+    test.opcodes.push_back(O::S_WAITCNT_VSCNT);
+    break;
+  case OneWaveOrdering::StoreCompletion:
+    test.opcodes.push_back(O::S_WAITCNT_VSCNT);
+    break;
+  case OneWaveOrdering::CacheInvalidate:
+    test.opcodes.push_back(O::BUFFER_GL0_INV);
+    break;
+  case OneWaveOrdering::LdsAtomic:
+    test.opcodes.push_back(O::DS_ADD_U32);
+    break;
+  case OneWaveOrdering::PairLoad:
+    test.opcodes.push_back(O::BUFFER_LOAD_DWORDX2);
+    break;
+  }
+  // The guest's own: one before the loop, three per round; the completion on
+  // the common path runs in both waves and keeps its subgroup barrier.
+  test.expected_amd_barriers =
+      kind == OneWaveOrdering::CommonCompletion ? 5 : 4;
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.group_id[0] = true;
+  test.compute_info.workgroup_register = 4;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 32;
+  test.compute_info.lds_size_dwords = 4;
+  test.has_compute_info = true;
+  test.dispatch_x = groups;
+  if (fence_profile) {
+    // AMD's emission on any GPU: only guest barriers stay barriers.
+    test.profile = &SubgroupScopeFenceProfile;
+    test.compile_only = true;
+  }
+  return test;
+}
+
+// The barriers and ordered atomics of an AMD-profile translation
+// (Profile::subgroup_scope_fences): control barriers of workgroup scope as
+// the guest has them, subgroup control barriers only in blocks with a guest
+// barrier, and every other memory barrier and atomic of subgroup scope or
+// relaxed.
+void CheckOneWaveOrderingEmission(OneWaveOrdering kind) {
+  const auto test = WorkgroupOneWaveOrdering(kind, true);
+  const auto compiled = CompileCase(test, 64);
+  const auto &spirv = compiled.spirv;
+  std::map<u32, u32> constants;
+  u32 workgroup_barriers = 0, subgroup_barriers = 0, device_fences = 0;
+  u32 ordered_atomics = 0, subgroup_fences = 0;
+  const auto value = [&](u32 id) {
+    const auto found = constants.find(id);
+    Require(test.name, "SPIR-V barriers", found != constants.end(),
+            "barrier operand is not a constant");
+    return found->second;
+  };
+  const u32 ordering = spv::MemorySemanticsAcquireMask |
+                       spv::MemorySemanticsReleaseMask |
+                       spv::MemorySemanticsAcquireReleaseMask |
+                       spv::MemorySemanticsSequentiallyConsistentMask;
+  for (size_t word = 5; word < spirv.size();) {
+    const auto count = spirv[word] >> 16u;
+    const auto opcode = spirv[word] & 0xffffu;
+    Require(test.name, "SPIR-V barriers", count != 0, "malformed module");
+    if (opcode == spv::OpConstant && count == 4)
+      constants[spirv[word + 2]] = spirv[word + 3];
+    if (opcode == spv::OpControlBarrier) {
+      const auto execution = value(spirv[word + 1]);
+      if (execution == spv::ScopeWorkgroup)
+        ++workgroup_barriers;
+      else
+        ++subgroup_barriers;
+    }
+    if (opcode == spv::OpMemoryBarrier) {
+      if (value(spirv[word + 1]) == spv::ScopeSubgroup)
+        ++subgroup_fences;
+      else
+        ++device_fences;
+    }
+    u32 semantics_word = 0, second_word = 0;
+    switch (opcode) {
+    case spv::OpAtomicStore:
+      semantics_word = 3;
+      break;
+    case spv::OpAtomicCompareExchange:
+      semantics_word = 5;
+      second_word = 6;
+      break;
+    case spv::OpAtomicLoad:
+    case spv::OpAtomicExchange:
+    case spv::OpAtomicIIncrement:
+    case spv::OpAtomicIDecrement:
+    case spv::OpAtomicIAdd:
+    case spv::OpAtomicISub:
+    case spv::OpAtomicSMin:
+    case spv::OpAtomicUMin:
+    case spv::OpAtomicSMax:
+    case spv::OpAtomicUMax:
+    case spv::OpAtomicAnd:
+    case spv::OpAtomicOr:
+    case spv::OpAtomicXor:
+      semantics_word = 5;
+      break;
+    default:
+      break;
+    }
+    if (semantics_word != 0 &&
+        (value(spirv[word + semantics_word]) & ordering) != 0)
+      ++ordered_atomics;
+    if (second_word != 0 && (value(spirv[word + second_word]) & ordering) != 0)
+      ++ordered_atomics;
+    word += count;
+  }
+  const bool completion = kind == OneWaveOrdering::CommonCompletion;
+  Require(test.name, "SPIR-V barriers", workgroup_barriers == 4,
+          "expected the guest's 4 workgroup barriers, found " +
+              std::to_string(workgroup_barriers));
+  Require(test.name, "SPIR-V barriers",
+          subgroup_barriers == (completion ? 1u : 0u),
+          "subgroup control barriers outside a guest barrier block: " +
+              std::to_string(subgroup_barriers));
+  Require(test.name, "SPIR-V barriers", device_fences == 0,
+          "memory barriers wider than a subgroup: " +
+              std::to_string(device_fences));
+  Require(test.name, "SPIR-V barriers", ordered_atomics == 0,
+          "ordered atomics: " + std::to_string(ordered_atomics));
+  Require(test.name, "SPIR-V barriers", subgroup_fences != 0,
+          "the guest's ordering left no subgroup-scope memory barrier");
+  std::printf("[ok] %s: %u workgroup barriers, %u subgroup memory barriers\n",
+              test.name, workgroup_barriers, subgroup_fences);
+}
+
 TestCase BufferAtomicVariants() {
   using O = ShaderOpcode;
 
@@ -67446,6 +67779,11 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(BufferWorkgroupQueueWait(32));
   cases.push_back(BufferWorkgroupQueueWait(64));
   cases.push_back(BufferWorkgroupQueueWait(32, true));
+  for (const auto kind :
+       {OneWaveOrdering::BufferAtomic, OneWaveOrdering::StoreCompletion,
+        OneWaveOrdering::CacheInvalidate, OneWaveOrdering::LdsAtomic,
+        OneWaveOrdering::PairLoad, OneWaveOrdering::CommonCompletion})
+    cases.push_back(WorkgroupOneWaveOrdering(kind));
 
   AddCase(IntegerAddSubMul);
   AddCase(BindlessPointerImageSample);
@@ -76824,6 +77162,18 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, BufferOffsetsUsePackedWords(true));
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--one-wave-ordering-only") == 0) {
+    g_amd_shader_info = true;
+    VulkanHarness vulkan;
+    for (const auto kind :
+         {OneWaveOrdering::BufferAtomic, OneWaveOrdering::StoreCompletion,
+          OneWaveOrdering::CacheInvalidate, OneWaveOrdering::LdsAtomic,
+          OneWaveOrdering::PairLoad, OneWaveOrdering::CommonCompletion}) {
+      CheckOneWaveOrderingEmission(kind);
+      RunCase(&vulkan, WorkgroupOneWaveOrdering(kind));
+    }
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-publication-only") == 0) {
     VulkanHarness vulkan;
     for (const u32 wave : {32u, 64u}) {
@@ -77731,6 +78081,11 @@ int main(int argc, char **argv) {
   const auto tests = MakeCases();
   const auto graphics_tests = MakeGraphicsCases();
   CheckOpcodeCoverage(tests, graphics_tests);
+  for (const auto kind :
+       {OneWaveOrdering::BufferAtomic, OneWaveOrdering::StoreCompletion,
+        OneWaveOrdering::CacheInvalidate, OneWaveOrdering::LdsAtomic,
+        OneWaveOrdering::PairLoad, OneWaveOrdering::CommonCompletion})
+    CheckOneWaveOrderingEmission(kind);
   for (const auto &test : tests) {
     RunCase(&vulkan, test);
   }

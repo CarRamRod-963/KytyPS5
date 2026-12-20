@@ -1701,10 +1701,19 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	const auto pointer = EmitStorageBufferElementPointer(
 	    state, wide, index, TypeStorageBufferElementPointer(state, 64));
 	const auto snapshot = state.builder.AllocateId();
+	// An acquire would be an S_BARRIER on AMD (Profile::subgroup_scope_fences): relaxed there,
+	// followed by a subgroup-scope acquire that only keeps later accesses after it.
 	state.builder.AddFunction(spv::OpAtomicLoad, TypeU64(state), snapshot, pointer,
 	                          ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireMask |
-	                                                 spv::MemorySemanticsUniformMemoryMask));
+	                          ConstantU32(state, state.subgroup_scope_fences
+	                                                 ? spv::MemorySemanticsMaskNone
+	                                                 : spv::MemorySemanticsAcquireMask |
+	                                                       spv::MemorySemanticsUniformMemoryMask));
+	if (state.subgroup_scope_fences) {
+		state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeSubgroup),
+		                          ConstantU32(state, spv::MemorySemanticsAcquireMask |
+		                                                 spv::MemorySemanticsUniformMemoryMask));
+	}
 	const std::array<uint32_t, 4> words {
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(0u)),
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(1u))};
@@ -2112,17 +2121,25 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto old = state.builder.AllocateId();
 		const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
 		const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
+		// Ordered atomics can be an S_BARRIER on AMD (Profile::subgroup_scope_fences): relaxed
+		// there, followed by a subgroup-scope barrier.
+		const bool relaxed = state.subgroup_scope_fences;
 		const auto acquire_release =
-		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | semantics);
+		    ConstantU32(state, relaxed ? spv::MemorySemanticsMaskNone
+		                               : spv::MemorySemanticsAcquireReleaseMask | semantics);
 		if (opcode == spv::OpAtomicCompareExchange) {
 			// RDNA2 DS compares DATA and stores DATA2, opposite to BUFFER atomics.
-			state.builder.AddFunction(
-			    opcode, TypeU64(state), old, pointer, scope, acquire_release,
-			    ConstantU32(state, spv::MemorySemanticsAcquireMask | semantics),
-			    ctx.Arg(inst, 2), ctx.Arg(inst, 1));
+			const auto acquire =
+			    ConstantU32(state, relaxed ? spv::MemorySemanticsMaskNone
+			                               : spv::MemorySemanticsAcquireMask | semantics);
+			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope, acquire_release,
+			                          acquire, ctx.Arg(inst, 2), ctx.Arg(inst, 1));
 		} else {
 			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope,
 			                          acquire_release, ctx.Arg(inst, 1));
+		}
+		if (relaxed) {
+			EmitAtomicMemoryBarrier(state, IR::ResourceKind::Lds);
 		}
 		return old;
 	};
