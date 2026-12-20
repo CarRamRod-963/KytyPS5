@@ -32,6 +32,13 @@ struct Profile {
 	// a block with a guest barrier) are then subgroup-scope memory barriers, and guest barriers
 	// order device memory.
 	bool subgroup_scope_fences = false;
+	// AMD's compiler crashes on a mesh shader that writes a per-primitive Layer declared as its
+	// own array variable (it takes it as a block member), and AMD GPUs lost the device on indirect
+	// mesh draws that allocated their outputs after the guest program. Mesh Layer outputs are then
+	// a block member, and mesh shaders allocate their declared maxima before the guest program
+	// and cull the primitives the guest did not allocate.
+	bool mesh_layer_in_block   = false;
+	bool mesh_outputs_at_entry = false;
 	// OpReadClockKHR Device tick in picoseconds; 0 without shaderDeviceClock.
 	uint32_t device_clock_period_ps = 0;
 	// Storage buffer elements past the descriptor range, to the byte, read zero and drop writes.

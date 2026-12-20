@@ -171,6 +171,10 @@ struct ConfigOptions {
 	// subgroup-scope memory barriers from the emulator (--no-subgroup-scope-fences: as on other
 	// GPUs, for an A/B test).
 	bool                   subgroup_scope_fences           = true;
+	// On AMD GPUs, mesh shaders write Layer as a block member and allocate their outputs before
+	// the guest program (--no-mesh-layer-block, --no-mesh-outputs-at-entry: as on other GPUs).
+	bool                   mesh_layer_in_block             = true;
+	bool                   mesh_outputs_at_entry           = true;
 	bool                   native_rt                   = false;
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
@@ -289,6 +293,8 @@ bool                  ShaderSimplificationDisabled();
 bool                  LogPipelineExecutables();
 bool                  RequiredLaneWidthsEnabled();
 bool                  SubgroupScopeFencesEnabled();
+bool                  MeshLayerInBlockEnabled();
+bool                  MeshOutputsAtEntryEnabled();
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();

@@ -120,6 +120,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <regex>
 #include <semaphore>
 #include <set>
 #include <span>
@@ -2506,6 +2507,11 @@ bool g_atomic_coherent_loads = false;
 // The test device turns ordered memory accesses into S_BARRIERs (AMD);
 // KYTY_TEST_NO_SUBGROUP_FENCES=1 emits them as for other GPUs.
 bool g_subgroup_scope_fences = false;
+// The test device's compiler takes a mesh Layer only as a block member and
+// mesh outputs are allocated at entry (AMD); KYTY_TEST_NO_MESH_LAYER_BLOCK=1
+// and KYTY_TEST_NO_MESH_OUTPUTS_AT_ENTRY=1 emit them as for other GPUs.
+bool g_mesh_layer_in_block = false;
+bool g_mesh_outputs_at_entry = false;
 // Enable VK_AMD_shader_info on AMD devices (--one-wave-ordering-only or
 // KYTY_TEST_AMD_SHADER_INFO=1): with it, AMD's driver refuses some pipelines
 // it builds without it (DsReadWriteVariants, ErrorUnknown).
@@ -2585,8 +2591,14 @@ DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
   ret.pack_half_rounds_to_zero |= g_pack_half_rounds_to_zero;
   ret.atomic_coherent_loads |= g_atomic_coherent_loads;
   ret.subgroup_scope_fences |= g_subgroup_scope_fences;
+  ret.mesh_layer_in_block |= g_mesh_layer_in_block;
+  ret.mesh_outputs_at_entry |= g_mesh_outputs_at_entry;
   return ret;
 }
+
+std::vector<u32>
+CompileLayeredMesh(const char *name,
+                   const ShaderRecompiler::Spirv::Profile &profile);
 
 CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   auto user_data =
@@ -36635,6 +36647,171 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Instances 0..3 of a translated mesh program each write their instance as
+  // the render-target array index; every layer of a 4-layer target holds its
+  // instance's colour on the left half, where the allocated primitive lies,
+  // and nothing on the right half, where the primitive the guest did not
+  // allocate lies. On other GPUs the AMD form (block member Layer, outputs at
+  // entry) is drawn as well.
+  void CheckMeshLayers() {
+    constexpr const char *name = "MeshLayers";
+    constexpr u32 width = 8, layers = 4;
+    std::vector<ShaderRecompiler::Spirv::Profile> profiles{
+        DeviceProfile(Maintenance8Profile)};
+    if (!m_amd_vendor) {
+      profiles.push_back({.maintenance8 = true,
+                          .mesh_layer_in_block = true,
+                          .mesh_outputs_at_entry = true});
+    }
+    // Flat colour from location 0.
+    const auto fragment_spirv = [] {
+      using ShaderRecompiler::Spirv::Builder;
+      Builder b;
+      const auto void_type = b.Type(spv::OpTypeVoid);
+      const auto float_type = b.Type(spv::OpTypeFloat, 32);
+      const auto vec4_type = b.Type(spv::OpTypeVector, float_type, 4);
+      const auto in_color = b.DefineGlobalVariable(
+          b.Type(spv::OpTypePointer, spv::StorageClassInput, vec4_type),
+          spv::StorageClassInput);
+      const auto out_color = b.DefineGlobalVariable(
+          b.Type(spv::OpTypePointer, spv::StorageClassOutput, vec4_type),
+          spv::StorageClassOutput);
+      const auto main = b.AllocateId();
+      const auto color = b.AllocateId();
+      b.RequireCapability(spv::CapabilityShader);
+      b.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+      b.AddEntryPoint(spv::ExecutionModelFragment, main, "main",
+                      {in_color, out_color});
+      b.AddExecutionMode(main, spv::ExecutionModeOriginUpperLeft);
+      b.AddAnnotation(spv::OpDecorate, in_color, spv::DecorationLocation, 0);
+      b.AddAnnotation(spv::OpDecorate, in_color, spv::DecorationFlat);
+      b.AddAnnotation(spv::OpDecorate, out_color, spv::DecorationLocation, 0);
+      b.AddFunction(spv::OpFunction, void_type, main,
+                    spv::FunctionControlMaskNone,
+                    b.Type(spv::OpTypeFunction, void_type));
+      b.AddFunction(spv::OpLabel, b.AllocateId());
+      b.AddFunction(spv::OpLoad, vec4_type, color, in_color);
+      b.AddFunction(spv::OpStore, out_color, color);
+      b.AddFunction(spv::OpReturn);
+      b.AddFunction(spv::OpFunctionEnd);
+      return b.Build();
+    }();
+    ValidateSpirv(name, fragment_spirv);
+    for (const auto &profile : profiles) {
+      const char *form =
+          profile.mesh_layer_in_block ? "AMD form" : "standalone Layer";
+      const auto mesh_spirv = CompileLayeredMesh(name, profile);
+      Image target =
+          CreateImageMips(name, width, 1, vk::Format::eR32G32B32A32Sfloat,
+                          vk::ImageUsageFlagBits::eColorAttachment, {}, 4,
+                          vk::ImageLayout::eGeneral, vk::ImageType::e2D,
+                          vk::ImageViewType::e2DArray, layers);
+      const auto mesh_module = CreateShaderModule(name, mesh_spirv);
+      const auto fragment_module = CreateShaderModule(name, fragment_spirv);
+      vk::PushConstantRange push_range{};
+      push_range.stageFlags = vk::ShaderStageFlagBits::eMeshEXT |
+                              vk::ShaderStageFlagBits::eFragment;
+      push_range.size = ShaderRecompiler::IR::NativePushConstantSize;
+      vk::PipelineLayoutCreateInfo layout_info{};
+      layout_info.pushConstantRangeCount = 1;
+      layout_info.pPushConstantRanges = &push_range;
+      vk::PipelineLayout pipeline_layout = nullptr;
+      RequireVk(name, form,
+                m_device.createPipelineLayout(&layout_info, nullptr,
+                                              &pipeline_layout),
+                "vkCreatePipelineLayout");
+      vk::PipelineShaderStageCreateInfo stages[2] = {};
+      stages[0].stage = vk::ShaderStageFlagBits::eMeshEXT;
+      stages[0].module = mesh_module;
+      stages[0].pName = "main";
+      stages[1].stage = vk::ShaderStageFlagBits::eFragment;
+      stages[1].module = fragment_module;
+      stages[1].pName = "main";
+      vk::Viewport viewport{0.0f, 0.0f, static_cast<float>(width),
+                            1.0f, 0.0f, 1.0f};
+      vk::Rect2D scissor{{0, 0}, {width, 1}};
+      vk::PipelineViewportStateCreateInfo viewport_state{};
+      viewport_state.viewportCount = 1;
+      viewport_state.pViewports = &viewport;
+      viewport_state.scissorCount = 1;
+      viewport_state.pScissors = &scissor;
+      vk::PipelineRasterizationStateCreateInfo raster{};
+      raster.polygonMode = vk::PolygonMode::eFill;
+      raster.cullMode = vk::CullModeFlagBits::eNone;
+      raster.lineWidth = 1.0f;
+      vk::PipelineMultisampleStateCreateInfo multisample{};
+      multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
+      vk::PipelineColorBlendAttachmentState blend{};
+      blend.colorWriteMask =
+          vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+      vk::PipelineColorBlendStateCreateInfo color_blend{};
+      color_blend.attachmentCount = 1;
+      color_blend.pAttachments = &blend;
+      vk::PipelineRenderingCreateInfo rendering_pipeline{};
+      rendering_pipeline.colorAttachmentCount = 1;
+      rendering_pipeline.pColorAttachmentFormats = &target.format;
+      vk::GraphicsPipelineCreateInfo pipeline_info{};
+      pipeline_info.pNext = &rendering_pipeline;
+      pipeline_info.stageCount = 2;
+      pipeline_info.pStages = stages;
+      pipeline_info.pViewportState = &viewport_state;
+      pipeline_info.pRasterizationState = &raster;
+      pipeline_info.pMultisampleState = &multisample;
+      pipeline_info.pColorBlendState = &color_blend;
+      pipeline_info.layout = pipeline_layout;
+      vk::Pipeline pipeline = nullptr;
+      RequireVk(name, form,
+                m_device.createGraphicsPipelines(nullptr, 1, &pipeline_info,
+                                                 nullptr, &pipeline),
+                "vkCreateGraphicsPipelines");
+      vk::RenderingAttachmentInfo color{};
+      color.imageView = target.view;
+      color.imageLayout = vk::ImageLayout::eGeneral;
+      color.loadOp = vk::AttachmentLoadOp::eClear;
+      color.storeOp = vk::AttachmentStoreOp::eStore;
+      vk::RenderingInfo rendering{};
+      rendering.renderArea.extent = vk::Extent2D{width, 1};
+      rendering.layerCount = layers;
+      rendering.colorAttachmentCount = 1;
+      rendering.pColorAttachments = &color;
+      vk::CommandBuffer cmd = BeginCommands(name, form);
+      cmd.beginRendering(rendering);
+      cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+      const ShaderRecompiler::IR::PushData push_data{};
+      cmd.pushConstants(pipeline_layout, push_range.stageFlags, 0,
+                        sizeof(push_data), push_data.dwords.data());
+      cmd.drawMeshTasksEXT(1, layers, 1);
+      cmd.endRendering();
+      EndSubmitAndFree(name, form, cmd);
+      const auto texels = ReadImage(name, &target);
+      for (u32 layer = 0; layer < layers; layer++) {
+        for (u32 x = 0; x < width; x++) {
+          const auto *texel = &texels[(layer * width + x) * 4];
+          const bool covered = x < width / 2;
+          const std::array<float, 4> expected =
+              covered ? std::array<float, 4>{static_cast<float>(layer), 1.0f,
+                                             0.25f, 1.0f}
+                      : std::array<float, 4>{};
+          for (u32 c = 0; c < 4; c++) {
+            Require(name, form, std::bit_cast<float>(texel[c]) == expected[c],
+                    "layer " + std::to_string(layer) + " x " +
+                        std::to_string(x) + " component " + std::to_string(c) +
+                        " is " +
+                        std::to_string(std::bit_cast<float>(texel[c])) +
+                        ", expected " + std::to_string(expected[c]));
+          }
+        }
+      }
+      m_device.destroyPipeline(pipeline, nullptr);
+      m_device.destroyPipelineLayout(pipeline_layout, nullptr);
+      m_device.destroyShaderModule(fragment_module, nullptr);
+      m_device.destroyShaderModule(mesh_module, nullptr);
+      DestroyImage(&target);
+    }
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   std::vector<u32> RenderFragment(const GraphicsCase &test,
                                   const CompiledShader &fragment) {
     const bool object_id = !test.object_ids.empty();
@@ -38880,6 +39057,12 @@ private:
       g_subgroup_scope_fences =
           properties.properties.vendorID == 0x1002u &&
           std::getenv("KYTY_TEST_NO_SUBGROUP_FENCES") == nullptr;
+      g_mesh_layer_in_block =
+          properties.properties.vendorID == 0x1002u &&
+          std::getenv("KYTY_TEST_NO_MESH_LAYER_BLOCK") == nullptr;
+      g_mesh_outputs_at_entry =
+          properties.properties.vendorID == 0x1002u &&
+          std::getenv("KYTY_TEST_NO_MESH_OUTPUTS_AT_ENTRY") == nullptr;
       m_amd_vendor = properties.properties.vendorID == 0x1002u;
       if (m_subgroup_plan.compute_size_control) {
         device_features13.subgroupSizeControl = true;
@@ -58826,6 +59009,125 @@ TestCase WorkgroupOneWaveOrdering(OneWaveOrdering kind,
   return test;
 }
 
+// A fast-launch NGG program that allocates 6 vertices and 1 of the 2
+// primitives its subgroup may output, writes the instance (v6) as the
+// render-target array index through POS1.z, and outputs the instance as a
+// colour. Lane 0's primitive covers the left half of the target; lane 1's
+// (not allocated) the right half.
+std::vector<u32> MakeLayeredMeshCode() {
+  std::vector<u32> code;
+  AppendSMovLiteral(&code, 124, 6u | (1u << 12u));
+  code.push_back(EncodeSopp(0x10, 9));
+  AppendVop3(&code, 0x365, 20, 193u, InlineU32(0));
+  AppendVMovLiteral(&code, 22, 0xc0400000u);
+  AppendVMovLiteral(&code, 23, 0x40400000u);
+  AppendVMovLiteral(&code, 24, 0xbf800000u);
+  // x = -3 for lane 0, 3 for lane 4, else 0.
+  code.push_back(EncodeVopc(0xc2, InlineU32(0), 20));
+  code.push_back(EncodeVop2(0x01, 21, InlineU32(0), 22));
+  code.push_back(EncodeVopc(0xc2, InlineU32(4), 20));
+  code.push_back(EncodeVop2(0x01, 21, Vgpr(21), 23));
+  // y = 3 for lanes 2 and 5, else -1.
+  code.push_back(EncodeVopc(0xc2, InlineU32(2), 20));
+  code.push_back(EncodeVop2(0x01, 25, Vgpr(24), 23));
+  code.push_back(EncodeVopc(0xc2, InlineU32(5), 20));
+  code.push_back(EncodeVop2(0x01, 25, Vgpr(25), 23));
+  AppendVMovLiteral(&code, 26, 0u | (1u << 10u) | (2u << 20u));
+  AppendVMovLiteral(&code, 27, 3u | (4u << 10u) | (5u << 20u));
+  code.push_back(EncodeVopc(0xc2, InlineU32(1), 20));
+  code.push_back(EncodeVop2(0x01, 28, Vgpr(26), 27));
+  code.push_back(EncodeExp0(0x14, 0x1, false));
+  code.push_back(EncodeExp1(28, 0, 0, 0));
+  code.push_back(EncodeVop1(0x06, 29, Vgpr(6)));
+  AppendVMovLiteral(&code, 30, 0x3f800000u);
+  AppendVMovLiteral(&code, 31, 0x3e800000u);
+  AppendVMovU32(&code, 32, 0);
+  code.push_back(EncodeExp0(0x0c, 0xf, false));
+  code.push_back(EncodeExp1(21, 25, 32, 30));
+  code.push_back(EncodeExp0(0x0d, 0x4));
+  code.push_back(EncodeExp1(0, 0, 6, 0));
+  code.push_back(EncodeExp0(0x20, 0xf, false));
+  code.push_back(EncodeExp1(29, 30, 31, 30));
+  AppendEnd(&code);
+  return code;
+}
+
+std::vector<u32>
+CompileLayeredMesh(const char *name,
+                   const ShaderRecompiler::Spirv::Profile &profile) {
+  using namespace ShaderRecompiler;
+  static const auto code = MakeLayeredMeshCode();
+  ShaderVertexInputInfo vertex{};
+  vertex.logical_stage = ShaderType::Mesh;
+  vertex.wave_size = 32;
+  // POS1 carries the misc vector with the render-target array index.
+  vertex.pa_cl_vs_out_cntl = (1u << 21u) | (1u << 18u);
+  auto &mesh = vertex.mesh;
+  mesh.input_primitive = static_cast<u32>(Prospero::PrimitiveType::kPointList);
+  mesh.output_primitive_size = 3;
+  mesh.primitives_per_group = 1;
+  mesh.vertices_per_group = 6;
+  mesh.max_vertices = 32;
+  mesh.max_primitives = 2;
+  mesh.fast_launch = true;
+  mesh.wave_size = 32;
+  mesh.host_subgroup_size = 32;
+  mesh.threads_num[0] = 32;
+  mesh.threads_num[1] = mesh.threads_num[2] = 1;
+  CompileOptions options;
+  options.stage = ShaderType::Mesh;
+  options.wave_size = 32;
+  options.profile = &profile;
+  options.input_info.vertex = &vertex;
+  auto translated = TranslateProgram(code, options);
+  auto compiled = CompileProgram(std::move(translated), options, {},
+                                 IR::PushData::GraphicsWindow(true, false));
+  ValidateSpirv(name, compiled.spirv);
+  Require(name, "bindings", compiled.program.bindings.descriptor_mask == 0,
+          "the layered mesh program binds descriptors");
+  return compiled.spirv;
+}
+
+// The mesh form of each AMD workaround (Profile::mesh_layer_in_block,
+// Profile::mesh_outputs_at_entry): Layer as a per-primitive block member
+// instead of its own array, and OpSetMeshOutputsEXT with the declared maxima
+// before the guest function instead of the guest's counts after it.
+void CheckMeshOutputEmission() {
+  constexpr const char *name = "MeshOutputEmission";
+  for (const bool amd : {false, true}) {
+    const ShaderRecompiler::Spirv::Profile profile{.maintenance8 = true,
+                                                   .mesh_layer_in_block = amd,
+                                                   .mesh_outputs_at_entry =
+                                                       amd};
+    const auto spirv = CompileLayeredMesh(name, profile);
+    std::string text;
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+    Require(name, "disassembly",
+            tools.Disassemble(spirv, &text, SPV_BINARY_TO_TEXT_OPTION_NONE),
+            "failed to disassemble the mesh shader");
+    const bool member = std::regex_search(
+        text, std::regex(R"(OpMemberDecorate %\S+ 0 BuiltIn Layer)"));
+    const bool own_array =
+        std::regex_search(text, std::regex(R"(OpDecorate %\S+ BuiltIn Layer)"));
+    Require(name, amd ? "AMD Layer" : "Layer",
+            CountText(text, "BuiltIn Layer") == 1 && member == amd &&
+                own_array == !amd,
+            amd ? "Layer is not a block member" : "Layer is not its own array");
+    // The entry point is the last function; the guest function is called
+    // from it.
+    const auto entry = text.rfind("OpFunction %");
+    const auto set = text.find("OpSetMeshOutputsEXT", entry);
+    const auto call = text.find("OpFunctionCall", entry);
+    Require(name, amd ? "AMD allocation" : "allocation",
+            CountText(text, "OpSetMeshOutputsEXT") == 1 &&
+                set != std::string::npos && call != std::string::npos &&
+                (set < call) == amd,
+            amd ? "the maxima are not allocated before the guest function"
+                : "the guest's counts are not allocated after it");
+  }
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 // The barriers and ordered atomics of an AMD-profile translation
 // (Profile::subgroup_scope_fences): control barriers of workgroup scope as
 // the guest has them, subgroup control barriers only in blocks with a guest
@@ -78087,6 +78389,12 @@ int main(int argc, char **argv) {
     CheckDynamicRenderingState();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--mesh-layers-only") == 0) {
+    CheckMeshOutputEmission();
+    VulkanHarness vulkan;
+    vulkan.CheckMeshLayers();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--polygon-mode-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRasterization(false);
@@ -78592,6 +78900,8 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, test);
   }
   CheckHelperInvocations(vulkan);
+  CheckMeshOutputEmission();
+  vulkan.CheckMeshLayers();
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
   vulkan.CheckScalarLeafCall();

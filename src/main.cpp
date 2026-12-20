@@ -157,6 +157,13 @@ static void PrintUsage() {
 	         "                                       ordered atomics of other GPUs, which AMD's\n"
 	         "                                       compiler turns into workgroup barriers\n"
 	         "                                       (diagnostic). Default: off.\n");
+	::printf("  --no-mesh-layer-block                On AMD GPUs, declare a mesh shader's Layer\n"
+	         "                                       output as its own array, which AMD's\n"
+	         "                                       compiler crashes on (diagnostic).\n"
+	         "                                       Default: off.\n");
+	::printf("  --no-mesh-outputs-at-entry           On AMD GPUs, allocate mesh shader outputs\n"
+	         "                                       after the guest program, as on other GPUs\n"
+	         "                                       (diagnostic). Default: off.\n");
 	::printf("  --log-pipeline-executables           Log the lane width the GPU driver runs each\n"
 	         "                                       shader stage with. Default: off.\n");
 	::printf(
@@ -403,6 +410,8 @@ static constexpr Flag FLAGS[] = {
     {"--required-lane-widths", &ConfigOptions::required_lane_widths},
     {"--no-required-lane-widths", &ConfigOptions::required_lane_widths, false},
     {"--no-subgroup-scope-fences", &ConfigOptions::subgroup_scope_fences, false},
+    {"--no-mesh-layer-block", &ConfigOptions::mesh_layer_in_block, false},
+    {"--no-mesh-outputs-at-entry", &ConfigOptions::mesh_outputs_at_entry, false},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},

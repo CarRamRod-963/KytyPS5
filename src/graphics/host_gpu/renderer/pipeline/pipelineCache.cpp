@@ -249,6 +249,14 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 		                                "than one subgroup\n"
 		                              : "Shader orderings: as on other GPUs "
 		                                "(--no-subgroup-scope-fences)\n");
+		Log::WriteToConsoleAndLog(std::string("Mesh shaders: Layer ") +
+		                          (Config::MeshLayerInBlockEnabled()
+		                               ? "in a block"
+		                               : "as its own array (--no-mesh-layer-block)") +
+		                          ", outputs allocated " +
+		                          (Config::MeshOutputsAtEntryEnabled()
+		                               ? "at entry with the declared maxima\n"
+		                               : "after the guest program (--no-mesh-outputs-at-entry)\n"));
 	}
 	return {.maintenance8             = graphics.maintenance8_enabled,
 	        .native_float_min_max     = vendor == 0x1002u,
@@ -256,6 +264,8 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 	        .pack_half_rounds_to_zero = vendor == 0x1002u,
 	        .atomic_coherent_loads    = vendor == 0x1002u,
 	        .subgroup_scope_fences    = vendor == 0x1002u && Config::SubgroupScopeFencesEnabled(),
+	        .mesh_layer_in_block      = vendor == 0x1002u && Config::MeshLayerInBlockEnabled(),
+	        .mesh_outputs_at_entry    = vendor == 0x1002u && Config::MeshOutputsAtEntryEnabled(),
 	        .device_clock_period_ps   = graphics.device_clock_period_ps,
 	        .robust_buffer_access     = graphics.robust_buffer_access_enabled,
 	        .r8_srgb_views            = graphics.r8_srgb_views,

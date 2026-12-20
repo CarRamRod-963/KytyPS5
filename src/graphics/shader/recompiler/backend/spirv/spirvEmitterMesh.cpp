@@ -35,6 +35,18 @@ uint32_t MeshOutputType(EmitterState& state, IR::StageOutputKind kind) {
 	}
 }
 
+uint32_t MeshBool(EmitterState& state, spv::Op op, uint32_t a, uint32_t b) {
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(op, TypeBool(state), result, a, b);
+	return result;
+}
+
+uint32_t MeshSelectU32(EmitterState& state, uint32_t condition, uint32_t accept, uint32_t reject) {
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelect, TypeU32(state), result, condition, accept, reject);
+	return result;
+}
+
 uint32_t MeshPrimitiveType(EmitterState& state) {
 	const auto size = state.input_info.vertex->mesh.output_primitive_size;
 	return size == 1u ? TypeU32(state) : TypeU32Vector(state, size);
@@ -51,7 +63,20 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 		const bool cull = output.kind == IR::StageOutputKind::CullDistance;
 		auto& variable = clip ? state.clip_distance_variable
 		                 : cull ? state.cull_distance_variable : output.variable_id;
-		if (variable == 0) {
+		const bool layer_block =
+		    output.kind == IR::StageOutputKind::Layer && state.profile.mesh_layer_in_block;
+		if (variable == 0 && layer_block) {
+			// AMD's compiler takes a per-primitive Layer only as a block member (Profile).
+			const auto block = state.builder.DecoratedType(
+			    spv::OpTypeStruct,
+			    {{spv::OpDecorate, {spv::DecorationBlock}},
+			     {spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInLayer}},
+			     {spv::OpMemberDecorate, {0, spv::DecorationPerPrimitiveEXT}}},
+			    type);
+			variable = MeshArray(state, spv::StorageClassOutput, block, mesh.max_primitives);
+			state.interface_variables.push_back(variable);
+			state.builder.AddName(variable, output.debug_name.c_str());
+		} else if (variable == 0) {
 			const auto element_type = clip || cull
 			                              ? state.builder.Type(spv::OpTypeArray, type,
 			                                                   ConstantU32(state, clip ? clip_distance_count
@@ -156,16 +181,49 @@ void EmitMeshEntryPoint(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
 	EmitLabel(state, state.builder.AllocateId());
+	const auto& mesh     = state.input_info.vertex->mesh;
+	const bool  at_entry = state.profile.mesh_outputs_at_entry;
+	if (at_entry) {
+		// The declared maxima are allocated before the guest program runs (Profile); primitives the
+		// guest does not allocate are culled below. Its own allocation starts empty, in case it
+		// makes none.
+		state.builder.AddFunction(spv::OpSetMeshOutputsEXT, ConstantU32(state, mesh.max_vertices),
+		                          ConstantU32(state, mesh.max_primitives));
+		state.lane_half = 0;
+		const auto first =
+		    MeshBool(state, spv::OpIEqual, EmitLocalInvocationIndex(state), ConstantU32(state, 0));
+		EmitIfCondition(state, first, [&] {
+			for (uint32_t field = 0; field < 2; field++) {
+				state.builder.AddFunction(spv::OpStore,
+				                          MeshElement(state, state.mesh_allocation,
+				                                      spv::StorageClassWorkgroup, TypeU32(state),
+				                                      ConstantU32(state, field)),
+				                          ConstantU32(state, 0));
+			}
+		});
+		EmitBarrier(state);
+	}
 	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
 	                          state.mesh_guest_func);
 	// All guest waves finish before the uniform Vulkan allocation and output stores.
 	EmitBarrier(state);
-	const auto vertices   = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 0));
-	const auto primitives = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 1));
-	state.builder.AddFunction(spv::OpSetMeshOutputsEXT, vertices,
-	                          primitives); // OpSetMeshOutputsEXT
+	auto vertices   = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
+	                           TypeU32(state), ConstantU32(state, 0));
+	auto primitives = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
+	                           TypeU32(state), ConstantU32(state, 1));
+	if (at_entry) {
+		// An allocation past the declared maxima outputs nothing.
+		const auto valid = MeshBool(
+		    state, spv::OpLogicalAnd,
+		    MeshBool(state, spv::OpULessThanEqual, vertices, ConstantU32(state, mesh.max_vertices)),
+		    MeshBool(state, spv::OpULessThanEqual, primitives,
+		             ConstantU32(state, mesh.max_primitives)));
+		vertices   = MeshSelectU32(state, valid, vertices, ConstantU32(state, 0));
+		primitives = MeshSelectU32(state, valid, primitives, ConstantU32(state, 0));
+	} else {
+		state.builder.AddFunction(spv::OpSetMeshOutputsEXT, vertices,
+		                          primitives); // OpSetMeshOutputsEXT
+	}
 	for (uint32_t half = 0; half < state.lane_count; half++) {
 		state.lane_half      = half;
 		const auto index     = EmitLocalInvocationIndex(state);
@@ -195,7 +253,7 @@ void EmitMeshEntryPoint(EmitterState& state) {
 		});
 		const auto is_primitive = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpULessThan, TypeBool(state), is_primitive, index,
-		                          primitives);
+		                          at_entry ? ConstantU32(state, mesh.max_primitives) : primitives);
 		EmitIfCondition(state, is_primitive, [&] {
 			const auto packed = MeshLoad(state, state.mesh_primitive_data[0], spv::StorageClassPrivate,
 			                             TypeU32(state), ConstantU32(state, half));
@@ -207,6 +265,30 @@ void EmitMeshEntryPoint(EmitterState& state) {
 				state.builder.AddFunction(
 				    spv::OpBitFieldUExtract, TypeU32(state), vertex[component], packed,
 				    ConstantU32(state, component * 10u), ConstantU32(state, 9));
+			}
+			const auto null_culled = [&] {
+				const auto null_bit = EmitBinaryU32(state, spv::OpBitwiseAnd, packed,
+				                                    ConstantU32(state, 0x80000000u));
+				const auto culled   = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), culled, null_bit,
+				                          ConstantU32(state, 0));
+				return culled;
+			};
+			uint32_t culled = 0;
+			if (at_entry) {
+				// Primitives past the guest's allocation, or naming a vertex past it, are culled
+				// and name vertex 0.
+				culled = MeshBool(state, spv::OpLogicalOr, null_culled(),
+				                  MeshBool(state, spv::OpUGreaterThanEqual, index, primitives));
+				for (uint32_t component = 0; component < size; component++) {
+					culled = MeshBool(
+					    state, spv::OpLogicalOr, culled,
+					    MeshBool(state, spv::OpUGreaterThanEqual, vertex[component], vertices));
+				}
+				for (uint32_t component = 0; component < size; component++) {
+					vertex[component] =
+					    MeshSelectU32(state, culled, ConstantU32(state, 0), vertex[component]);
+				}
 			}
 			auto primitive = vertex[0];
 			if (size > 1u) {
@@ -227,11 +309,9 @@ void EmitMeshEntryPoint(EmitterState& state) {
 				                          MeshElement(state, state.mesh_primitive_id, spv::StorageClassOutput,
 				                                      TypeI32(state), index), id);
 			}
-			const auto null_bit =
-			    EmitBinaryU32(state, spv::OpBitwiseAnd, packed, ConstantU32(state, 0x80000000u));
-			const auto culled = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), culled, null_bit,
-			                          ConstantU32(state, 0));
+			if (!at_entry) {
+				culled = null_culled();
+			}
 			state.builder.AddFunction(spv::OpStore,
 			                          MeshElement(state, state.mesh_cull, spv::StorageClassOutput,
 			                                      TypeBool(state), index),
@@ -243,8 +323,17 @@ void EmitMeshEntryPoint(EmitterState& state) {
 				const auto layer = MeshLoad(state, output.mesh_data_variable,
 				                            spv::StorageClassWorkgroup, TypeU32(state),
 				                            vertex[state.input_info.vertex->mesh.provoking_vertex]);
-				const auto pointer = MeshElement(state, output.variable_id, spv::StorageClassOutput,
-				                                 TypeU32(state), index);
+				uint32_t   pointer = 0;
+				if (state.profile.mesh_layer_in_block) {
+					pointer = state.builder.AllocateId();
+					state.builder.AddFunction(
+					    spv::OpAccessChain,
+					    TypePointer(state, spv::StorageClassOutput, TypeU32(state)), pointer,
+					    output.variable_id, index, ConstantU32(state, 0));
+				} else {
+					pointer = MeshElement(state, output.variable_id, spv::StorageClassOutput,
+					                      TypeU32(state), index);
+				}
 				state.builder.AddFunction(spv::OpStore, pointer, layer);
 			}
 		});
