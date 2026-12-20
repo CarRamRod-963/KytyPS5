@@ -38,6 +38,10 @@ enum class MaximalReconvergence { Auto, On, Off };
 // to the size where that is faster than a GPU copy on this host (measured at startup).
 enum class InPlaceReadbacks { Auto, On, Off };
 
+// --mesh-layer-windows: draw layered mesh draws in windows of 8 layers. Auto does so where a
+// startup probe finds that the driver keeps only the low 3 bits of a mesh shader's Layer.
+enum class MeshLayerWindows { Auto, On, Off };
+
 using Keymap = std::vector<std::string>;
 using ControllerColor = std::array<uint8_t, 3>;
 
@@ -172,6 +176,7 @@ struct ConfigOptions {
 	// the guest program (--no-mesh-layer-block, --no-mesh-outputs-at-entry: as on other GPUs).
 	bool                   mesh_layer_in_block             = true;
 	bool                   mesh_outputs_at_entry           = true;
+	MeshLayerWindows       mesh_layer_windows              = MeshLayerWindows::Auto;
 	bool                   native_rt                   = false;
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
@@ -291,6 +296,7 @@ bool                  RequiredLaneWidthsEnabled();
 bool                  SubgroupScopeFencesEnabled();
 bool                  MeshLayerInBlockEnabled();
 bool                  MeshOutputsAtEntryEnabled();
+MeshLayerWindows      GetMeshLayerWindows();
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();

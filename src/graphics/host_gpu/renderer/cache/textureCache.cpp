@@ -2535,6 +2535,11 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	return image.FindView(desc.view_info);
 }
 
+vk::ImageView TextureCache::FindTargetView(ImageId id, const ImageViewInfo& view) {
+	std::scoped_lock lock {m_lock};
+	return m_slot_images[id].FindView(view);
+}
+
 vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];

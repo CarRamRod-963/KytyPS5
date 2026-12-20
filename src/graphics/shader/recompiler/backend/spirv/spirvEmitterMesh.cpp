@@ -183,6 +183,13 @@ void EmitMeshEntryPoint(EmitterState& state) {
 	EmitLabel(state, state.builder.AllocateId());
 	const auto& mesh     = state.input_info.vertex->mesh;
 	const bool  at_entry = state.profile.mesh_outputs_at_entry;
+	uint32_t    window   = 0;
+	if (state.profile.mesh_layer_windows &&
+	    std::ranges::any_of(state.outputs, [](const OutputBinding& output) {
+		    return output.kind == IR::StageOutputKind::Layer;
+	    })) {
+		window = EmitPushDataLoad(state, ConstantU32(state, IR::PushData::MeshLayerWindowDword));
+	}
 	if (at_entry) {
 		// The declared maxima are allocated before the guest program runs (Profile); primitives the
 		// guest does not allocate are culled below. Its own allocation starts empty, in case it
@@ -323,7 +330,25 @@ void EmitMeshEntryPoint(EmitterState& state) {
 				const auto layer = MeshLoad(state, output.mesh_data_variable,
 				                            spv::StorageClassWorkgroup, TypeU32(state),
 				                            vertex[state.input_info.vertex->mesh.provoking_vertex]);
-				uint32_t   pointer = 0;
+				if (window != 0) {
+					// Window k draws only the primitives of layers 8k..8k+7. The driver keeps
+					// Layer & 7 for the attachment views of the window and gives the pixel stage
+					// the whole value; no window (UINT32_MAX) draws every primitive.
+					const auto windowed =
+					    MeshBool(state, spv::OpINotEqual, window, ConstantU32(state, UINT32_MAX));
+					const auto other =
+					    MeshBool(state, spv::OpLogicalAnd, windowed,
+					             MeshBool(state, spv::OpINotEqual,
+					                      EmitBinaryU32(state, spv::OpShiftRightLogical, layer,
+					                                    ConstantU32(state, 3)),
+					                      window));
+					state.builder.AddFunction(spv::OpStore,
+					                          MeshElement(state, state.mesh_cull,
+					                                      spv::StorageClassOutput, TypeBool(state),
+					                                      index),
+					                          MeshBool(state, spv::OpLogicalOr, culled, other));
+				}
+				uint32_t pointer = 0;
 				if (state.profile.mesh_layer_in_block) {
 					pointer = state.builder.AllocateId();
 					state.builder.AddFunction(

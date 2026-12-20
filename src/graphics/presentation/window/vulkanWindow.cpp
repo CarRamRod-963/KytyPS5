@@ -8,6 +8,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/meshLayerProbe.h"
 #include "graphics/host_gpu/renderer/queueSubmitter.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -1196,6 +1197,26 @@ void WindowContext::CreateVulkan() {
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions));
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
+	{
+		// Before the recording thread takes the command entries: the probe records on this thread.
+		const auto decision = DecideMeshLayerWindows(
+		    Config::GetMeshLayerWindows(), graphic_ctx.mesh_shader_enabled,
+		    graphic_ctx.physical_device_properties.vendorID, [&] {
+			    vk::Queue queue;
+			    graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &queue);
+			    return ProbeMeshLayer(graphic_ctx.physical_device, graphic_ctx.device, queue,
+			                          graphic_ctx.queue_family);
+		    });
+		graphic_ctx.mesh_layer_windows = decision.enabled;
+		if (graphic_ctx.mesh_shader_enabled) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Mesh shaders: {} ({})\n",
+			    decision.enabled ? "Layer limited to 3 bits by the driver; layered mesh draws are "
+			                       "drawn in windows of 8 layers"
+			                     : "full Layer range",
+			    decision.reason));
+		}
+	}
 	// Before the allocator takes its entries from the dispatcher.
 	if (Config::VulkanRecordingThreadEnabled()) {
 		VulkanRecording::Install();

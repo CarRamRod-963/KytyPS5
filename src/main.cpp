@@ -160,6 +160,12 @@ static void PrintUsage() {
 	         "                                       output as its own array, which AMD's\n"
 	         "                                       compiler crashes on (diagnostic).\n"
 	         "                                       Default: off.\n");
+	::printf(
+	    "  --mesh-layer-windows <value>         Auto, On, or Off: draw layered mesh draws once "
+	    "per\n"
+	    "                                       window of 8 layers. Auto does so where a startup\n"
+	    "                                       probe finds the driver keeps only 3 bits of a\n"
+	    "                                       mesh shader's Layer. Default: Auto.\n");
 	::printf("  --no-mesh-outputs-at-entry           On AMD GPUs, allocate mesh shader outputs\n"
 	         "                                       after the guest program, as on other GPUs\n"
 	         "                                       (diagnostic). Default: off.\n");
@@ -616,6 +622,11 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		} else if (arg == "--maximal-reconvergence") {
 			if (!ParseEnum(value, options.config.maximal_reconvergence)) {
 				::printf("invalid maximal reconvergence: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--mesh-layer-windows") {
+			if (!ParseEnum(value, options.config.mesh_layer_windows)) {
+				::printf("invalid mesh layer windows: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--in-place-readbacks") {
