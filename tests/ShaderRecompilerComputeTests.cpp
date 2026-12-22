@@ -2197,8 +2197,10 @@ struct TestCase {
   bool has_user_data = false;
   u32 image_descriptor_swizzle = DstSel(4, 5, 6, 7);
   bool compile_only = false;
-  // AMD GPUs with VK_AMD_shader_info: S_BARRIER instructions in the pipeline.
+  // AMD GPUs with VK_AMD_shader_info: S_BARRIER instructions in the pipeline,
+  // and how many more its compiler may add where every wave runs them.
   int expected_amd_barriers = -1;
+  int optional_amd_barriers = 0;
   size_t storage_buffer_range_bytes = 0;
   std::vector<u32> storage_buffer_offsets;
   std::vector<std::pair<u32, u32>> storage_buffer_ranges;
@@ -2590,6 +2592,21 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
     }
   }
   for (const auto &forbidden : test.forbidden_spirv) {
+    // The cases forbid half arithmetic. A module that packs halves natively
+    // has the capability for the conversion alone.
+    if (g_native_half_rte && forbidden == "OpCapability Float16" &&
+        text.find("OpFConvert") != std::string::npos) {
+      std::istringstream lines(text);
+      for (std::string line; std::getline(lines, line);) {
+        const bool half_result = line.find(" %half ") != std::string::npos ||
+                                 line.find(" %v2half ") != std::string::npos;
+        if (half_result && line.find("OpFConvert") == std::string::npos &&
+            line.find("OpTypeVector") == std::string::npos) {
+          Fail(test.name, "SPIR-V disassembly", "half arithmetic: " + line);
+        }
+      }
+      continue;
+    }
     if (text.find(forbidden) != std::string::npos) {
       Fail(test.name, "SPIR-V disassembly",
            std::string("found forbidden text: ") + forbidden);
@@ -34188,10 +34205,13 @@ public:
       std::printf("[amd-isa] %s: %d S_BARRIER instructions\n", test.name,
                   barriers);
       Require(test.name, "AMD disassembly",
-              barriers == test.expected_amd_barriers,
+              barriers >= test.expected_amd_barriers &&
+                  barriers <=
+                      test.expected_amd_barriers + test.optional_amd_barriers,
               "expected " + std::to_string(test.expected_amd_barriers) +
-                  " S_BARRIER instructions, the pipeline has " +
-                  std::to_string(barriers));
+                  " S_BARRIER instructions (and up to " +
+                  std::to_string(test.optional_amd_barriers) +
+                  " more), the pipeline has " + std::to_string(barriers));
     }
 
     std::vector<vk::DescriptorPoolSize> pool_sizes;
@@ -60617,10 +60637,14 @@ TestCase WorkgroupOneWaveOrdering(OneWaveOrdering kind,
     test.opcodes.push_back(O::BUFFER_LOAD_DWORDX2);
     break;
   }
-  // The guest's own: one before the loop, three per round; the completion on
-  // the common path runs in both waves and keeps its subgroup barrier.
-  test.expected_amd_barriers =
-      kind == OneWaveOrdering::CommonCompletion ? 5 : 4;
+  // The guest's own: one before the loop, three per round. The completion on
+  // the common path keeps its subgroup control barrier, which asks for no
+  // rendezvous of the workgroup, and the guest barrier right after it orders
+  // the same memory: RDNA2's compiler makes it an S_BARRIER of its own (both
+  // waves run it), RDNA4's does not.
+  test.expected_amd_barriers = 4;
+  test.optional_amd_barriers =
+      kind == OneWaveOrdering::CommonCompletion ? 1 : 0;
   test.compute_info.threads_num[0] = threads;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
