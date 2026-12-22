@@ -730,6 +730,12 @@
            </widget>
           </item>
           <item>
+           <widget class="QCheckBox" name="checkBox_no_native_half_rte">
+            <property name="toolTip"><string>Turns off the faster 16-bit float conversion on AMD Radeon: shaders convert with integer arithmetic instead. The picture should be the same. Ticked = as in earlier builds, slower. For comparing speed in a report; off for normal play.</string></property>
+            <property name="text"><string>Convert 16-bit floats with integer math (Radeon speed fix off)</string></property>
+           </widget>
+          </item>
+          <item>
            <layout class="QHBoxLayout" name="meshLayerWindowsLayout">
             <item>
              <widget class="QLabel" name="label_mesh_layer_windows">

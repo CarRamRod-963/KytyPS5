@@ -186,6 +186,7 @@ public:
 	bool                   no_subgroup_scope_fences    = false;
 	bool                   no_mesh_layer_block         = false;
 	bool                   no_mesh_outputs_at_entry    = false;
+	bool                   no_native_half_rte          = false;
 	MeshLayerWindows       mesh_layer_windows          = MeshLayerWindows::Auto;
 	bool                   renderdoc_enabled           = false;
 	bool                   pro_enabled                 = false;
@@ -256,6 +257,7 @@ public:
 		no_subgroup_scope_fences    = other.no_subgroup_scope_fences;
 		no_mesh_layer_block         = other.no_mesh_layer_block;
 		no_mesh_outputs_at_entry    = other.no_mesh_outputs_at_entry;
+		no_native_half_rte          = other.no_native_half_rte;
 		mesh_layer_windows          = other.mesh_layer_windows;
 		renderdoc_enabled           = other.renderdoc_enabled;
 		pro_enabled                 = other.pro_enabled;
