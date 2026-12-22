@@ -375,6 +375,10 @@ bool MeshOutputsAtEntryEnabled() {
 	return g_config->mesh_outputs_at_entry;
 }
 
+bool NativeHalfRteEnabled() {
+	return g_config->native_half_rte;
+}
+
 MeshLayerWindows GetMeshLayerWindows() {
 	return g_config->mesh_layer_windows;
 }

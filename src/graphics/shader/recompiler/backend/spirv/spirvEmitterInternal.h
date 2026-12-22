@@ -121,6 +121,7 @@ struct EmitterState {
 	uint32_t                                        i32_type = 0;
 	uint32_t                                        f32_type = 0;
 	uint32_t                                        f64_type = 0;
+	uint32_t                                        half_pair_type = 0;
 	uint32_t                                        u32_pair_type = 0;
 	uint32_t                                        i32_pair_type = 0;
 	uint32_t                                        function_type = 0;

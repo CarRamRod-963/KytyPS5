@@ -2508,6 +2508,12 @@ size_t SpirvCodeWords(const std::vector<u32> &spirv) {
 // The test device packs halves toward zero (AMD): cases are emitted as the
 // emitter would for it (HostShaderProfile), set when the harness picks it.
 bool g_pack_half_rounds_to_zero = false;
+// Such a device converts to halves natively (Profile::native_half_rte, set as
+// by the emulator); KYTY_TEST_NO_NATIVE_HALF_RTE=1 keeps the integer form.
+bool g_native_half_rte = false;
+// shaderFloat16 is enabled with the 16-bit modes the native form declares, on
+// any vendor (CheckNativeHalfRte).
+bool g_half_rte_supported = false;
 // The test device reads coherent loads again only as atomics (AMD).
 bool g_atomic_coherent_loads = false;
 // The test device turns ordered memory accesses into S_BARRIERs (AMD);
@@ -2563,11 +2569,14 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
          "failed to disassemble emitted SPIR-V");
   }
   for (auto required : test.required_spirv) {
-    // Half packing is integer arithmetic on such a device.
+    // Half packing is a native conversion or integer arithmetic on such a
+    // device.
     if (g_pack_half_rounds_to_zero &&
         required.find("PackHalf2x16") != std::string::npos &&
         required.find("Unpack") == std::string::npos) {
-      required = "OpBitFieldInsert";
+      required = text.find("OpCapability Float16") != std::string::npos
+                     ? "OpFConvert"
+                     : "OpBitFieldInsert";
     }
     // Coherent DWORD loads are atomic loads on such a device.
     if (g_atomic_coherent_loads &&
@@ -2622,6 +2631,7 @@ ShaderRecompiler::Spirv::Profile
 DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
   auto ret = profile;
   ret.pack_half_rounds_to_zero |= g_pack_half_rounds_to_zero;
+  ret.native_half_rte |= g_native_half_rte;
   ret.atomic_coherent_loads |= g_atomic_coherent_loads;
   ret.subgroup_scope_fences |= g_subgroup_scope_fences;
   ret.mesh_layer_in_block |= g_mesh_layer_in_block;
@@ -39192,7 +39202,8 @@ private:
   bool m_pipeline_executables = false;
   bool m_amd_vendor = false;
 
-  // The S_BARRIER instructions of a compute pipeline's AMD disassembly.
+  // The barriers of a compute pipeline's AMD disassembly: S_BARRIER, or on
+  // RDNA4 the S_BARRIER_WAIT of each split S_BARRIER_SIGNAL / S_BARRIER_WAIT.
   int CountAmdBarriers(const char *name, vk::Pipeline pipeline) {
     const auto get_info = reinterpret_cast<PFN_vkGetShaderInfoAMD>(
         m_device.getProcAddr("vkGetShaderInfoAMD"));
@@ -39705,7 +39716,9 @@ private:
       // translated for where the device can pick another, as the emulator
       // does (PlanSubgroups): a wave32 program on a 64-lane device runs in
       // 32-lane subgroups.
+      vk::PhysicalDeviceFloatControlsProperties float_controls{};
       vk::PhysicalDeviceSubgroupSizeControlProperties size_control{};
+      size_control.pNext = &float_controls;
       vk::PhysicalDeviceSubgroupProperties subgroup{};
       subgroup.pNext = &size_control;
       vk::PhysicalDeviceProperties2 properties{};
@@ -39721,6 +39734,22 @@ private:
                                 vk::ShaderStageFlagBits::eCompute)};
       m_subgroup_plan = PlanSubgroups(m_subgroup_device, false);
       g_pack_half_rounds_to_zero = properties.properties.vendorID == 0x1002u;
+      g_half_rte_supported = SupportsHalfRte(
+          available_features12.shaderFloat16 == true, float_controls);
+      device_features12.shaderFloat16 = g_half_rte_supported;
+      g_native_half_rte =
+          g_pack_half_rounds_to_zero && g_half_rte_supported &&
+          std::getenv("KYTY_TEST_NO_NATIVE_HALF_RTE") == nullptr;
+      std::printf(
+          "[host]    16-bit float controls: shaderFloat16 %d, RTE %d, "
+          "denormals %d, special values %d, independence rounding %s, "
+          "denormals %s\n",
+          available_features12.shaderFloat16 == true,
+          float_controls.shaderRoundingModeRTEFloat16 == true,
+          float_controls.shaderDenormPreserveFloat16 == true,
+          float_controls.shaderSignedZeroInfNanPreserveFloat16 == true,
+          vk::to_string(float_controls.roundingModeIndependence).c_str(),
+          vk::to_string(float_controls.denormBehaviorIndependence).c_str());
       g_atomic_coherent_loads = properties.properties.vendorID == 0x1002u;
       g_subgroup_scope_fences =
           properties.properties.vendorID == 0x1002u &&
@@ -40669,6 +40698,272 @@ void CheckWave32LaneGroups(VulkanHarness *vulkan) {
   g_free_compute_subgroup_size = true;
   RunCase(vulkan, Wave32LaneGroupCase(&groups));
   g_free_compute_subgroup_size = false;
+}
+
+// The half nearest to a float, ties to even, as the guest's V_CVT_F16_F32
+// gives it: subnormal halves kept, finite overflow to infinity, a NaN quiet
+// with the top of its payload.
+u32 NearestEvenHalf(u32 bits) {
+  const u32 sign = (bits >> 16u) & 0x8000u;
+  const u32 magnitude = bits & 0x7fffffffu;
+  if (magnitude > 0x7f800000u) {
+    return sign | 0x7e00u | ((magnitude >> 13u) & 0x3ffu);
+  }
+  const double value = std::bit_cast<float>(magnitude);
+  if (value >= 65520.0) {
+    return sign | 0x7c00u;
+  }
+  if (value < 0x1p-14) {
+    return sign | static_cast<u32>(std::nearbyint(value * 0x1p24));
+  }
+  const int exponent = std::ilogb(value);
+  const auto mantissa =
+      static_cast<u32>(std::nearbyint(std::ldexp(value, 10 - exponent)));
+  return sign | ((static_cast<u32>(exponent + 14) << 10u) + mantissa);
+}
+
+// Every half, the midpoint to the next one and the floats beside both, in both
+// signs; the ends of the float range and a few NaNs; then random bits.
+std::vector<u32> HalfConversionInputs(u32 count) {
+  std::vector<u32> inputs;
+  inputs.reserve(count);
+  const auto add = [&](u32 bits) {
+    inputs.push_back(bits);
+    inputs.push_back(bits | 0x80000000u);
+  };
+  const auto half_value = [](u32 half) {
+    return half < 0x400u
+               ? half * 0x1p-24
+               : std::ldexp(1024.0 + (half & 0x3ffu), int(half >> 10u) - 25);
+  };
+  for (u32 half = 0; half < 0x7c00u; ++half) {
+    const double low = half_value(half), high = half_value(half + 1u);
+    for (const double value : {low, (low + high) * 0.5}) {
+      const auto bits = std::bit_cast<u32>(static_cast<float>(value));
+      if (bits != 0) {
+        add(bits - 1u);
+      }
+      add(bits);
+      add(bits + 1u);
+    }
+  }
+  for (const u32 bits :
+       {0x007fffffu, 0x00800000u, 0x7f7fffffu, 0x7f800000u, 0x47800000u,
+        0x7f800001u, 0x7fa00000u, 0x7fc00000u, 0x7fc02000u, 0x7fffffffu}) {
+    add(bits);
+  }
+  std::mt19937 random(0x16f0u);
+  while (inputs.size() < count) {
+    inputs.push_back(static_cast<u32>(random()));
+  }
+  inputs.resize(count);
+  return inputs;
+}
+
+// One thread per input DWORD. Single: V_CVT_F16_F32 of the DWORD, a NaN
+// stored as 0x7e00 (its payload is the host's business). Pair: the DWORD and
+// its neighbour as two pairs of finite halves, multiplied by V_PK_MUL_F16; the
+// products are exact as floats and round separately in both halves of the
+// packed result.
+TestCase NativeHalfCase(const ShaderProfile *profile, const char *name,
+                        u32 wave_size, bool pair) {
+  using O = ShaderOpcode;
+  constexpr u32 threads = 64;
+  constexpr u32 count = 1u << 19u;
+  TestCase test;
+  test.name = name;
+  auto &code = test.code;
+  code.push_back(EncodeVop1(0x01, 1, 4));               // v1 = workgroup id
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(6), 1)); // * threads
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(0), 1));      // v1 = input index
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 1)); // its byte offset
+  AppendBufferLoadDword(&code, 3, 2);
+  if (pair) {
+    code.push_back(EncodeVop2(0x1d, 4, InlineU32(4), 2)); // the neighbour
+    AppendBufferLoadDword(&code, 5, 4);
+    AppendVop3p(&code, 0x10, 6, Vgpr(3), Vgpr(5), 0, 0x3);
+  } else {
+    AppendVMovU32(&code, 6, 0);
+    code.push_back(EncodeVop1(0x0a, 6, Vgpr(3)));
+    AppendVMovLiteral(&code, 7, 0x7fffu);
+    code.push_back(EncodeVop2(0x1b, 7, Vgpr(6), 7));
+    AppendVMovLiteral(&code, 8, 0x7c00u);
+    code.push_back(EncodeVopc(0xc4, Vgpr(7), 8)); // vcc = NaN
+    AppendVMovLiteral(&code, 9, 0x7e00u);
+    code.push_back(EncodeVop2(0x01, 6, Vgpr(6), 9));
+  }
+  AppendVMovLiteral(&code, 10, count * 4u);
+  code.push_back(EncodeVop2(0x25, 10, Vgpr(2), 10));
+  AppendBufferStoreDword(&code, 6, 10);
+  AppendEnd(&code);
+
+  test.initial = HalfConversionInputs(count);
+  if (pair) {
+    // Finite halves of every exponent.
+    std::mt19937 random(0xf16u);
+    for (auto &word : test.initial) {
+      const auto bits = static_cast<u32>(random());
+      const auto finite = [](u32 half) {
+        return (half & 0x7c00u) == 0x7c00u ? half ^ 0x4000u : half;
+      };
+      word = finite(bits & 0xffffu) | (finite(bits >> 16u) << 16u);
+    }
+  }
+  test.expected = test.initial;
+  const auto value = [](u32 half) {
+    const u32 magnitude = half & 0x7fffu;
+    const double result = magnitude < 0x400u
+                              ? magnitude * 0x1p-24
+                              : std::ldexp(1024.0 + (magnitude & 0x3ffu),
+                                           int(magnitude >> 10u) - 25);
+    return static_cast<float>((half & 0x8000u) != 0 ? -result : result);
+  };
+  for (u32 i = 0; i < count; ++i) {
+    const u32 input = test.initial[i];
+    if (pair) {
+      const u32 other = test.initial[i ^ 1u];
+      const auto product = [&](u32 shift) {
+        return NearestEvenHalf(
+            std::bit_cast<u32>(value((input >> shift) & 0xffffu) *
+                               value((other >> shift) & 0xffffu)));
+      };
+      test.expected.push_back(product(0) | (product(16) << 16u));
+    } else {
+      const u32 half = NearestEvenHalf(input);
+      test.expected.push_back((half & 0x7fffu) > 0x7c00u ? 0x7e00u : half);
+    }
+  }
+  test.initial.resize(test.expected.size());
+  test.opcodes = {O::V_MOV_B32,         O::V_LSHLREV_B32,      O::V_ADD_NC_U32,
+                  O::BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (pair) {
+    test.opcodes.insert(test.opcodes.end(), {O::V_XOR_B32, O::V_PK_MUL_F16});
+  } else {
+    test.opcodes.insert(
+        test.opcodes.end(),
+        {O::V_CVT_F16_F32, O::V_AND_B32, O::V_CMP_GT_U32, O::V_CNDMASK_B32});
+  }
+  test.profile = profile;
+  test.has_compute_info = true;
+  test.compute_info.wave_size = wave_size;
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.group_id[0] = true;
+  test.compute_info.workgroup_register = 4;
+  test.compute_info.thread_ids_num = 1;
+  test.dispatch_x = count / threads;
+  return test;
+}
+
+// A float-to-half conversion rounds to nearest even whichever way a device's
+// profile emits it: PackHalf2x16, integer arithmetic (AMD, whose PackHalf2x16
+// truncates), or a native OpFConvert in the 16-bit nearest-even mode
+// (Profile::native_half_rte). The emitted forms are checked for the AMD
+// profile on every device; each form a device has then converts every edge
+// value of the half range in 32- and 64-lane guest waves.
+void CheckNativeHalfRte(VulkanHarness *vulkan) {
+  static const ShaderProfile integer{.maintenance8 = true,
+                                     .pack_half_rounds_to_zero = true};
+  static const ShaderProfile native{.maintenance8 = true,
+                                    .pack_half_rounds_to_zero = true,
+                                    .native_half_rte = true};
+  const bool device_native = std::exchange(g_native_half_rte, false);
+  {
+    const char *name = "NativeHalfRteEmission";
+    constexpr const char *modes[] = {"RoundingModeRTE 16", "DenormPreserve 16",
+                                     "SignedZeroInfNanPreserve 16",
+                                     "OpCapability Float16", "OpTypeFloat 16"};
+    const auto emit = [&](const std::vector<u32> &body,
+                          const ShaderProfile &profile) {
+      TestCase test;
+      test.name = name;
+      test.code = body;
+      AppendStoreVgpr(&test.code, 6, 0);
+      AppendEnd(&test.code);
+      test.initial = {0};
+      test.expected = {0};
+      test.profile = &profile;
+      const auto spirv = CompileCase(test, 64).spirv; // Validates it.
+      spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+      std::string text;
+      Require(name, "disassembly", tools.Disassemble(spirv, &text),
+              "failed to disassemble");
+      return text;
+    };
+    const auto check = [&](const char *what, const std::string &text,
+                           bool converts) {
+      for (const char *mode : modes) {
+        Require(name, what, CountText(text, mode) == (converts ? 1u : 0u),
+                std::string(converts ? "expected one " : "unexpected ") + mode);
+      }
+    };
+    std::vector<u32> convert;
+    AppendVMovLiteral(&convert, 1, 0x3f802001u);
+    convert.push_back(EncodeVop1(0x0a, 6, Vgpr(1)));
+    auto twice = convert;
+    twice.push_back(EncodeVop1(0x0a, 6, Vgpr(6)));
+    AppendVop3p(&twice, 0x10, 6, Vgpr(6), Vgpr(6), 0, 0x3);
+    const auto text = emit(twice, native);
+    check("native", text, true);
+    Require(name, "native",
+            text.find("OpFConvert") != std::string::npos &&
+                text.find(" PackHalf2x16") == std::string::npos,
+            "the conversion is not an OpFConvert alone");
+    const auto integer_text = emit(twice, integer);
+    check("integer", integer_text, false);
+    Require(name, "integer",
+            integer_text.find("OpFConvert") == std::string::npos,
+            "the integer form converts natively");
+    // The guest's truncating conversion takes no rounding mode.
+    std::vector<u32> truncate;
+    AppendVMovLiteral(&truncate, 1, 0x3f803fffu);
+    truncate.push_back(EncodeVop2(0x2f, 6, Vgpr(1), 1));
+    const auto truncate_text = emit(truncate, native);
+    check("truncating conversion", truncate_text, false);
+    Require(name, "truncating conversion",
+            truncate_text.find("OpFConvert") == std::string::npos,
+            "V_CVT_PKRTZ_F16_F32 became a host conversion");
+    // A device may tie the 16-bit modes to the 64-bit ones.
+    auto with_double = convert;
+    with_double.push_back(EncodeVop1(0x10, 2, Vgpr(1)));
+    with_double.push_back(EncodeVop1(0x0f, 4, Vgpr(2)));
+    with_double.push_back(EncodeVop1(0x0a, 6, Vgpr(4)));
+    const auto double_text = emit(with_double, native);
+    check("64-bit floats", double_text, false);
+    Require(name, "64-bit floats",
+            double_text.find("OpTypeFloat 64") != std::string::npos,
+            "the module has no 64-bit float");
+    std::printf("[compute] %-32s ok\n", name);
+  }
+  if (vulkan != nullptr) {
+    const bool device_truncates =
+        std::exchange(g_pack_half_rounds_to_zero, false);
+    static const ShaderProfile packed{.maintenance8 = true};
+    for (const u32 wave_size : {32u, 64u}) {
+      for (const bool pair : {false, true}) {
+        if (!device_truncates) {
+          RunCase(vulkan,
+                  NativeHalfCase(&packed,
+                                 pair ? "HalfPairsPackHalf" : "HalfPackHalf",
+                                 wave_size, pair));
+        }
+        RunCase(vulkan, NativeHalfCase(
+                            &integer, pair ? "HalfPairsInteger" : "HalfInteger",
+                            wave_size, pair));
+        if (g_half_rte_supported) {
+          RunCase(vulkan, NativeHalfCase(
+                              &native, pair ? "HalfPairsNative" : "HalfNative",
+                              wave_size, pair));
+        } else {
+          std::printf("[compute] %-32s unavailable, skipped\n",
+                      pair ? "HalfPairsNative" : "HalfNative");
+        }
+      }
+    }
+    g_pack_half_rounds_to_zero = device_truncates;
+  }
+  g_native_half_rte = device_native;
 }
 
 void CheckHelperInvocations(VulkanHarness &vulkan) {
@@ -78710,6 +79005,11 @@ int main(int argc, char **argv) {
     CheckWave32LaneGroups(&vulkan);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--native-half-rte-only") == 0) {
+    VulkanHarness vulkan;
+    CheckNativeHalfRte(&vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--helper-invocations-only") == 0) {
     VulkanHarness vulkan;
     CheckHelperInvocations(vulkan);
@@ -79755,6 +80055,7 @@ int main(int argc, char **argv) {
   }
   CheckHelperInvocations(vulkan);
   CheckWave32LaneGroups(&vulkan);
+  CheckNativeHalfRte(&vulkan);
   CheckMeshOutputEmission();
   vulkan.CheckMeshLayers();
   vulkan.CheckGpuSuspendPoint();

@@ -184,6 +184,9 @@ struct ConfigOptions {
 	// of 32 lanes as a guest wave (--no-wave32-lane-groups: one wave per subgroup, diagnostic).
 	bool                   wave32_lane_groups              = true;
 	bool                   mesh_outputs_at_entry           = true;
+	// On AMD GPUs with 16-bit float controls, floats convert to halves natively, rounding to
+	// nearest even (--no-native-half-rte: integer arithmetic, for an A/B test).
+	bool                   native_half_rte                 = true;
 	MeshLayerWindows       mesh_layer_windows              = MeshLayerWindows::Auto;
 	// Quad DPP permutes of pixel shaders read through quad operations, which include helper
 	// invocations (--no-quad-helper-reads: subgroup shuffles as before).
@@ -315,6 +318,7 @@ bool                  SubgroupScopeFencesEnabled();
 bool                  MeshLayerInBlockEnabled();
 bool                  Wave32LaneGroupsEnabled();
 bool                  MeshOutputsAtEntryEnabled();
+bool                  NativeHalfRteEnabled();
 MeshLayerWindows      GetMeshLayerWindows();
 bool                  QuadHelperReadsEnabled();
 bool                  BcStorageShadowEnabled();

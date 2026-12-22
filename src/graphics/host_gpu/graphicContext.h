@@ -73,6 +73,9 @@ struct GraphicContext {
 	// Layered mesh draws are drawn once per window of 8 layers: the driver keeps only the low
 	// 3 bits of a mesh shader's Layer (startup probe, --mesh-layer-windows).
 	bool                                      mesh_layer_windows                    = false;
+	// shaderFloat16 is enabled with the 16-bit nearest-even rounding, denormal and signed
+	// zero/Inf/NaN modes: 32-bit floats convert to halves as the guest's do.
+	bool                                      half_rte_enabled                      = false;
 	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};
 	// Descriptor indexing with update-after-bind sampled images (BindlessTable), and the
 	// table's set layout once a renderer created it.

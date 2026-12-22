@@ -94,6 +94,19 @@ template <typename T, typename Enumerator>
 	}
 }
 
+// Whether shaders can convert floats to halves in the 16-bit nearest-even rounding mode, with
+// subnormal halves, infinities and NaNs kept (Spirv::Profile::native_half_rte). A device whose
+// 16-bit modes are not independent of the 32-bit ones is left out: modules keep the default modes
+// for 32-bit floats.
+inline bool SupportsHalfRte(bool                                             shader_float16,
+                            const vk::PhysicalDeviceFloatControlsProperties& controls) {
+	return shader_float16 && controls.shaderRoundingModeRTEFloat16 == VK_TRUE &&
+	       controls.shaderDenormPreserveFloat16 == VK_TRUE &&
+	       controls.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE &&
+	       controls.roundingModeIndependence != vk::ShaderFloatControlsIndependence::eNone &&
+	       controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
+}
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_VULKANCOMMON_H_

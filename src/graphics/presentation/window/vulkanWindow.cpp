@@ -774,6 +774,23 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.shaderInt64 = VK_TRUE;
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
+	// AMD's PackHalf2x16 rounds toward zero; an OpFConvert in the 16-bit nearest-even mode is the
+	// guest's conversion. A device that ties the 16-bit modes to the 32-bit ones cannot take them
+	// (modules keep the default 32-bit modes).
+	graphics.half_rte_enabled =
+	    properties2.properties.vendorID == 0x1002u &&
+	    SupportsHalfRte(supported12.shaderFloat16 == VK_TRUE, float_controls);
+	if (graphics.half_rte_enabled) {
+		features12.shaderFloat16 = VK_TRUE;
+	}
+	LOGF("Vulkan 16-bit float controls: shaderFloat16=%s RTE=%s denormals=%s special values=%s "
+	     "(independence: rounding %s, denormals %s)\n",
+	     supported12.shaderFloat16 == VK_TRUE ? "true" : "false",
+	     float_controls.shaderRoundingModeRTEFloat16 == VK_TRUE ? "true" : "false",
+	     float_controls.shaderDenormPreserveFloat16 == VK_TRUE ? "true" : "false",
+	     float_controls.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE ? "true" : "false",
+	     vk::to_string(float_controls.roundingModeIndependence).c_str(),
+	     vk::to_string(float_controls.denormBehaviorIndependence).c_str());
 
 	auto features13                = WindowContext::RequiredVulkan13Features();
 	features13.robustImageAccess   = supported13.robustImageAccess;
