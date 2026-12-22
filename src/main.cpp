@@ -175,6 +175,10 @@ static void PrintUsage() {
 	::printf("  --no-mesh-outputs-at-entry           On AMD GPUs, allocate mesh shader outputs\n"
 	         "                                       after the guest program, as on other GPUs\n"
 	         "                                       (diagnostic). Default: off.\n");
+	::printf("  --no-native-half-rte                 On AMD GPUs, convert floats to 16-bit floats\n"
+	         "                                       with integer arithmetic instead of the GPU's\n"
+	         "                                       conversion (slower; diagnostic).\n"
+	         "                                       Default: off.\n");
 	::printf("  --shader-simplification <value>      Full, NoLoads, NoPeephole, NoCse, NoSink, or\n"
 	         "                                       Off (GPU test): the steps of the driver\n"
 	         "                                       simplification that run. NoLoads keeps\n"
@@ -439,6 +443,7 @@ static constexpr Flag FLAGS[] = {
     {"--no-mesh-layer-block", &ConfigOptions::mesh_layer_in_block, false},
     {"--no-wave32-lane-groups", &ConfigOptions::wave32_lane_groups, false},
     {"--no-mesh-outputs-at-entry", &ConfigOptions::mesh_outputs_at_entry, false},
+    {"--no-native-half-rte", &ConfigOptions::native_half_rte, false},
     {"--quad-helper-reads", &ConfigOptions::quad_helper_reads},
     {"--no-quad-helper-reads", &ConfigOptions::quad_helper_reads, false},
     {"--bc-storage-shadow", &ConfigOptions::bc_storage_shadow},

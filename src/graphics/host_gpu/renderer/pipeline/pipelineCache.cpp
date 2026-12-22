@@ -265,7 +265,8 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 	// 0x10de) order the signed zeros and return the other operand of a single NaN as well, but
 	// give a canonical NaN for two NaN operands. AMD's PackHalf2x16 rounds toward zero, and AMD
 	// reads coherent loads again only when they are atomic.
-	const auto vendor = graphics.physical_device_properties.vendorID;
+	const auto vendor          = graphics.physical_device_properties.vendorID;
+	const bool native_half_rte = graphics.half_rte_enabled && Config::NativeHalfRteEnabled();
 	if (static std::atomic_bool logged = false;
 	    vendor == 0x1002u && !logged.exchange(true, std::memory_order_relaxed)) {
 		Log::WriteToConsoleAndLog(Config::SubgroupScopeFencesEnabled()
@@ -273,6 +274,10 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 		                                "than one subgroup\n"
 		                              : "Shader orderings: as on other GPUs "
 		                                "(--no-subgroup-scope-fences)\n");
+		Log::WriteToConsoleAndLog(
+		    native_half_rte             ? "Half conversion: native FP16 RTE\n"
+		    : graphics.half_rte_enabled ? "Half conversion: integer RTE (--no-native-half-rte)\n"
+		                                : "Half conversion: integer RTE (no 16-bit float controls)\n");
 		Log::WriteToConsoleAndLog(std::string("Mesh shaders: Layer ") +
 		                          (Config::MeshLayerInBlockEnabled()
 		                               ? "in a block"
@@ -312,6 +317,7 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 	        .native_float_min_max       = vendor == 0x1002u,
 	        .ordered_float_min_max      = vendor == 0x10deu,
 	        .pack_half_rounds_to_zero   = vendor == 0x1002u,
+	        .native_half_rte            = native_half_rte,
 	        .atomic_coherent_loads      = vendor == 0x1002u,
 	        .subgroup_scope_fences      = vendor == 0x1002u && Config::SubgroupScopeFencesEnabled(),
 	        .mesh_layer_in_block        = vendor == 0x1002u && Config::MeshLayerInBlockEnabled(),

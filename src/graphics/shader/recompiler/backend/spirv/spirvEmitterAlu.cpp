@@ -262,9 +262,33 @@ uint32_t EmitF32BitsToF16RteBits(EmitterState& state, uint32_t bits) {
 	return EmitOrU32(state, sign, magnitude);
 }
 
+// The half pair type of a module that converts natively (Profile::native_half_rte). The first use
+// declares the 16-bit float modes the conversion needs; nothing else in a module has 16-bit floats.
+static uint32_t TypeHalfPair(EmitterState& state) {
+	if (state.half_pair_type == 0) {
+		auto& builder = state.builder;
+		builder.RequireCapability(spv::CapabilityFloat16);
+		builder.RequireCapability(spv::CapabilityRoundingModeRTE);
+		builder.RequireCapability(spv::CapabilityDenormPreserve);
+		builder.RequireCapability(spv::CapabilitySignedZeroInfNanPreserve);
+		for (const auto mode: {spv::ExecutionModeRoundingModeRTE, spv::ExecutionModeDenormPreserve,
+		                       spv::ExecutionModeSignedZeroInfNanPreserve}) {
+			builder.AddExecutionMode(state.main_func, mode, 16u);
+		}
+		state.half_pair_type =
+		    builder.Type(spv::OpTypeVector, builder.Type(spv::OpTypeFloat, 16u), 2u);
+	}
+	return state.half_pair_type;
+}
+
 uint32_t EmitPackHalf2x16(EmitterState& state, uint32_t pair) {
 	if (!state.profile.pack_half_rounds_to_zero) {
 		return EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32>(state, pair);
+	}
+	if (state.profile.native_half_rte && !state.program.info.float64) {
+		// The bitcast puts component 0 in the low 16 bits, as PackHalf2x16 does.
+		return Unary(state, spv::OpBitcast, TypeU32(state),
+		             Unary(state, spv::OpFConvert, TypeHalfPair(state), pair));
 	}
 	const auto half_bits = [&](uint32_t index) {
 		const auto component = state.builder.AllocateId();
