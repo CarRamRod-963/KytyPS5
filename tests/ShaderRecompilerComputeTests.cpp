@@ -39217,10 +39217,10 @@ private:
     for (size_t line = 0; line < text.size();) {
       const auto end = std::min(text.find('\n', line), text.size());
       const auto first = text.find_first_not_of(" \t", line);
-      if (first < end && text.compare(first, 9, "s_barrier") == 0 &&
-          (first + 9 == end || text[first + 9] == ' ' ||
-           text[first + 9] == '\t' || text[first + 9] == '\r')) {
-        ++count;
+      if (first < end) {
+        const auto opcode = std::string_view(text).substr(
+            first, text.find_first_of(" \t\r\n", first) - first);
+        count += opcode == "s_barrier" || opcode == "s_barrier_wait";
       }
       line = end + 1;
     }
