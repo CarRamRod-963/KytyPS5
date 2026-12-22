@@ -22,8 +22,9 @@ struct Profile {
 	bool pack_half_rounds_to_zero = false;
 	// With pack_half_rounds_to_zero: the device has shaderFloat16 and the 16-bit RoundingModeRTE,
 	// DenormPreserve and SignedZeroInfNanPreserve modes, so the conversions are an OpFConvert to a
-	// half pair in those modes instead. Modules with 64-bit floats keep the integer arithmetic:
-	// devices may require equal modes for 16-bit and 64-bit floats.
+	// half pair in those modes instead, with the halves' signs set from the floats. Modules with
+	// 64-bit floats keep the integer arithmetic: devices may require equal modes for 16-bit and
+	// 64-bit floats.
 	bool native_half_rte = false;
 	// A Volatile load of a Coherent buffer does not read memory again in a poll loop on AMD's
 	// driver (a workgroup polling its predecessor's published value never saw it on RDNA2), so

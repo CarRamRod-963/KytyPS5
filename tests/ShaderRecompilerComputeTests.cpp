@@ -41310,7 +41310,12 @@ TestCase NativeHalfCase(const ShaderProfile *profile, const char *name,
 
   test.initial = HalfConversionInputs(count);
   if (pair) {
-    // Finite halves of every exponent.
+    // Finite halves of every exponent, after every product of the edge values
+    // in the low half and other ones in the high half: zeros of both signs,
+    // the ends of the subnormal and normal ranges, products that round to zero.
+    static constexpr u32 edges[] = {
+        0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x03ffu, 0x83ffu, 0x0400u, 0x8400u,
+        0x1000u, 0x9000u, 0x3800u, 0xb800u, 0x3c00u, 0xbc00u, 0x7bffu, 0xfbffu};
     std::mt19937 random(0xf16u);
     for (auto &word : test.initial) {
       const auto bits = static_cast<u32>(random());
@@ -41318,6 +41323,12 @@ TestCase NativeHalfCase(const ShaderProfile *profile, const char *name,
         return (half & 0x7c00u) == 0x7c00u ? half ^ 0x4000u : half;
       };
       word = finite(bits & 0xffffu) | (finite(bits >> 16u) << 16u);
+    }
+    constexpr u32 edge_count = std::size(edges);
+    for (u32 i = 0; i < edge_count * edge_count; ++i) {
+      const u32 a = i % edge_count, b = i / edge_count;
+      test.initial[i * 2u] = edges[a] | (edges[b ^ 1u] << 16u);
+      test.initial[i * 2u + 1u] = edges[b] | (edges[(a + 6u) % 16u] << 16u);
     }
   }
   test.expected = test.initial;
@@ -41329,20 +41340,36 @@ TestCase NativeHalfCase(const ShaderProfile *profile, const char *name,
                                            int(magnitude >> 10u) - 25);
     return static_cast<float>((half & 0x8000u) != 0 ? -result : result);
   };
+  // Results of -0: from a float of -0, and rounded from one below zero.
+  std::array<std::array<u32, 2>, 2> negative_zeros{};
+  const auto convert = [&](u32 bits, u32 component) {
+    const u32 half = NearestEvenHalf(bits);
+    if (half == 0x8000u) {
+      ++negative_zeros[component][bits == 0x80000000u ? 0 : 1];
+    }
+    return half;
+  };
   for (u32 i = 0; i < count; ++i) {
     const u32 input = test.initial[i];
     if (pair) {
       const u32 other = test.initial[i ^ 1u];
       const auto product = [&](u32 shift) {
-        return NearestEvenHalf(
-            std::bit_cast<u32>(value((input >> shift) & 0xffffu) *
-                               value((other >> shift) & 0xffffu)));
+        return convert(std::bit_cast<u32>(value((input >> shift) & 0xffffu) *
+                                          value((other >> shift) & 0xffffu)),
+                       shift / 16u);
       };
-      test.expected.push_back(product(0) | (product(16) << 16u));
+      const u32 low = product(0);
+      test.expected.push_back(low | (product(16) << 16u));
     } else {
-      const u32 half = NearestEvenHalf(input);
+      const u32 half = convert(input, 0);
       test.expected.push_back((half & 0x7fffu) > 0x7c00u ? 0x7e00u : half);
     }
+  }
+  for (u32 component = 0; component < (pair ? 2u : 1u); ++component) {
+    Require(name, "inputs",
+            negative_zeros[component][0] != 0 &&
+                negative_zeros[component][1] != 0,
+            "the inputs miss a way to a negative zero");
   }
   test.initial.resize(test.expected.size());
   test.opcodes = {O::V_MOV_B32,         O::V_LSHLREV_B32,      O::V_ADD_NC_U32,
@@ -41421,6 +41448,13 @@ void CheckNativeHalfRte(VulkanHarness *vulkan) {
             text.find("OpFConvert") != std::string::npos &&
                 text.find(" PackHalf2x16") == std::string::npos,
             "the conversion is not an OpFConvert alone");
+    // The low half's sign is bit 31 of the first float, the high half's of the
+    // second, a constant zero in the two scalar conversions.
+    Require(name, "native signs",
+            CountText(text, "OpFConvert") == 3 &&
+                CountText(text, " %uint_2147483648\n") == 1 &&
+                CountText(text, " %uint_32768\n") == 3,
+            "the halves' signs are not set from the floats");
     const auto integer_text = emit(twice, integer);
     check("integer", integer_text, false);
     Require(name, "integer",

@@ -285,15 +285,27 @@ uint32_t EmitPackHalf2x16(EmitterState& state, uint32_t pair) {
 	if (!state.profile.pack_half_rounds_to_zero) {
 		return EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32>(state, pair);
 	}
-	if (state.profile.native_half_rte && !state.program.info.float64) {
-		// The bitcast puts component 0 in the low 16 bits, as PackHalf2x16 does.
-		return Unary(state, spv::OpBitcast, TypeU32(state),
-		             Unary(state, spv::OpFConvert, TypeHalfPair(state), pair));
-	}
-	const auto half_bits = [&](uint32_t index) {
+	const auto float_bits = [&](uint32_t index) {
 		const auto component = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, pair, index);
-		return EmitF32BitsToF16RteBits(state, EmitBitcastF32ToU32(state, component));
+		return EmitBitcastF32ToU32(state, component);
+	};
+	if (state.profile.native_half_rte && !state.program.info.float64) {
+		// The bitcast puts component 0 in the low 16 bits, as PackHalf2x16 does.
+		const auto halves = Unary(state, spv::OpBitcast, TypeU32(state),
+		                          Unary(state, spv::OpFConvert, TypeHalfPair(state), pair));
+		// Every half has its float's sign, but an RX 9070 XT gives +0 for a converted product of
+		// -0 in spite of the modes: set the signs from the floats' own bits.
+		const auto low_sign =
+		    EmitAndConstant(state,
+		                    Binary(state, spv::OpShiftRightLogical, TypeU32(state), float_bits(0),
+		                           ConstantU32(state, 16)),
+		                    0x8000u);
+		const auto high_sign = EmitAndConstant(state, float_bits(1), 0x80000000u);
+		return EmitOrU32(state, halves, EmitOrU32(state, low_sign, high_sign));
+	}
+	const auto half_bits = [&](uint32_t index) {
+		return EmitF32BitsToF16RteBits(state, float_bits(index));
 	};
 	return EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
 	    state, half_bits(0), half_bits(1), ConstantU32(state, 16), ConstantU32(state, 16));
