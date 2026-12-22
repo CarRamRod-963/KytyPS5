@@ -378,6 +378,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_no_subgroup_scope_fences->setChecked(info.no_subgroup_scope_fences);
 	m_ui->checkBox_no_mesh_layer_block->setChecked(info.no_mesh_layer_block);
 	m_ui->checkBox_no_mesh_outputs_at_entry->setChecked(info.no_mesh_outputs_at_entry);
+	m_ui->checkBox_no_native_half_rte->setChecked(info.no_native_half_rte);
 	ListInit(m_ui->comboBox_mesh_layer_windows, info.mesh_layer_windows);
 }
 
@@ -632,6 +633,7 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.no_subgroup_scope_fences = ui.checkBox_no_subgroup_scope_fences->isChecked();
 	info.no_mesh_layer_block      = ui.checkBox_no_mesh_layer_block->isChecked();
 	info.no_mesh_outputs_at_entry = ui.checkBox_no_mesh_outputs_at_entry->isChecked();
+	info.no_native_half_rte       = ui.checkBox_no_native_half_rte->isChecked();
 	info.mesh_layer_windows =
 	    TextToEnum<Configuration::MeshLayerWindows>(ui.comboBox_mesh_layer_windows->currentText());
 }

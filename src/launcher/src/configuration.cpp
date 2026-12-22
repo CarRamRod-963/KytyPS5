@@ -93,6 +93,7 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(no_subgroup_scope_fences);
 	KYTY_CFG_SET(no_mesh_layer_block);
 	KYTY_CFG_SET(no_mesh_outputs_at_entry);
+	KYTY_CFG_SET(no_native_half_rte);
 	KYTY_CFG_SET(mesh_layer_windows);
 	KYTY_CFG_SET(renderdoc_enabled);
 	KYTY_CFG_SET(pro_enabled);
@@ -210,6 +211,7 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(no_subgroup_scope_fences);
 	KYTY_CFG_GET(no_mesh_layer_block);
 	KYTY_CFG_GET(no_mesh_outputs_at_entry);
+	KYTY_CFG_GET(no_native_half_rte);
 	KYTY_CFG_GET(mesh_layer_windows);
 	if (EnumToText(mesh_layer_windows).isEmpty()) {
 		mesh_layer_windows = MeshLayerWindows::Auto;

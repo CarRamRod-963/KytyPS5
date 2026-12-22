@@ -321,6 +321,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	AddFlag(args, info.no_subgroup_scope_fences, "--no-subgroup-scope-fences");
 	AddFlag(args, info.no_mesh_layer_block, "--no-mesh-layer-block");
 	AddFlag(args, info.no_mesh_outputs_at_entry, "--no-mesh-outputs-at-entry");
+	AddFlag(args, info.no_native_half_rte, "--no-native-half-rte");
 	if (info.mesh_layer_windows != Configuration::MeshLayerWindows::Auto) {
 		args << "--mesh-layer-windows" << EnumToText(info.mesh_layer_windows);
 	}
