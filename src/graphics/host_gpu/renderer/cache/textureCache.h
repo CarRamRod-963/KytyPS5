@@ -565,7 +565,7 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick                 = 0;
-	// --memory-reclaim.
+	// --memory-reclaim, --no-over-limit-collection.
 	struct ReclaimEvent {
 		GuestRange             requested;
 		MemoryReclaim::Request request = MemoryReclaim::Request::Image;
@@ -577,6 +577,7 @@ private:
 	MemoryReclaim::Gate       m_reclaim_gate;
 	ReclaimEvent              m_reclaim_event;
 	uint32_t                  m_reclaim_rounds        = 0;
+	bool                      m_over_limit_collection = true;
 	// Registered images and their accounted bytes, and the garbage collector's report state.
 	uint64_t                              m_image_count    = 0;
 	uint64_t                              m_image_bytes    = 0;

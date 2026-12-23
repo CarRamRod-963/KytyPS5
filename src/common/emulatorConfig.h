@@ -174,6 +174,10 @@ struct ConfigOptions {
 	MaximalReconvergence   maximal_reconvergence           = MaximalReconvergence::Auto;
 	InPlaceReadbacks       in_place_readbacks              = InPlaceReadbacks::Auto;
 	MemoryReclaim          memory_reclaim                  = MemoryReclaim::Off;
+	// VK_EXT_memory_priority and VK_EXT_pageable_device_local_memory where available.
+	bool                   pageable_memory                 = true;
+	// The texture cache frees images at once while usage is above the device memory limit.
+	bool                   over_limit_collection           = true;
 	bool                   no_shader_simplification        = false;
 	ShaderSimplification   shader_simplification           = ShaderSimplification::Full;
 	// Log the lane width the GPU driver runs each guest shader stage with.
@@ -320,6 +324,8 @@ bool                  EmulateWave64Enabled();
 MaximalReconvergence  GetMaximalReconvergence();
 InPlaceReadbacks      GetInPlaceReadbacks();
 MemoryReclaim         GetMemoryReclaim();
+bool                  PageableMemoryEnabled();
+bool                  OverLimitCollectionEnabled();
 bool                  ShaderSimplificationDisabled();
 ShaderSimplification  GetShaderSimplification();
 bool                  LogPipelineExecutables();

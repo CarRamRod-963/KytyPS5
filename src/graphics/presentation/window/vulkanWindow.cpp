@@ -516,7 +516,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	// Residency priorities: VK_EXT_memory_priority sets them at allocation,
 	// VK_EXT_pageable_device_local_memory changes them later (vkSetDeviceMemoryPriorityEXT).
-	if (!add(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
+	if (!Config::PageableMemoryEnabled() || !add(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceMemoryPriorityFeaturesEXT>();
 		supported.unlink<vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
 	} else if (!add(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME)) {
@@ -554,10 +554,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                          : reclaim == Config::MemoryReclaim::Failure
 	                              ? MemoryReclaim::Mode::Failure
 	                              : MemoryReclaim::Mode::Off;
-	LOGF("Device memory shortage: memory reclaim %s\n",
+	LOGF("Device memory shortage: memory reclaim %s, pageable memory %s, over-limit collection "
+	     "%s\n",
 	     graphics.memory_reclaim == MemoryReclaim::Mode::Budget    ? "budget"
 	     : graphics.memory_reclaim == MemoryReclaim::Mode::Failure ? "failure"
-	                                                               : "off");
+	                                                               : "off",
+	     graphics.pageable_memory_enabled ? "on" : "off",
+	     Config::OverLimitCollectionEnabled() ? "on" : "off");
 	graphics.device_fault_enabled = device_fault.deviceFault == VK_TRUE;
 	LOGF("Vulkan device fault reports: %s\n", graphics.device_fault_enabled ? "true" : "false");
 	graphics.pipeline_executable_info_enabled =

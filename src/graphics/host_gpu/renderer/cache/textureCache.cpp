@@ -199,6 +199,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_readback_linear_images(Config::ReadbackLinearImagesEnabled()),
       m_readback_tiled_images(Config::ReadbackTiledImagesEnabled()),
       m_readback_storage_images(Config::ReadbackStorageImagesEnabled()) {
+	m_over_limit_collection = Config::OverLimitCollectionEnabled();
 	UpdateGcMarks();
 }
 
@@ -3742,7 +3743,7 @@ void TextureCache::RunGarbageCollector() {
 	if (m_total_used_memory >= m_critical_gc_memory) {
 		collect(true);
 	}
-	if (heaps.device.budget != 0) {
+	if (heaps.device.budget != 0 && m_over_limit_collection) {
 		evicted += CollectOverLimit(tick, MemoryBudget::UsageLimit(heaps.device.budget));
 	}
 	m_gc_evicted += evicted;

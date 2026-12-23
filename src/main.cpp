@@ -272,7 +272,11 @@ static void PrintUsage() {
 	    "                                       no room, free images the frame has not used\n"
 	    "                                       before an allocation goes to system memory\n"
 	    "                                       (Failure), or also before an image goes over the\n"
-	    "                                       device memory budget (Budget). Default: Off.\n");
+	    "                                       device memory budget (Budget). Default: Off.\n"
+	    "  --no-pageable-memory                 Do not use Vulkan's memory priorities and\n"
+	    "                                       pageable device memory.\n"
+	    "  --no-over-limit-collection           Do not free textures at once while device memory\n"
+	    "                                       is above its limit.\n");
 	::printf(
 	    "  --no-selection-feedback             Bind every candidate texture of GPU-selected\n"
 	    "                                       descriptor tables, also the ones the shaders\n"
@@ -478,6 +482,8 @@ static constexpr Flag FLAGS[] = {
     {"--no-gpu-thread-priority", &ConfigOptions::gpu_thread_priority, false},
     {"--allow-power-throttling", &ConfigOptions::power_throttling_opt_out, false},
     {"--no-selection-feedback", &ConfigOptions::selection_feedback, false},
+    {"--no-pageable-memory", &ConfigOptions::pageable_memory, false},
+    {"--no-over-limit-collection", &ConfigOptions::over_limit_collection, false},
     {"--gpu-checkpoints", &ConfigOptions::gpu_checkpoints},
     {"--no-gpu-checkpoints", &ConfigOptions::gpu_checkpoints, false},
     {"--lazy-bda-sync", &ConfigOptions::lazy_bda_sync},

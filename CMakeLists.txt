@@ -1188,7 +1188,8 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --in-place-readbacks sometimes)
 	set_tests_properties(emulator_in_place_readbacks_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME emulator_memory_reclaim_cli
-	         COMMAND $<TARGET_FILE:kyty_emulator> --help --memory-reclaim budget)
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --memory-reclaim budget
+	                 --no-pageable-memory --no-over-limit-collection)
 	add_test(NAME emulator_memory_reclaim_invalid
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --memory-reclaim sometimes)
 	set_tests_properties(emulator_memory_reclaim_invalid PROPERTIES WILL_FAIL TRUE)
