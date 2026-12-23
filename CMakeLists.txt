@@ -1187,6 +1187,11 @@ if(BUILD_TESTING)
 	add_test(NAME emulator_in_place_readbacks_invalid
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --in-place-readbacks sometimes)
 	set_tests_properties(emulator_in_place_readbacks_invalid PROPERTIES WILL_FAIL TRUE)
+	add_test(NAME emulator_memory_reclaim_cli
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --memory-reclaim budget)
+	add_test(NAME emulator_memory_reclaim_invalid
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --memory-reclaim sometimes)
+	set_tests_properties(emulator_memory_reclaim_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME emulator_vulkan_recording_thread_on
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --vulkan-recording-thread)
 	add_test(NAME emulator_vulkan_recording_thread_off
@@ -1372,6 +1377,8 @@ if(BUILD_TESTING)
 
 	add_test(NAME texture_cache_image_overlap
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
+	add_test(NAME allocation_pressure
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --allocation-pressure-only)
 	add_test(NAME texture_cache_htile_clear
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
 	add_test(NAME selection_feedback

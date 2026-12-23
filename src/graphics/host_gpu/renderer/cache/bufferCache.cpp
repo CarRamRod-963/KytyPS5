@@ -1611,10 +1611,26 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size, bool by_addres
 	size               = end - vaddr;
 	const auto overlap = ResolveOverlaps(vaddr, size);
 
-	const auto id =
-	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
-	                          AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
-	                          overlap.end - overlap.begin, true);
+	// Without room in device memory the texture cache frees images this frame has not used, and
+	// only then the buffer goes to host memory, where the GPU reads it over the bus.
+	const GuestRange range {overlap.begin, overlap.end - overlap.begin};
+	BufferId         id;
+	auto rule = m_texture_cache.BeginReclaim() ? MemoryReclaim::Rule::DeviceOrNull
+	                                           : MemoryReclaim::Rule::Any;
+	for (;;) {
+		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, range.address,
+		                           AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		                           range.size, true, rule);
+		const bool placed = m_slot_buffers[id].Handle() != nullptr;
+		m_texture_cache.ReportReclaim(placed && rule == MemoryReclaim::Rule::DeviceOrNull);
+		if (placed) {
+			break;
+		}
+		m_slot_buffers.erase(id);
+		if (!m_texture_cache.ReleaseIdleImages(range, MemoryReclaim::Request::Buffer)) {
+			rule = MemoryReclaim::Rule::Any;
+		}
+	}
 	auto& buffer = m_slot_buffers[id];
 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,

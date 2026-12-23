@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/memoryReclaim.h"
 #include "graphics/host_gpu/memoryPriority.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -56,7 +57,7 @@ public:
 	// falls back to ordinary device-local memory otherwise (IsHostReadable() tells which).
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
-	       bool host_readable = false);
+	       bool host_readable = false, MemoryReclaim::Rule rule = MemoryReclaim::Rule::Any);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -148,6 +149,7 @@ private:
 	uint64_t                      m_size;
 	uint32_t                      m_directory_handle = UINT32_MAX;
 	bool                          m_coherent = false;
+	bool                          m_host_placed = false; // Device memory had no room for it.
 	std::span<uint8_t>            m_mapped;
 };
 
@@ -257,7 +259,9 @@ public:
 	[[nodiscard]] std::pair<uint8_t*, uint64_t> Map(uint64_t size, uint64_t alignment = 0,
 	                                                bool allow_wait = true);
 	void                                        Commit();
-	[[nodiscard]] Download                      MapDownload(uint64_t size, uint64_t alignment);
+	// Without memory for a download larger than the ring, `mapped` is null unless `rule` is Any.
+	[[nodiscard]] Download MapDownload(uint64_t size, uint64_t alignment,
+	                                   MemoryReclaim::Rule rule = MemoryReclaim::Rule::Any);
 	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0);
 	// Bytes the ring has moved past; a wrap skips the rest of the lap.
 	[[nodiscard]] uint64_t Position() const noexcept { return m_lap_start + m_offset; }

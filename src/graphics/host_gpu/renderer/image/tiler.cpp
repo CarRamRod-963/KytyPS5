@@ -581,6 +581,30 @@ TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer inpu
 	return {buffer->Handle(), 0, size};
 }
 
+bool TileManager::ReserveScratch(uint64_t size) {
+	size = Common::AlignUp(size, 4);
+	for (size_t slot = 0; slot < m_scratch.size(); slot++) {
+		auto& buffer = m_scratch[slot];
+		if (size == 0 || (buffer && buffer->Size() >= size)) {
+			continue;
+		}
+		auto grown = std::make_unique<Buffer>(
+		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc |
+		        vk::BufferUsageFlagBits::eTransferDst,
+		    size, false, MemoryReclaim::Rule::AnyOrNull);
+		if (grown->Handle() == nullptr) {
+			return false;
+		}
+		if (buffer) {
+			m_scheduler.DeferOperation([old = std::move(buffer)]() mutable { old.reset(); });
+		}
+		buffer               = std::move(grown);
+		m_scratch_used[slot] = true;
+	}
+	return true;
+}
+
 void TileManager::ReleaseScratch() {
 	for (size_t slot = 0; slot < m_scratch.size(); slot++) {
 		if (m_scratch[slot] && !m_scratch_used[slot]) {

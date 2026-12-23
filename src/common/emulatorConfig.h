@@ -45,6 +45,10 @@ enum class InPlaceReadbacks { Auto, On, Off };
 // --mesh-layer-windows: draw layered mesh draws in windows of 8 layers. Auto does so where a
 // startup probe finds that the driver keeps only the low 3 bits of a mesh shader's Layer.
 enum class MeshLayerWindows { Auto, On, Off };
+// --memory-reclaim: free images the frame has not used when device memory has no room for an
+// allocation: Failure before it would go to host memory, Budget also before an image would go
+// over the device memory budget.
+enum class MemoryReclaim { Off, Failure, Budget };
 
 using Keymap = std::vector<std::string>;
 using ControllerColor = std::array<uint8_t, 3>;
@@ -169,6 +173,7 @@ struct ConfigOptions {
 	bool                   emulate_wave64                  = false;
 	MaximalReconvergence   maximal_reconvergence           = MaximalReconvergence::Auto;
 	InPlaceReadbacks       in_place_readbacks              = InPlaceReadbacks::Auto;
+	MemoryReclaim          memory_reclaim                  = MemoryReclaim::Off;
 	bool                   no_shader_simplification        = false;
 	ShaderSimplification   shader_simplification           = ShaderSimplification::Full;
 	// Log the lane width the GPU driver runs each guest shader stage with.
@@ -314,6 +319,7 @@ bool RelaxedShaderFloatEnabled();
 bool                  EmulateWave64Enabled();
 MaximalReconvergence  GetMaximalReconvergence();
 InPlaceReadbacks      GetInPlaceReadbacks();
+MemoryReclaim         GetMemoryReclaim();
 bool                  ShaderSimplificationDisabled();
 ShaderSimplification  GetShaderSimplification();
 bool                  LogPipelineExecutables();

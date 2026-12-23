@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/commandLog.h"
 #include "graphics/host_gpu/deviceDiagnostics.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/memoryReclaim.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/htileExpansion.h"
@@ -388,6 +389,37 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 				              " (clears not expanded %" PRIu64 ", not applied %" PRIu64 ")",
 				              owners.lapsed, owners.declined, owners.ignored);
 				line += owner_counts;
+			}
+			// Rounds that freed idle images for an allocation, and what still lives in host memory.
+			const auto& reclaim = MemoryReclaim::Count();
+			const auto  value   = [](const std::atomic<uint64_t>& counter) {
+				return counter.load(std::memory_order_relaxed);
+			};
+			char uploads[48];
+			std::snprintf(uploads, sizeof(uploads), ", texture uploads %" PRIu64 " MiB",
+			              value(reclaim.upload_bytes) >> 20u);
+			line += uploads;
+			if (value(reclaim.rounds) != 0 || value(reclaim.empty) != 0) {
+				char reclaim_counts[320];
+				std::snprintf(reclaim_counts, sizeof(reclaim_counts),
+				              ", memory reclaims %" PRIu64 " (%" PRIu64 " for buffers) freed %" PRIu64
+				              " images (%" PRIu64 " MiB, %" PRIu64
+				              " MiB written back) in %" PRIu64 " ms, %" PRIu64
+				              " found nothing to free",
+				              value(reclaim.rounds), value(reclaim.buffer_rounds),
+				              value(reclaim.images), value(reclaim.bytes) >> 20u,
+				              value(reclaim.written_back) >> 20u, value(reclaim.wait_us) / 1000,
+				              value(reclaim.empty));
+				line += reclaim_counts;
+			}
+			if (value(reclaim.host_buffers) != 0 || value(reclaim.host_images) != 0) {
+				char host_counts[224];
+				std::snprintf(host_counts, sizeof(host_counts),
+				              ", placed in host memory: game buffers %" PRIu64 " (%" PRIu64
+				              " MiB now), images %" PRIu64 " (%" PRIu64 " MiB now)",
+				              value(reclaim.host_buffers), value(reclaim.host_buffer_bytes) >> 20u,
+				              value(reclaim.host_images), value(reclaim.host_image_bytes) >> 20u);
+				line += host_counts;
 			}
 			// Every scheduler's upload scatters since the last line, and the largest one.
 			line += CommandLog::FormatUploadScatters(CommandLog::UploadScatters().Take());

@@ -353,6 +353,10 @@ InPlaceReadbacks GetInPlaceReadbacks() {
 	return g_config->in_place_readbacks;
 }
 
+MemoryReclaim GetMemoryReclaim() {
+	return g_config->memory_reclaim;
+}
+
 bool ShaderSimplificationDisabled() {
 	return g_config->no_shader_simplification ||
 	       g_config->shader_simplification == ShaderSimplification::Off;

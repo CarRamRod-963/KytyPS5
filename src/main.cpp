@@ -268,6 +268,12 @@ static void PrintUsage() {
 	         "                                       window is in the background (the system's\n"
 	         "                                       default). Default: the emulator opts out.\n");
 	::printf(
+	    "  --memory-reclaim <value>             Off, Failure, or Budget: when device memory has\n"
+	    "                                       no room, free images the frame has not used\n"
+	    "                                       before an allocation goes to system memory\n"
+	    "                                       (Failure), or also before an image goes over the\n"
+	    "                                       device memory budget (Budget). Default: Off.\n");
+	::printf(
 	    "  --no-selection-feedback             Bind every candidate texture of GPU-selected\n"
 	    "                                       descriptor tables, also the ones the shaders\n"
 	    "                                       have not selected for a while.\n");
@@ -677,6 +683,11 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		} else if (arg == "--mesh-layer-windows") {
 			if (!ParseEnum(value, options.config.mesh_layer_windows)) {
 				::printf("invalid mesh layer windows: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--memory-reclaim") {
+			if (!ParseEnum(value, options.config.memory_reclaim)) {
+				::printf("invalid memory reclaim: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--in-place-readbacks") {

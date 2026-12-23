@@ -58,6 +58,8 @@ public:
 	               uint64_t tiled_offset, uint64_t tiled_capacity, uint32_t levels = 0,
 	               bool host_target = false);
 	[[nodiscard]] Result GetScratchBuffer(uint64_t size, vk::Buffer input = nullptr);
+	// Makes every scratch buffer hold `size` bytes; false when there is no memory for that.
+	[[nodiscard]] bool ReserveScratch(uint64_t size);
 	// Frees the scratch buffers no tiling used since the previous call (they only grow, up to the
 	// largest image detiled since). Called between frames, when no scratch result is pending.
 	void ReleaseScratch();

@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
+#include "graphics/host_gpu/vulkanRecording.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -183,6 +184,11 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 
 } // namespace
 
+static void NoteTextureUpload(uint64_t bytes) noexcept {
+	MemoryReclaim::Count().upload_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, bytes);
+}
+
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
                            PageManager& page_manager, BufferCache& buffer_cache,
                            ResolveCache& resolve_cache)
@@ -278,7 +284,22 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 
 ImageId TextureCache::InsertImage(const ImageInfo& info, MemoryPriority::Class memory_class) {
 	NoteLayoutChange(info.data.address, info.data.size);
-	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, memory_class);
+	auto rule = info.pixel_format != vk::Format::eUndefined && BeginReclaim()
+	                ? MemoryReclaim::Rule::DeviceOrNull
+	                : MemoryReclaim::Rule::Any;
+	auto id   = m_slot_images.insert(m_graphics, m_scheduler, info, memory_class, rule);
+	while (rule == MemoryReclaim::Rule::DeviceOrNull) {
+		const bool placed = m_slot_images[id].backing.image != nullptr;
+		ReportReclaim(placed);
+		if (placed) {
+			break;
+		}
+		m_slot_images.erase(id);
+		if (!ReleaseIdleImages(info.data, MemoryReclaim::Request::Image)) {
+			rule = MemoryReclaim::Rule::Any;
+		}
+		id = m_slot_images.insert(m_graphics, m_scheduler, info, memory_class, rule);
+	}
 	RegisterImage(id);
 	NoteHoldReturn(m_slot_images[id]);
 	return id;
@@ -362,9 +383,11 @@ void TextureCache::DeleteImage(ImageId id) {
 	UnregisterImage(id);
 	if (m_scheduler.Active()) {
 		// The backing is released by the erase, once the commands that use it completed.
+		image.release_pending = released;
 		m_release_pending.fetch_add(released, std::memory_order_relaxed);
-		m_scheduler.DeferOperation([this, id, released] {
-			m_release_pending.fetch_sub(released, std::memory_order_relaxed);
+		m_scheduler.DeferOperation([this, id] {
+			m_release_pending.fetch_sub(m_slot_images[id].release_pending,
+			                            std::memory_order_relaxed);
 			m_slot_images.erase(id);
 		});
 	} else {
@@ -1698,14 +1721,13 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		// A tiled image the tiler can write directly needs no linear copy and no buffer-to-image
 		// copy of it.
 		if (m_tiler.DetileIntoImage(source.Handle(), source_offset, destination)) {
-			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
-			                           info.data.size);
+			NoteTextureUpload(info.data.size);
 			return;
 		}
 		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info);
 		const auto copies = info.BufferCopies(linear.offset);
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
-		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+		NoteTextureUpload(linear.size);
 		return;
 	}
 
@@ -1751,7 +1773,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		copies[0].imageExtent       = info.extent;
 	}
 	destination.Upload(copies, linear.buffer, linear.offset, linear.size);
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+	NoteTextureUpload(linear.size);
 }
 
 void TextureCache::InitializeImage(ImageId id) {
@@ -2205,6 +2227,22 @@ void TextureCache::RefreshImage(ImageId id) {
 	     m_slot_images[image.depth_id].info.samples != 1)) {
 		return;
 	}
+	ResolveMaybeCpuDirty(id);
+	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
+	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
+		if (cpu_dirty) {
+			EXIT("TextureCache: compressed guest image refresh is unsupported\n");
+		}
+		return;
+	}
+	if (!cpu_dirty) {
+		return;
+	}
+	InitializeImage(id);
+}
+
+void TextureCache::ResolveMaybeCpuDirty(ImageId id) {
+	auto& image = m_slot_images[id];
 	// An image tracked in part is maybe-dirty for stores into its bytes on the unwatched edge
 	// pages. With readback on, a GPU-written image's own bytes land there without a fault (as for
 	// MarkDirtyIfEdgesModified): changed edges prove no guest store then.
@@ -2221,17 +2259,6 @@ void TextureCache::RefreshImage(ImageId id) {
 			image.ResolveMaybeCpuHash(image.HashGuestEdges());
 		}
 	}
-	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
-	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
-		if (cpu_dirty) {
-			EXIT("TextureCache: compressed guest image refresh is unsupported\n");
-		}
-		return;
-	}
-	if (!cpu_dirty) {
-		return;
-	}
-	InitializeImage(id);
 }
 
 ImageId TextureCache::FindStencilPlane(const Image& depth, GuestRange range) const {
@@ -3167,7 +3194,7 @@ void TextureCache::DownloadStencil(Image& association, Buffer& destination,
 	              association.info.resources.levels);
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id, bool held) {
+bool TextureCache::DownloadImageMemory(ImageId id, bool held, MemoryReclaim::Rule rule) {
 	auto& image = m_slot_images[id];
 	if (image.displaced || !image.SafeToDownload() ||
 	    (image.depth_id ? !CanDownloadStencil(image) : !CanDownload(image))) {
@@ -3176,12 +3203,27 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool held) {
 	if (!image.depth_id) {
 		// A depth image's stencil plane is guest memory of its own.
 		for (const auto association: image.stencil_ids) {
-			(void)DownloadImageMemory(association, held);
+			(void)DownloadImageMemory(association, held, rule);
 		}
 	}
 	const auto range = image.info.data;
-	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
+	if (rule != MemoryReclaim::Rule::Any && image.info.IsTiled()) {
+		// Tiling the image back takes scratch memory of its own.
+		const auto texels = static_cast<uint64_t>(image.info.pitch) * image.info.extent.height *
+		                    image.info.resources.layers;
+		const auto depth_bytes =
+		    image.info.IsDepth() ? texels * DepthStencilTransferBytes(image.info.pixel_format) : 0;
+		if (!m_tiler.ReserveScratch(
+		        std::max({range.size, image.info.LinearSize(), depth_bytes}))) {
+			return false;
+		}
+	}
+	auto download =
+	    m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
+	        .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4), rule);
+	if (download.mapped == nullptr) {
+		return false;
+	}
 	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
 		return false;
 	}
@@ -3789,6 +3831,156 @@ size_t TextureCache::CollectOverLimit(uint64_t tick, uint64_t limit) {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 	}
 	return evicted;
+}
+
+bool TextureCache::BeginReclaim() noexcept {
+	m_reclaim_rounds = 0;
+	return m_graphics.memory_reclaim != MemoryReclaim::Mode::Off && m_gc_tick != 0 &&
+	       m_scheduler.Active() && !CommandScheduler::InDeferredOperation() &&
+	       m_reclaim_gate.Open(m_gc_tick);
+}
+
+bool TextureCache::KeptFromReclaim(ImageId id, const Image& image, const GuestRange& requested) {
+	if (!image.registered || image.depth_id || image.backing.image == nullptr ||
+	    image.usage.video_out || image.binding.is_bound || image.binding.is_target ||
+	    LastUsedFrame(image) == m_gc_tick || image.Overlaps(requested.address, requested.size) ||
+	    image.heap_refs.load(std::memory_order_relaxed) != 0u) {
+		return true;
+	}
+	// A bindless slot held it at the last flip: shaders of this frame may sample it untouched.
+	if (image.bindless_tick != UINT64_MAX && image.bindless_tick + 1 >= m_gc_tick) {
+		return true;
+	}
+	// The stencil plane has GPU-written values of its own; depth with stencil is not written back.
+	if (std::ranges::any_of(image.stencil_ids, [this](ImageId stencil) {
+		    return m_slot_images[stencil].IsGpuModified();
+	    })) {
+		return true;
+	}
+	// A guest HTile clear that was consumed as a clear of this image and that no depth pass has
+	// applied yet: it exists only in the image's metadata record.
+	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
+		const auto metadata = m_surface_metas.find(image.info.metadata.range.address);
+		if (metadata != m_surface_metas.end() && metadata->second.owner == id &&
+		    metadata->second.clear_mask.any()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool TextureCache::ReleaseIdleImages(GuestRange requested, MemoryReclaim::Request request) {
+	KYTY_PROFILER_FUNCTION();
+	const auto start = std::chrono::steady_clock::now();
+	auto&      count = MemoryReclaim::Count();
+	if (m_reclaim_rounds++ >= ReclaimRoundLimit) {
+		m_reclaim_gate.Close(m_gc_tick);
+		return false;
+	}
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!m_lock.HeldByCurrentThread()) {
+		lock.lock();
+	}
+	const auto heaps  = m_graphics.SampleMemoryHeaps();
+	const auto target = MemoryReclaim::RoundTarget(m_graphics.memory_reclaim, requested.size,
+	                                               heaps.device.usage, heaps.device.budget);
+	std::vector<ImageId> candidates;
+	m_lru_cache.ForEachItemBelow(m_gc_tick - 1, [&](ImageId id) { candidates.push_back(id); });
+	std::vector<std::pair<ImageId, uint64_t>> released;
+	ReclaimEvent event {.requested  = requested,
+	                    .request    = request,
+	                    .candidates = candidates.size(),
+	                    .usage      = heaps.device.usage,
+	                    .budget     = heaps.device.budget};
+	for (const auto id: candidates) {
+		if (event.bytes >= target) {
+			break;
+		}
+		auto* image = m_slot_images.try_get(id);
+		if (image == nullptr || KeptFromReclaim(id, *image, requested)) {
+			continue;
+		}
+		if (image->IsGpuModified() && image->IsMaybeCpuDirty()) {
+			ResolveMaybeCpuDirty(id);
+		}
+		// An edge write means the guest reused the memory: the image is not written back over it.
+		MarkDirtyIfEdgesModified(*image);
+		const auto size = image->AccountedSize();
+		// An overlapping image superseded a displaced one: never written back, and free to go
+		// once ResolveOverlap would delete it (as in CollectOverLimit).
+		const bool superseded = image->displaced && FramesUnused(*image) > NumFramesBeforeRemoval;
+		if (image->SafeToDownload() && !superseded) {
+			if (image->info.HasStencil() ||
+			    !DownloadImageMemory(id, true, MemoryReclaim::Rule::AnyOrNull)) {
+				continue;
+			}
+			event.written += size;
+		}
+		event.bytes += size;
+		event.images++;
+		released.emplace_back(id, image->serial);
+		FreeImage(id);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+	}
+	if (lock.owns_lock()) {
+		lock.unlock();
+	}
+	if (released.empty()) {
+		m_reclaim_gate.Close(m_gc_tick);
+		count.empty.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	// The GPU finishes what uses the images, and the write-backs land, before their memory goes.
+	const auto tick = m_scheduler.CurrentTick();
+	m_scheduler.Wait(tick);
+	m_scheduler.WaitPriorityOperations(tick);
+	for (const auto& [id, serial]: released) {
+		auto* image = m_slot_images.try_get(id);
+		if (image == nullptr || image->serial != serial) {
+			continue;
+		}
+		image->ReleaseBacking();
+		m_release_pending.fetch_sub(std::exchange(image->release_pending, 0),
+		                            std::memory_order_relaxed);
+	}
+	// The backings went to the pool kept for reuse, and the driver's frees are queued behind the
+	// recorded commands: both must be done before the allocation is tried again.
+	m_graphics.DestroyRecycledImages();
+	VulkanRecording::Drain();
+	event.wait_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+	                                          std::chrono::steady_clock::now() - start)
+	                                          .count());
+	event.pending = true;
+	m_reclaim_event = event;
+	count.rounds.fetch_add(1, std::memory_order_relaxed);
+	count.buffer_rounds.fetch_add(request == MemoryReclaim::Request::Buffer ? 1 : 0,
+	                              std::memory_order_relaxed);
+	count.images.fetch_add(event.images, std::memory_order_relaxed);
+	count.bytes.fetch_add(event.bytes, std::memory_order_relaxed);
+	count.written_back.fetch_add(event.written, std::memory_order_relaxed);
+	count.wait_us.fetch_add(event.wait_us, std::memory_order_relaxed);
+	return true;
+}
+
+void TextureCache::ReportReclaim(bool placed) {
+	if (!std::exchange(m_reclaim_event.pending, false)) {
+		return;
+	}
+	const auto& event = m_reclaim_event;
+	const auto  round = MemoryReclaim::Count().rounds.load(std::memory_order_relaxed);
+	if (round > MemoryReclaim::FirstLines) {
+		return;
+	}
+	using MemoryBudget::MiB;
+	LOGF("Memory reclaim %" PRIu64 ": no device memory for %s of 0x%" PRIx64 " bytes at 0x%016" PRIx64
+	     " (usage %" PRIu64 " of %" PRIu64 " MiB); released %" PRIu64 " of %" PRIu64
+	     " idle images, %" PRIu64 " KiB (%" PRIu64 " KiB written back), in %" PRIu64
+	     " us, frame %" PRIu64 "; retry %s%s\n",
+	     round, event.request == MemoryReclaim::Request::Buffer ? "a buffer" : "an image",
+	     event.requested.size, event.requested.address, event.usage / MiB, event.budget / MiB,
+	     event.images, event.candidates, event.bytes >> 10u, event.written >> 10u, event.wait_us,
+	     m_gc_tick, placed ? "placed in device memory" : "found no room",
+	     round == MemoryReclaim::FirstLines ? " (later rounds are only counted)" : "");
 }
 
 void TextureCache::ProcessDownloadImages() {

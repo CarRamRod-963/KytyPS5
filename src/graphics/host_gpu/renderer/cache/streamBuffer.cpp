@@ -79,7 +79,8 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 } // namespace
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_readable)
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_readable,
+               MemoryReclaim::Rule rule)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
@@ -98,6 +99,10 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
 	                                     ? VkMemoryPropertyFlags {}
 	                                     : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	if (rule == MemoryReclaim::Rule::DeviceOrNull &&
+	    graphics.memory_reclaim == MemoryReclaim::Mode::Budget) {
+		allocation_info.flags |= graphics.BudgetFlags(size);
+	}
 	const bool want_mapping        = host_readable && usage == MemoryUsage::DeviceLocal;
 	if (want_mapping) {
 		allocation_info.flags |=
@@ -144,9 +149,15 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		allocation_info.flags &=
 		    ~(VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
 		allocation_info.requiredFlags = 0;
-		result                        = allocate();
+		if (rule == MemoryReclaim::Rule::DeviceOrNull) {
+			allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		}
+		result = allocate();
 	}
 	if (result != vk::Result::eSuccess) {
+		if (rule != MemoryReclaim::Rule::Any) {
+			return;
+		}
 		graphics.LogMemoryBudget();
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
@@ -169,6 +180,14 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	// Counted for the caches' buffers only: rings and staging may live in host memory by design.
+	m_host_placed = usage == MemoryUsage::DeviceLocal && cpu_address != 0 &&
+	                (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0;
+	if (m_host_placed) {
+		auto& totals = MemoryReclaim::Count();
+		totals.host_buffers.fetch_add(1, std::memory_order_relaxed);
+		totals.host_buffer_bytes.fetch_add(size, std::memory_order_relaxed);
+	}
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(size)};
@@ -187,6 +206,10 @@ Buffer::~Buffer() {
 
 void Buffer::DestroyHandle() {
 	if (m_buffer != nullptr) {
+		if (m_host_placed) {
+			MemoryReclaim::Count().host_buffer_bytes.fetch_sub(m_size, std::memory_order_relaxed);
+			m_host_placed = false;
+		}
 		m_graphics->device_addresses.Remove(m_directory_handle, m_scheduler->CurrentTick());
 		m_graphics->UntrackAllocation(m_memory, MemoryPriority::Class::Pinned);
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
@@ -693,12 +716,17 @@ void StreamBuffer::Commit() {
 	watch.tick        = tick;
 }
 
-StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment) {
+StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment,
+                                                 MemoryReclaim::Rule rule) {
 	if (const auto [mapped, offset] = Map(size, alignment); mapped != nullptr) {
 		Commit();
 		return {this, mapped, offset, nullptr};
 	}
-	auto owner = std::make_unique<Buffer>(Graphics(), Scheduler(), Usage(), 0, AllFlags, size);
+	auto owner = std::make_unique<Buffer>(Graphics(), Scheduler(), Usage(), 0, AllFlags, size,
+	                                      false, rule);
+	if (owner->Handle() == nullptr) {
+		return {nullptr, nullptr, 0, nullptr};
+	}
 	return {owner.get(), owner->Mapped().data(), 0, std::move(owner)};
 }
 

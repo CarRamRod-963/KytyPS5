@@ -180,6 +180,15 @@ public:
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
+	// --memory-reclaim. BeginReclaim: whether an allocation starting now may free idle images
+	// when it finds no room (it then asks with MemoryReclaim::Rule::DeviceOrNull).
+	// ReleaseIdleImages: frees images the frame has not used, least recently used first, until
+	// the request and any shortage are covered, waits for the GPU once and returns their memory;
+	// false when nothing was freed, and then until the next frame. The caller may hold m_lock.
+	// ReportReclaim: the result of the allocation tried again after it.
+	[[nodiscard]] bool BeginReclaim() noexcept;
+	[[nodiscard]] bool ReleaseIdleImages(GuestRange requested, MemoryReclaim::Request request);
+	void               ReportReclaim(bool placed);
 
 private:
 	struct MetaDataInfo {
@@ -490,7 +499,13 @@ private:
 	// Writes a GPU-written image back into its memory when its copy completes. With
 	// `held`, guest accesses to that memory wait until it landed (the image is about to be freed,
 	// so nothing else watches the memory: a guest store before the copy lands would be lost).
-	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool held = false);
+	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool held = false,
+	                                       MemoryReclaim::Rule rule = MemoryReclaim::Rule::Any);
+	// Whether a maybe-dirty image is CPU-dirty, from its unwatched edge pages.
+	void ResolveMaybeCpuDirty(ImageId id);
+	// Whether freeing the image without a write-back would lose something other than what
+	// DownloadImageMemory saves (ReleaseIdleImages).
+	[[nodiscard]] bool KeptFromReclaim(ImageId id, const Image& image, const GuestRange& requested);
 	[[nodiscard]] bool DownloadQueuedImages();
 
 	GraphicContext&                                   m_graphics;
@@ -550,6 +565,18 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick                 = 0;
+	// --memory-reclaim.
+	struct ReclaimEvent {
+		GuestRange             requested;
+		MemoryReclaim::Request request = MemoryReclaim::Request::Image;
+		uint64_t               images = 0, bytes = 0, written = 0, candidates = 0;
+		uint64_t               wait_us = 0, usage = 0, budget = 0;
+		bool                   pending = false;
+	};
+	static constexpr uint32_t ReclaimRoundLimit = 4; // Per allocation.
+	MemoryReclaim::Gate       m_reclaim_gate;
+	ReclaimEvent              m_reclaim_event;
+	uint32_t                  m_reclaim_rounds        = 0;
 	// Registered images and their accounted bytes, and the garbage collector's report state.
 	uint64_t                              m_image_count    = 0;
 	uint64_t                              m_image_bytes    = 0;

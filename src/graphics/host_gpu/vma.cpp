@@ -83,9 +83,16 @@ void GraphicContext::DestroyAllocator() {
 	allocator = nullptr;
 }
 
+static void NoteHostImageFreed(bool host_placed, uint64_t bytes) {
+	if (host_placed) {
+		MemoryReclaim::Count().host_image_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+	}
+}
+
 void GraphicContext::DestroyRecycledImages() {
 	std::scoped_lock lock(recycled_images_mutex);
 	for (const auto& recycled: recycled_images) {
+		NoteHostImageFreed(recycled.host_placed, recycled.bytes);
 		UntrackAllocation(recycled.memory, recycled.memory_class);
 		vmaDestroyImage(allocator, recycled.image, recycled.allocation);
 	}
@@ -99,6 +106,7 @@ uint64_t GraphicContext::TrimRecycledImages(uint64_t bytes) {
 	size_t           count = 0;
 	for (; count < recycled_images.size() && freed < bytes; count++) {
 		const auto& recycled = recycled_images[count];
+		NoteHostImageFreed(recycled.host_placed, recycled.bytes);
 		UntrackAllocation(recycled.memory, recycled.memory_class);
 		vmaDestroyImage(allocator, recycled.image, recycled.allocation);
 		freed += recycled.bytes;
@@ -463,8 +471,20 @@ MemoryBudget::LiveMarks GraphicContext::UpdateCacheMarks() {
 	return cache_marks;
 }
 
+VmaAllocationCreateFlags GraphicContext::BudgetFlags(uint64_t size) const {
+	if (size == 0) {
+		return 0;
+	}
+	// Not VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT: VMA honours it only for allocations that ask
+	// for dedicated memory. The others fall back to a dedicated one, whatever the budget says.
+	const auto device = SampleMemoryHeaps().device;
+	return MemoryReclaim::FitsBudget(size, device.usage, device.budget)
+	           ? 0
+	           : VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+}
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
-                                 MemoryPriority::Class memory_class) {
+                                 MemoryPriority::Class memory_class, MemoryReclaim::Rule rule) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 
@@ -478,14 +498,26 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			image.image      = recycled->image;
 			image.allocation = recycled->allocation;
 			image.memory     = recycled->memory;
+			image.host_placed = recycled->host_placed;
 			recycled_image_bytes -= recycled->bytes;
 			recycled_images.erase(recycled);
 		}
 	}
 	if (image.image == nullptr) {
 		const auto native_info = static_cast<const vk::ImageCreateInfo::NativeType*>(image_info);
-		const auto create      = [&](VkMemoryPropertyFlags required, bool pooled) {
+		// Refused past the budget instead of paged by the OS: the caller frees idle images first.
+		VkDeviceSize budgeted_size = 0;
+		if (rule == MemoryReclaim::Rule::DeviceOrNull &&
+		    memory_reclaim == MemoryReclaim::Mode::Budget) {
+			vk::DeviceImageMemoryRequirements query {};
+			query.pCreateInfo = &image_info;
+			vk::MemoryRequirements2 requirements {};
+			device.getImageMemoryRequirements(&query, &requirements);
+			budgeted_size = requirements.memoryRequirements.size;
+		}
+		const auto create = [&](VkMemoryPropertyFlags required, bool pooled) {
 			VmaAllocationCreateInfo alloc_info {};
+			alloc_info.flags          = BudgetFlags(budgeted_size);
 			alloc_info.requiredFlags  = required;
 			alloc_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 			uint32_t memory_type      = UINT32_MAX;
@@ -514,9 +546,24 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			// keeps the title running while the caches release what they no longer use.
 			DestroyRecycledImages();
 			created = create(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+			if (!created && rule == MemoryReclaim::Rule::DeviceOrNull) {
+				return false;
+			}
 			if (!created) {
 				created          = create(0, false);
 				const auto count = created ? ++image_fallback_count : uint64_t {0};
+				if (created) {
+					VmaAllocationInfo info {};
+					vmaGetAllocationInfo(allocator, image.allocation, &info);
+					VkMemoryPropertyFlags properties = 0;
+					vmaGetAllocationMemoryProperties(allocator, image.allocation, &properties);
+					image.host_placed = (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0;
+					if (image.host_placed) {
+						auto& totals = MemoryReclaim::Count();
+						totals.host_images.fetch_add(1, std::memory_order_relaxed);
+						totals.host_image_bytes.fetch_add(info.size, std::memory_order_relaxed);
+					}
+				}
 				if (count % 256 == 1) {
 					LOGF("Image placed outside device-local memory (%" PRIu64 " so far)\n", count);
 					LogMemoryBudget();
@@ -558,6 +605,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		while (!recycled_images.empty() && (recycled_images.size() >= RecycledImageLimit ||
 		                                    recycled_image_bytes + bytes > RecycledImageBytesLimit)) {
 			const auto& oldest = recycled_images.front();
+			NoteHostImageFreed(oldest.host_placed, oldest.bytes);
 			UntrackAllocation(oldest.memory, oldest.memory_class);
 			vmaDestroyImage(allocator, oldest.image, oldest.allocation);
 			recycled_image_bytes -= oldest.bytes;
@@ -568,15 +616,18 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		                           .allocation   = image.allocation,
 		                           .bytes        = bytes,
 		                           .memory       = image.memory,
-		                           .memory_class = image.memory_class});
+		                           .memory_class = image.memory_class,
+		                           .host_placed  = image.host_placed});
 		recycled_image_bytes += bytes;
 	} else {
+		NoteHostImageFreed(image.host_placed, bytes);
 		UntrackAllocation(image.memory, image.memory_class);
 		vmaDestroyImage(allocator, image.image, image.allocation);
 	}
 	image.image      = nullptr;
 	image.allocation = nullptr;
 	image.memory     = nullptr;
+	image.host_placed = false;
 }
 
 } // namespace Libs::Graphics

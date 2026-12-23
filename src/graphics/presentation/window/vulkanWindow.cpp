@@ -548,6 +548,16 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	LOGF("Vulkan memory priority: %s, pageable device-local memory: %s\n",
 	     graphics.memory_priority_enabled ? "true" : "false",
 	     graphics.pageable_memory_enabled ? "true" : "false");
+	const auto reclaim = Config::GetMemoryReclaim();
+	graphics.memory_reclaim = reclaim == Config::MemoryReclaim::Budget
+	                              ? MemoryReclaim::Mode::Budget
+	                          : reclaim == Config::MemoryReclaim::Failure
+	                              ? MemoryReclaim::Mode::Failure
+	                              : MemoryReclaim::Mode::Off;
+	LOGF("Device memory shortage: memory reclaim %s\n",
+	     graphics.memory_reclaim == MemoryReclaim::Mode::Budget    ? "budget"
+	     : graphics.memory_reclaim == MemoryReclaim::Mode::Failure ? "failure"
+	                                                               : "off");
 	graphics.device_fault_enabled = device_fault.deviceFault == VK_TRUE;
 	LOGF("Vulkan device fault reports: %s\n", graphics.device_fault_enabled ? "true" : "false");
 	graphics.pipeline_executable_info_enabled =

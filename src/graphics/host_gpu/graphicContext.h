@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/deviceAddressDirectory.h"
 #include "graphics/host_gpu/memoryBudget.h"
 #include "graphics/host_gpu/memoryPriority.h"
+#include "graphics/host_gpu/memoryReclaim.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
 #include <array>
@@ -39,6 +40,8 @@ struct GraphicContext {
 	// VK_EXT_pageable_device_local_memory as well, priorities change as contents age.
 	bool                               memory_priority_enabled               = false;
 	bool                               pageable_memory_enabled               = false;
+	// --memory-reclaim: whether an allocation that finds no room frees idle images first.
+	MemoryReclaim::Mode                memory_reclaim = MemoryReclaim::Mode::Off;
 	bool                               calibrated_timestamps_enabled         = false;
 	bool                               compute_subgroup_size_control_enabled = false;
 	// --emulate-wave64: wave64 compute shaders run 32 lanes wide on a native wave64 device.
@@ -203,13 +206,17 @@ struct GraphicContext {
 		MemoryBudget::HeapState host;
 	};
 	[[nodiscard]] MemoryHeaps SampleMemoryHeaps() const;
+	// For an allocation that may not take device memory past the budget (0: no such limit): lets
+	// it use room in the blocks VMA already holds, and new memory only while that fits.
+	[[nodiscard]] VmaAllocationCreateFlags BudgetFlags(uint64_t size) const;
 	// Once per frame: refreshes VMA's copy of the budget (otherwise read again only every 30
 	// allocations, so driver allocations went unseen while the caches were stable) and logs
 	// growth of the driver's own device memory or of its memory in the host heap.
 	void                   MonitorMemoryBudget();
 	[[nodiscard]] bool
 	CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
-	            MemoryPriority::Class memory_class = MemoryPriority::Class::Cache);
+	            MemoryPriority::Class memory_class = MemoryPriority::Class::Cache,
+	            MemoryReclaim::Rule   rule         = MemoryReclaim::Rule::AnyOrNull);
 	void                   DeleteImage(VulkanImage& image);
 	void                   DestroyRecycledImages();
 	// Destroys recycled backings, oldest first, until at least `bytes` are freed or none are left.
@@ -240,6 +247,7 @@ struct GraphicContext {
 		uint64_t                bytes        = 0;
 		MemoryPriority::Object* memory       = nullptr;
 		MemoryPriority::Class   memory_class = MemoryPriority::Class::Cache;
+		bool                    host_placed  = false;
 	};
 	static constexpr size_t    RecycledImageLimit      = 256;
 	static constexpr uint64_t  RecycledImageBytesLimit = 256ull << 20u;
@@ -307,6 +315,8 @@ struct VulkanImage {
 	VmaAllocation                allocation = nullptr;
 	MemoryPriority::Object*       memory       = nullptr;
 	MemoryPriority::Class         memory_class = MemoryPriority::Class::Cache;
+	// The memory is host memory although device memory was asked for.
+	bool                          host_placed  = false;
 };
 
 

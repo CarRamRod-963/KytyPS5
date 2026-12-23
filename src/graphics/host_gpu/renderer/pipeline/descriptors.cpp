@@ -1621,6 +1621,17 @@ void RenderExecutor::ResolveBindlessImages(CommandBuffer& buffer) {
 		translation.Translate(entry, slot);
 	}
 	RecheckBindlessRecords();
+	if (m_context.GetGraphics().memory_reclaim != MemoryReclaim::Mode::Off) {
+		// Shaders of the next frame sample these images before anything touches them.
+		for (uint32_t slot = BindlessTranslation::PlaceholderSlot + 1u;
+		     slot < translation.SlotCount(); ++slot) {
+			if (translation.GetSlot(slot).InUse()) {
+				if (auto* image = cache.m_slot_images.try_get(translation.GetSlot(slot).image)) {
+					image->bindless_tick = cache.m_gc_tick;
+				}
+			}
+		}
+	}
 	table.FlushTranslation();
 	ReportBindlessImages(Common::DiagnosticMarker::TakePending());
 }

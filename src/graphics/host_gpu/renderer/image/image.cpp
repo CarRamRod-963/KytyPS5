@@ -1143,7 +1143,7 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 } // namespace ImageOps
 
 Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info,
-             MemoryPriority::Class memory_class)
+             MemoryPriority::Class memory_class, MemoryReclaim::Rule rule)
     : info(image_info),
       stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
       m_graphics(graphics), m_scheduler(scheduler) {
@@ -1180,7 +1180,11 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	}
 
 	if (!graphics.CreateImage(create, backing,
-	                          info.IsDepth() ? MemoryPriority::Class::Target : memory_class)) {
+	                          info.IsDepth() ? MemoryPriority::Class::Target : memory_class,
+	                          rule)) {
+		if (rule != MemoryReclaim::Rule::Any) {
+			return;
+		}
 		EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);
@@ -1214,9 +1218,16 @@ uint64_t Image::HashGuestEdges() const {
 
 Image::~Image() {
 	KYTY_PROFILER_FUNCTION();
+	ReleaseBacking();
+}
+
+void Image::ReleaseBacking() {
+	m_block_layer_copies.clear();
+	m_stencil_planes.clear();
 	for (const auto& cached: views) {
 		m_graphics.device.destroyImageView(cached.view, nullptr);
 	}
+	views.clear();
 	if (backing.image != nullptr) {
 		m_graphics.DeleteImage(backing);
 	}

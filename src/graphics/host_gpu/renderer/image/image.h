@@ -52,10 +52,15 @@ struct ImageBinding {
 class Image final {
 public:
 	// `memory_class` is the residency class of the backing; depth images are always targets.
+	// Without memory for it the emulator stops, or with another `rule` backing.image is null.
 	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info,
-	      MemoryPriority::Class memory_class = MemoryPriority::Class::Cache);
+	      MemoryPriority::Class memory_class = MemoryPriority::Class::Cache,
+	      MemoryReclaim::Rule   rule         = MemoryReclaim::Rule::Any);
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
+
+	// Destroys the views, the copies and the backing. The GPU must have finished using them.
+	void ReleaseBacking();
 
 	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info);
 	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
@@ -261,6 +266,11 @@ public:
 	// The garbage-collection tick and backing of the last TextureCache::TouchImage: binding an
 	// image again within the tick has nothing left to record.
 	uint64_t                      touched_tick   = UINT64_MAX;
+	// The garbage-collection tick at which a bindless slot last held the image: shaders may
+	// sample it through the slot in the next frame without any lookup that would touch it.
+	uint64_t                      bindless_tick  = UINT64_MAX;
+	// Bytes a deferred destruction still holds (TextureCache::m_release_pending).
+	uint64_t                      release_pending = 0;
 	const MemoryPriority::Object* touched_memory = nullptr;
 	// Displaced by an overlapping image while the texture cache had memory headroom
 	// (TextureCache::ResolveOverlap) and not used since: kept for reuse, but its contents are
