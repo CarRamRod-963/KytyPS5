@@ -60237,6 +60237,37 @@ TestCase Wave64PartialMultidimensionalWorkgroup() {
   return test;
 }
 
+// Each thread of a rounded-up multidimensional group stores its three ids in
+// the slot of its linear index.
+TestCase PartialWaveThreadIds(u32 wave_size) {
+  using O = ShaderOpcode;
+  const u32 depth = wave_size == 64 ? 4 : 1;
+  auto test = Wave64PartialMultidimensionalWorkgroup();
+  test.name =
+      wave_size == 64 ? "PartialWave64ThreadIds" : "PartialWave32ThreadIds";
+  std::vector<u32> code;
+  AppendVop3(&code, 0x360, 6, Vgpr(0), InlineU32(wave_size - 1));
+  // v4 = 4 * (x + 8 * (y + 3 * z)), as the workgroup case computes it.
+  code.insert(code.end(), test.code.begin(), test.code.begin() + 6);
+  code.push_back(EncodeVop2(0x1a, 5, InlineU32(8), 1));
+  code.push_back(EncodeVop2(0x25, 5, Vgpr(0), 5));
+  code.push_back(EncodeVop2(0x1a, 7, InlineU32(16), 2));
+  code.push_back(EncodeVop2(0x25, 5, Vgpr(7), 5));
+  AppendBufferStoreOpcode(&code, 0x1c, 5, 4, false);
+  AppendEnd(&code);
+  test.code = std::move(code);
+  test.expected.assign(128, 0);
+  for (u32 thread = 0; thread < 24 * depth; thread++) {
+    test.expected[thread] =
+        thread % 8 | (thread / 8 % 3) << 8 | (thread / 24) << 16;
+  }
+  test.opcodes = {O::V_READLANE_B32, O::V_ADD_NC_U32, O::V_LSHLREV_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[2] = depth;
+  test.compute_info.wave_size = wave_size;
+  return test;
+}
+
 TestCase Wave64PartialMultidimensionalLaneRead() {
   auto test = Wave64PartialMultidimensionalWorkgroup();
   test.name = "Wave64PartialMultidimensionalLaneRead";
@@ -70591,6 +70622,7 @@ std::vector<TestCase> MakeCases() {
   for (const auto &op : kWaveReductions) cases.push_back(ComputeWave64Reduction(op));
   for (const u32 wave_size : {32u, 64u}) {
     cases.push_back(PartialWaveFloatMinimum(wave_size));
+    cases.push_back(PartialWaveThreadIds(wave_size));
     for (const auto &share : kLaneShares) cases.push_back(PartialWaveDataShare(share, wave_size));
   }
   cases.push_back(ComputeWave64Reduction(kWaveMinimum, true));
@@ -79202,6 +79234,8 @@ int main(int argc, char **argv) {
       for (const auto &share : kLaneShares) RunCase(&vulkan, PartialWaveDataShare(share, wave_size));
     }
     RunCase(&vulkan, Wave64PartialMultidimensionalLaneRead());
+    RunCase(&vulkan, PartialWaveThreadIds(32));
+    RunCase(&vulkan, PartialWaveThreadIds(64));
     for (const auto &op : kWaveReductions) {
       if (op.graphics_name != nullptr)
         RunGraphicsCase(&vulkan, GraphicsSparseWaveReduction(op));
