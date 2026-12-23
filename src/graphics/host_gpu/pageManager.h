@@ -57,10 +57,14 @@ public:
 	// Whether TryWriteUnwatched would find no watcher on the range now.
 	[[nodiscard]] bool IsUnwatched(uint64_t vaddr, uint64_t size);
 
-	// A page holds at most 255 write watchers: one more ends the process. The peak is kept for
-	// all page managers of the process (O(1) per watch) and printed with the GPU timing line;
-	// the first page to reach each of WarnWriteWatchers is reported once.
-	static constexpr uint32_t            WarnWriteWatchers[] = {128, 192, 224};
+	// The write watchers, and the read watchers, a page holds at most: one more ends the process.
+	// Every image over a page watches it, and a title's transient heap can keep more than 255
+	// images of superseded layouts over one page for a whole session (Saros places targets at
+	// 64 KiB steps in a 390 MiB heap and lists old placements in its descriptor tables).
+	static constexpr uint32_t MaxWatchers = UINT16_MAX;
+	// The peak is kept for all page managers of the process (O(1) per watch) and printed with the
+	// GPU timing line; the first page to reach each of WarnWriteWatchers is reported once.
+	static constexpr uint32_t            WarnWriteWatchers[] = {128, 256, 1024, 4096};
 	[[nodiscard]] static PageWatcherPeak WriteWatcherPeak() noexcept;
 	// Tests only: forgets the peak and the warnings given.
 	static void ResetWriteWatcherPeak() noexcept;

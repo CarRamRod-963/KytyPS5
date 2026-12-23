@@ -85,6 +85,7 @@ std::atomic<uint64_t> g_write_watcher_peak {0};
 constexpr size_t      WarnLevels = std::size(PageManager::WarnWriteWatchers);
 std::atomic<bool>     g_write_watcher_warned[WarnLevels] {};
 static_assert(ADDRESS_SIZE <= (1ull << PeakCountShift));
+static_assert(PageManager::MaxWatchers < (1ull << (64 - PeakCountShift)));
 
 void NoteWriteWatcherPeak(uint64_t page, uint32_t count) noexcept {
 	const auto packed = (static_cast<uint64_t>(count) << PeakCountShift) | page;
@@ -103,10 +104,10 @@ public:
 			if (warning.counts.total != 0) {
 				LOGF("PageManager: page 0x%016" PRIx64
 				     " has %u write watchers (%u texture cache images, %u image heap, %u memory "
-				     "tracker), newest: %s; the emulator stops at 256\n",
+				     "tracker), newest: %s; the emulator stops at %u\n",
 				     warning.page, warning.counts.total, warning.counts.texture_image,
 				     warning.counts.image_heap, warning.counts.MemoryTracker(),
-				     PageWatcherName(warning.watcher));
+				     PageWatcherName(warning.watcher), PageManager::MaxWatchers + 1u);
 			}
 		}
 	}
@@ -141,11 +142,11 @@ void ValidateRange(uint64_t vaddr, uint64_t size) {
 
 struct PageManager::Impl {
 	struct PageState {
-		uint8_t write_watchers  = 0;
-		uint8_t access_watchers = 0;
+		uint16_t write_watchers  = 0;
+		uint16_t access_watchers = 0;
 		// Of write_watchers; the memory tracker holds the rest.
-		uint8_t image_watchers = 0;
-		uint8_t heap_watchers  = 0;
+		uint16_t image_watchers = 0;
+		uint16_t heap_watchers  = 0;
 
 		[[nodiscard]] PageWatcherCounts WriteCounts() const noexcept {
 			return {write_watchers, image_watchers, heap_watchers};
@@ -154,7 +155,7 @@ struct PageManager::Impl {
 		// Watchers of one owner never exceed the page's total, which is checked first. A
 		// mismatched release only loses the split, never the total.
 		void AddOwner(PageWatcher watcher, int delta) noexcept {
-			uint8_t* count = nullptr;
+			uint16_t* count = nullptr;
 			switch (watcher) {
 				case PageWatcher::TextureImage: count = &image_watchers; break;
 				case PageWatcher::ImageHeap: count = &heap_watchers; break;
@@ -182,7 +183,7 @@ struct PageManager::Impl {
 			static_assert(delta >= -1 && delta <= 1);
 			if constexpr (is_read) {
 				if constexpr (delta == 1) {
-					if (access_watchers == UINT8_MAX) {
+					if (access_watchers == MaxWatchers) {
 						Fatal("read-watcher overflow at 0x%016" PRIx64, address);
 					}
 					return ++access_watchers;
@@ -196,7 +197,7 @@ struct PageManager::Impl {
 				}
 			} else {
 				if constexpr (delta == 1) {
-					if (write_watchers == UINT8_MAX) {
+					if (write_watchers == MaxWatchers) {
 						const auto counts = WriteCounts();
 						Fatal("write-watcher overflow at 0x%016" PRIx64
 						      " (%u watchers: %u texture cache images, %u image heap, %u memory "
@@ -218,7 +219,7 @@ struct PageManager::Impl {
 			}
 		}
 	};
-	static_assert(sizeof(PageState) == 4);
+	static_assert(sizeof(PageState) == 8 && MaxWatchers == UINT16_MAX);
 
 	struct Region {
 		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;

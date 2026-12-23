@@ -654,7 +654,7 @@ std::string ReadFile(const std::filesystem::path &path) {
   constexpr auto page_size = TRACKER_PAGE_SIZE;
   auto *memory = Allocate(page_size);
   const auto address = reinterpret_cast<uint64_t>(memory);
-  for (uint32_t count = 0; count < 250; count++) {
+  for (uint32_t count = 0; count < PageManager::MaxWatchers - 5; count++) {
     manager.UpdatePageWatchers<true>(address, page_size,
                                      PageWatcher::TextureImage);
   }
@@ -664,6 +664,54 @@ std::string ReadFile(const std::filesystem::path &path) {
   }
   manager.UpdatePageWatchers<true>(address, page_size);
   std::_Exit(0x7f);
+}
+
+// More watchers than a byte counts, as images of superseded layouts pile up
+// over one page: each count stays exact and the page stays protected to the
+// last one.
+void TestManyWatchers() {
+  PageManager manager;
+  constexpr auto page_size = TRACKER_PAGE_SIZE;
+  constexpr uint32_t images = 700;
+  constexpr uint32_t heaps = 300;
+  constexpr uint32_t readers = 260;
+  auto *memory = Allocate(page_size);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  manager.UpdatePageWatchers<true>(address, 8);
+  for (uint32_t i = 0; i < images; i++) {
+    manager.UpdatePageWatchers<true>(address, 16, PageWatcher::TextureImage);
+  }
+  for (uint32_t i = 0; i < heaps; i++) {
+    manager.UpdatePageWatchers<true>(address, 16, PageWatcher::ImageHeap);
+  }
+  auto counts = manager.WriteWatchers(address);
+  Check(counts.total == images + heaps + 1 && counts.texture_image == images &&
+            counts.image_heap == heaps && counts.MemoryTracker() == 1,
+        "more than 255 watchers were not counted by owner");
+  for (uint32_t i = 0; i < readers; i++) {
+    manager.UpdatePageWatchers<true, true>(address, 8);
+  }
+  for (uint32_t i = 0; i < readers; i++) {
+    Check(Protection(memory) == PAGE_NOACCESS,
+          "a page with read watchers left was accessible");
+    manager.UpdatePageWatchers<false, true>(address, 8);
+  }
+  for (uint32_t i = 0; i < images; i++) {
+    manager.UpdatePageWatchers<false>(address, 16, PageWatcher::TextureImage);
+  }
+  for (uint32_t i = 0; i < heaps; i++) {
+    Check(Protection(memory) == PAGE_READONLY,
+          "a page with write watchers left was writable");
+    manager.UpdatePageWatchers<false>(address, 16, PageWatcher::ImageHeap);
+  }
+  counts = manager.WriteWatchers(address);
+  Check(counts.total == 1 && counts.texture_image == 0 &&
+            counts.image_heap == 0 && Protection(memory) == PAGE_READONLY,
+        "released watchers were not taken from their owner");
+  manager.UpdatePageWatchers<false>(address, 8);
+  Check(IsWritable(memory),
+        "the last released watcher left the page protected");
+  Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
 }
 
 void TestWriteWatcherPeak() {
@@ -720,7 +768,7 @@ void TestWriteWatcherPeak() {
   constexpr auto page_size = TRACKER_PAGE_SIZE;
   auto *memory = Allocate(page_size * 2);
   const auto address = reinterpret_cast<uint64_t>(memory);
-  for (uint32_t count = 0; count < 200; count++) {
+  for (uint32_t count = 0; count < 1000; count++) {
     manager.UpdatePageWatchers<true>(address, page_size,
                                      PageWatcher::TextureImage);
   }
@@ -728,11 +776,11 @@ void TestWriteWatcherPeak() {
     manager.UpdatePageWatchers<true>(address, page_size,
                                      PageWatcher::ImageHeap);
   }
-  for (uint32_t count = 0; count < 230; count++) {
+  for (uint32_t count = 0; count < 1030; count++) {
     manager.UpdatePageWatchers<true>(address + page_size, page_size);
   }
   Log::Flush();
-  std::_Exit(PageManager::WriteWatcherPeak().count == 230 &&
+  std::_Exit(PageManager::WriteWatcherPeak().count == 1030 &&
                      PageManager::WriteWatcherPeak().page == address
                  ? 0
                  : 1);
@@ -764,13 +812,13 @@ void TestWriteWatcherPeak() {
     const auto region_base = address & ~(TRACKER_REGION_SIZE - 1);
     const auto page = static_cast<size_t>((address - region_base) / page_size);
     mask.Set(page);
-    for (uint32_t count = 0; count < 256; count++) {
+    for (uint32_t count = 0; count <= PageManager::MaxWatchers; count++) {
       manager.UpdatePageWatchersForRegion<true, true>(region_base, mask);
     }
   } else if (std::strcmp(name, "write-overflow") == 0) {
     auto *memory = Allocate(page_size);
     const auto address = reinterpret_cast<uint64_t>(memory);
-    for (uint32_t count = 0; count < 256; count++) {
+    for (uint32_t count = 0; count <= PageManager::MaxWatchers; count++) {
       manager.UpdatePageWatchers<true>(address, page_size);
     }
   }
@@ -928,11 +976,11 @@ void TestWatcherWarnings() {
         "warning levels were not reported exactly once each");
   Check(count(" has 128 write watchers (128 texture cache images, 0 image "
               "heap, 0 memory tracker), newest: texture cache image; the "
-              "emulator stops at 256\n") == 1 &&
-            count(" has 192 write watchers (192 texture cache images, 0 "
+              "emulator stops at 65536\n") == 1 &&
+            count(" has 256 write watchers (256 texture cache images, 0 "
                   "image heap, 0 memory tracker), newest: texture cache "
                   "image") == 1 &&
-            count(" has 224 write watchers (200 texture cache images, 24 "
+            count(" has 1024 write watchers (1000 texture cache images, 24 "
                   "image heap, 0 memory tracker), newest: image heap") == 1,
         "warnings did not name the page's watchers");
 }
@@ -949,7 +997,7 @@ void TestFatalMessageReachesLogFile() {
         "lines buffered before the fatal error were lost");
   Check(text.find("PageManager fatal: write-watcher overflow at 0x") !=
                 std::string::npos &&
-            text.find(" (255 watchers: 250 texture cache images, 5 image "
+            text.find(" (65535 watchers: 65530 texture cache images, 5 image "
                       "heap, 0 memory tracker; adding: memory tracker)\n") !=
                 std::string::npos,
         "the overflow message with its owner counts did not reach the log "
@@ -999,6 +1047,7 @@ int main(int argc, char **argv) {
   TestConcurrentSharedWatchers();
   TestTryWriteUnwatched();
   TestWatcherOwners();
+  TestManyWatchers();
   TestWriteWatcherPeak();
   TestFatalPaths();
   TestWatcherWarnings();
