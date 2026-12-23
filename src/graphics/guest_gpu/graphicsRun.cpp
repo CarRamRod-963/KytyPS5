@@ -1232,8 +1232,22 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 	}
 }
 
+// Submits what is recorded when the GPU has finished every earlier submission: it would sit idle
+// until the next label otherwise, while this thread records the rest of a long segment.
+void CommandProcessor::SubmitForIdleGpu() {
+	if (!m_gpu_idle_submit || CurrentBuffer().CommandCount() < IdleSubmitCommands) {
+		return;
+	}
+	auto& scheduler = GetScheduler();
+	if (scheduler.IsFree(scheduler.CurrentTick() - 1)) {
+		const Common::GpuTiming::SyncScope sync_reason(Common::GpuTiming::SyncReason::GpuIdle);
+		scheduler.Flush();
+	}
+}
+
 // Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
 void CommandProcessor::CountDraw() {
+	SubmitForIdleGpu();
 	if (m_flush_draws == 0) {
 		return;
 	}
@@ -1541,6 +1555,7 @@ void CommandProcessor::SettleIndirectDrawState(bool registers, bool num_instance
 
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
+	SubmitForIdleGpu();
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
@@ -1567,6 +1582,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;
 	}
+	SubmitForIdleGpu();
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
 	                                                IsAsyncComputeQueue());

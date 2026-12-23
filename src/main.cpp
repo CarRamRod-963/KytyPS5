@@ -286,6 +286,11 @@ static void PrintUsage() {
 	    "                                       dispatch: a lost device names the last commands\n"
 	    "                                       the GPU reached (NVIDIA). --no-gpu-checkpoints\n"
 	    "                                       turns it off.\n");
+	::printf("  --no-gpu-idle-submit                 Submit recorded work only where the game's "
+	         "command\n"
+	         "                                       stream asks for it. Default: also when the "
+	         "GPU has\n"
+	         "                                       finished everything submitted so far.\n");
 	::printf(
 	    "  --no-lazy-bda-sync                   Upload the guest's stores at command ordering\n"
 	    "                                       points into every buffer, not only into the\n"
@@ -488,6 +493,8 @@ static constexpr Flag FLAGS[] = {
     {"--no-gpu-checkpoints", &ConfigOptions::gpu_checkpoints, false},
     {"--lazy-bda-sync", &ConfigOptions::lazy_bda_sync},
     {"--no-lazy-bda-sync", &ConfigOptions::lazy_bda_sync, false},
+    {"--gpu-idle-submit", &ConfigOptions::gpu_idle_submit},
+    {"--no-gpu-idle-submit", &ConfigOptions::gpu_idle_submit, false},
     {"--guest-thread-readbacks", &ConfigOptions::guest_thread_readbacks},
     {"--no-guest-thread-readbacks", &ConfigOptions::guest_thread_readbacks, false},
     {"--vulkan-recording-thread", &ConfigOptions::vulkan_recording_thread},

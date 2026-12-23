@@ -59,6 +59,7 @@ const char* SyncReasonName(SyncReason reason) noexcept {
 		case SyncReason::GarbageCollect: return "gc";
 		case SyncReason::Present: return "present";
 		case SyncReason::Completion: return "completion";
+		case SyncReason::GpuIdle: return "gpu-idle";
 		case SyncReason::Count: break;
 	}
 	return "?";

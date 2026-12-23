@@ -58,6 +58,7 @@ enum class SyncReason : uint8_t {
 	GarbageCollect, // Cache eviction of GPU-written buffers.
 	Present,        // Presentation queue work.
 	Completion,     // Completion thread waiting to run labels and published readbacks.
+	GpuIdle,        // Recorded work submitted early because the GPU ran out of it.
 	Count
 };
 

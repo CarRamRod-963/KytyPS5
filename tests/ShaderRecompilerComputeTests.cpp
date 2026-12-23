@@ -1661,8 +1661,17 @@ void PrintMissingFeatures(const char *struct_name, const Features &requested,
   }
 }
 
+// The cases count their submissions, so recorded work is not submitted early
+// for an idle GPU except where a case asks for it.
+// KYTY_TEST_GPU_IDLE_SUBMIT=1: everywhere.
+bool TestGpuIdleSubmit() {
+  const char *submit = std::getenv("KYTY_TEST_GPU_IDLE_SUBMIT");
+  return submit != nullptr && std::strcmp(submit, "1") == 0;
+}
+
 void LoadTestConfig(Config::ConfigOptions options) {
   options.lazy_bda_sync = TestLazyBdaSync();
+  options.gpu_idle_submit = TestGpuIdleSubmit();
   // No case asks for guest-thread copies through here; a case's own choice of
   // narrow readbacks stays.
   options.guest_thread_readbacks = TestGuestCopies();
@@ -23994,6 +24003,75 @@ public:
                     stats.outcomes[static_cast<size_t>(Outcome::NotPlanned)] ==
                         0u,
                 "the queued dispatch did not adopt the helper's walk");
+      }
+      // Recorded work is submitted before a dispatch once it holds a few
+      // commands and the GPU has finished everything before it; a GPU that
+      // still has work gets no extra submission.
+      {
+        constexpr const char *case_name = "work for an idle GPU";
+        constexpr u32 enough = 8;
+        auto idle_options = Config::ConfigOptions{};
+        idle_options.printf_direction = Config::LogDirection::Silent;
+        idle_options.lazy_bda_sync = TestLazyBdaSync();
+        idle_options.guest_thread_readbacks = TestGuestCopies();
+        idle_options.narrow_readbacks = TestDefaultReadbacks();
+        idle_options.in_place_readbacks = Config::InPlaceReadbacks::On;
+        idle_options.vulkan_recording_thread =
+            TestRecordingMode() == TestRecording::GpuThreads;
+        Config::Load(idle_options);
+        CommandProcessor eager(context, 0);
+        LoadTestConfig({});
+        shaders.SetCsShader(
+            {.data_addr = reinterpret_cast<uint64_t>(consumer.data()),
+             .num_thread_x = 4,
+             .num_thread_y = 1,
+             .num_thread_z = 1,
+             .wave_size = 64,
+             .user_sgpr = 4,
+             .tgid_x_en = true});
+        set_buffer(0, base + 0xfd000, 16u * sizeof(u32));
+        eager.GetShCtx() = shaders;
+        eager.BufferInit();
+        eager.DispatchDirect(1, 1, 1, 0x41u);
+        scheduler.Finish();
+        auto tick = scheduler.CurrentTick();
+        while (scheduler.Current().CommandCount() < enough) {
+          eager.DispatchDirect(1, 1, 1, 0x41u);
+        }
+        Require(name, case_name, scheduler.CurrentTick() == tick,
+                "a few commands got a submission of their own");
+        eager.DispatchDirect(1, 1, 1, 0x41u);
+        Require(name, case_name,
+                scheduler.CurrentTick() == tick + 1u &&
+                    scheduler.Current().CommandCount() != 0,
+                "the recorded commands were not submitted to the idle GPU");
+
+        // The next submission waits for a semaphore the host signals below.
+        vk::SemaphoreTypeCreateInfo type_info{};
+        type_info.semaphoreType = vk::SemaphoreType::eTimeline;
+        vk::SemaphoreCreateInfo create_info{};
+        create_info.pNext = &type_info;
+        vk::Semaphore gate = nullptr;
+        RequireVk(name, case_name,
+                  m_device.createSemaphore(&create_info, nullptr, &gate),
+                  "vkCreateSemaphore");
+        scheduler.WaitBeforeNextSubmit(gate, 1);
+        scheduler.Flush();
+        tick = scheduler.CurrentTick();
+        for (u32 i = 0; i < enough * 2u; i++) {
+          eager.DispatchDirect(1, 1, 1, 0x41u);
+        }
+        const bool kept = scheduler.CurrentTick() == tick;
+        vk::SemaphoreSignalInfo signal{};
+        signal.semaphore = gate;
+        signal.value = 1;
+        RequireVk(name, case_name, m_device.signalSemaphore(&signal),
+                  "vkSignalSemaphore");
+        Require(name, case_name, kept,
+                "work was submitted early while the GPU had work");
+        scheduler.Finish();
+        m_device.destroySemaphore(gate, nullptr);
+        processor.BufferInit();
       }
       // The same GPU-written DWORD supplies indirect X and the output
       // descriptor's native NUM_RECORDS. Four lanes per group exercise the

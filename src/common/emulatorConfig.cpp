@@ -305,6 +305,10 @@ bool LazyBdaSyncEnabled() {
 	return g_config->lazy_bda_sync;
 }
 
+bool GpuIdleSubmitEnabled() {
+	return g_config->gpu_idle_submit;
+}
+
 bool NarrowReadbacksChosen() {
 	return g_config->narrow_readbacks.has_value();
 }

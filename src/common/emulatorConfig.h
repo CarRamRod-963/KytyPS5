@@ -149,6 +149,8 @@ struct ConfigOptions {
 	// BDA synchronizations upload guest stores only into buffers shaders read by address
 	// (--no-lazy-bda-sync: into every buffer, as before).
 	bool                   lazy_bda_sync                   = true;
+	// Submits recorded work before the next label when the GPU has finished everything submitted.
+	bool gpu_idle_submit = true;
 	// Readbacks for stores and resource walks take only the tracker pages they ask for
 	// (--no-narrow-readbacks: the 512 KiB window guest read faults take). The many small
 	// readbacks pay off only when guest threads copy them, so without a choice of its own
@@ -303,6 +305,7 @@ bool                  PowerThrottlingOptOutEnabled();
 bool     SelectionFeedbackEnabled();
 bool     GpuCheckpointsEnabled();
 bool     LazyBdaSyncEnabled();
+bool                  GpuIdleSubmitEnabled();
 // The narrow readbacks these options give: the choice made for them, otherwise as the
 // guest-thread copies.
 inline bool NarrowReadbacks(const ConfigOptions& options) {

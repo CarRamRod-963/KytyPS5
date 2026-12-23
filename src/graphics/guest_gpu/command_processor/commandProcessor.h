@@ -175,6 +175,7 @@ private:
 	[[nodiscard]] static const uint32_t* CurrentPacket();
 	void SuspendPm4(Common::GpuTiming::StallKind kind);
 	void                CountDraw();
+	void                                 SubmitForIdleGpu();
 	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;
 	// Records an indirect draw whose arguments the GPU reads; false when the host needs them.
@@ -188,6 +189,8 @@ private:
 	bool SubmitForLabel(bool with_interrupt, bool timestamp);
 	// Recorded commands from which a label always submits them.
 	static constexpr uint32_t LabelBatchCommands = 32;
+	// Commands worth a submission of their own when the GPU has nothing else to run.
+	static constexpr uint32_t IdleSubmitCommands = 8;
 	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
 	CommandBuffer&      CurrentBuffer() { return GetScheduler().Current(); }
 
@@ -225,6 +228,7 @@ private:
 
 	const int      m_interrupt_event_id;
 	const uint32_t m_flush_draws                 = Config::GetFlushDraws();
+	const bool     m_gpu_idle_submit             = Config::GpuIdleSubmitEnabled();
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
