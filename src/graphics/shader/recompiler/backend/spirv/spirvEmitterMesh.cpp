@@ -177,6 +177,16 @@ void EmitMeshAllocate(ValueEmitContext& ctx, const IR::Inst& inst) {
 	});
 }
 
+uint32_t EmitMeshTaskParameter(EmitterState& state, uint32_t index) {
+	if (index == IR::PushData::MeshTaskGroupIndexDword) {
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, state.mesh_group_index);
+		return value;
+	}
+	return MeshLoad(state, state.mesh_payload, spv::StorageClassTaskPayloadWorkgroupEXT,
+	                TypeU32(state), ConstantU32(state, index));
+}
+
 void EmitMeshEntryPoint(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
@@ -210,8 +220,21 @@ void EmitMeshEntryPoint(EmitterState& state) {
 		});
 		EmitBarrier(state);
 	}
-	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
-	                          state.mesh_guest_func);
+	auto launched = ConstantBool(state, true);
+	if (state.mesh_payload != 0) {
+		const auto column     = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 0);
+		const auto row        = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 1);
+		const auto row_groups = EmitMeshTaskParameter(state, IR::PushData::MeshTaskRowGroupsDword);
+		const auto index =
+		    EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, row, row_groups), column);
+		state.builder.AddFunction(spv::OpStore, state.mesh_group_index, index);
+		launched = Binary(state, spv::OpULessThan, TypeBool(state), index,
+		                  EmitMeshTaskParameter(state, IR::PushData::MeshTaskGroupCountDword));
+	}
+	EmitIfCondition(state, launched, [&] {
+		state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
+		                          state.mesh_guest_func);
+	});
 	// All guest waves finish before the uniform Vulkan allocation and output stores.
 	EmitBarrier(state);
 	auto vertices   = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
@@ -228,6 +251,11 @@ void EmitMeshEntryPoint(EmitterState& state) {
 		vertices   = MeshSelectU32(state, valid, vertices, ConstantU32(state, 0));
 		primitives = MeshSelectU32(state, valid, primitives, ConstantU32(state, 0));
 	} else {
+		// A cell behind the last group ran no guest program, so its allocation holds nothing.
+		if (state.mesh_payload != 0) {
+			vertices   = Select(state, TypeU32(state), launched, vertices, ConstantU32(state, 0));
+			primitives = Select(state, TypeU32(state), launched, primitives, ConstantU32(state, 0));
+		}
 		state.builder.AddFunction(spv::OpSetMeshOutputsEXT, vertices,
 		                          primitives); // OpSetMeshOutputsEXT
 	}
