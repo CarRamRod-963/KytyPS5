@@ -67,7 +67,16 @@ void QueueSubmitter::PushReserved(vk::Semaphore semaphore, uint64_t tick,
 		batch->buffer   = buffer;
 		batch->reserved = nullptr;
 	}
-	m_available.notify_one();
+	// Whoever holds one of the two locks may be waiting for this thread (a sparse bind drains the
+	// recorded calls under the queue lock): the submission thread takes the work then.
+	static thread_local std::vector<Batch> batches;
+	std::unique_lock                       submit_lock(m_submit_mutex, std::try_to_lock);
+	if (!submit_lock.owns_lock() || !m_graphics.queue_mutex.TryLock()) {
+		m_available.notify_one();
+		return;
+	}
+	SubmitReady(batches);
+	m_graphics.queue_mutex.Unlock();
 }
 
 void QueueSubmitter::Drain() {
@@ -86,27 +95,39 @@ void QueueSubmitter::Run(const std::stop_token& stop) {
 		{
 			std::unique_lock lock(m_mutex);
 			// A reserved buffer holds back the buffers behind it.
-			m_available.wait(lock, stop, [this] {
-				return !m_queued.empty() && m_queued.front().reserved == nullptr;
-			});
-			if (m_queued.empty() || m_queued.front().reserved != nullptr) {
+			if (!m_available.wait(lock, stop, [this] {
+				    return !m_queued.empty() && m_queued.front().reserved == nullptr;
+			    })) {
 				return;
 			}
-			const auto ready = std::find_if(m_queued.begin(), m_queued.end(),
-			                                [](const auto& b) { return b.reserved != nullptr; });
-			if (ready == m_queued.end()) {
-				batches.swap(m_queued);
-			} else {
-				batches.assign(std::make_move_iterator(m_queued.begin()),
-				               std::make_move_iterator(ready));
-				m_queued.erase(m_queued.begin(), ready);
-			}
 		}
-		SubmitBatches(batches);
-		m_submitted.fetch_add(batches.size(), std::memory_order_release);
-		m_submitted.notify_all();
-		batches.clear();
+		// A thread that completed a reserved buffer may have taken the work meanwhile.
+		std::lock_guard   submit_lock(m_submit_mutex);
+		Common::LockGuard queue_lock(m_graphics.queue_mutex);
+		SubmitReady(batches);
 	}
+}
+
+void QueueSubmitter::SubmitReady(std::vector<Batch>& batches) {
+	{
+		std::lock_guard lock(m_mutex);
+		if (m_queued.empty() || m_queued.front().reserved != nullptr) {
+			return;
+		}
+		const auto ready = std::find_if(m_queued.begin(), m_queued.end(),
+		                                [](const auto& b) { return b.reserved != nullptr; });
+		if (ready == m_queued.end()) {
+			batches.swap(m_queued);
+		} else {
+			batches.assign(std::make_move_iterator(m_queued.begin()),
+			               std::make_move_iterator(ready));
+			m_queued.erase(m_queued.begin(), ready);
+		}
+	}
+	SubmitBatches(batches);
+	m_submitted.fetch_add(batches.size(), std::memory_order_release);
+	m_submitted.notify_all();
+	batches.clear();
 }
 
 void QueueSubmitter::SubmitBatches(const std::vector<Batch>& batches) {
@@ -131,12 +152,8 @@ void QueueSubmitter::SubmitBatches(const std::vector<Batch>& batches) {
 		info.pSignalSemaphores    = batch.submit.signal_semaphores.data();
 	}
 
-	vk::Result result;
-	{
-		Common::LockGuard lock(m_graphics.queue_mutex);
-		result =
-		    m_graphics.queue.submit(static_cast<uint32_t>(infos.size()), infos.data(), nullptr);
-	}
+	const auto result =
+	    m_graphics.queue.submit(static_cast<uint32_t>(infos.size()), infos.data(), nullptr);
 	if (result != vk::Result::eSuccess) {
 		m_graphics.ReportLostDevice(result);
 		EXIT("vkQueueSubmit failed: %s, ticks=%" PRIu64 "..%" PRIu64 "\n",

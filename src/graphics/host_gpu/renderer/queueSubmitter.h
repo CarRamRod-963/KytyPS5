@@ -38,7 +38,10 @@ public:
 	// Push in two steps, for a buffer whose commands another thread still records (the Vulkan
 	// recording thread): Reserve allocates the tick, adds its signal to `submit` and takes the
 	// buffer's place in the queue order (it counts as pushed from here on, and buffers pushed
-	// later wait behind it); PushReserved names the buffer once it is complete.
+	// later wait behind it); PushReserved names the buffer once it is complete, and passes it and
+	// the complete buffers behind it to the queue itself: waking the submission thread for each
+	// buffer left the GPU idle meanwhile. It never waits for the queue: when another thread uses
+	// it, the submission thread passes them on.
 	[[nodiscard]] uint64_t Reserve(SubmitInfo submit, MasterSemaphore& master);
 	void PushReserved(vk::Semaphore semaphore, uint64_t tick, vk::CommandBuffer buffer);
 	// Returns once every buffer pushed before the call has been passed to vkQueueSubmit.
@@ -61,10 +64,16 @@ private:
 	};
 
 	void Run(const std::stop_token& stop);
+	// Submits the complete buffers at the front of the queue, if any. The caller holds
+	// m_submit_mutex and the queue lock.
+	void SubmitReady(std::vector<Batch>& batches);
 	void SubmitBatches(const std::vector<Batch>& batches);
 
 	GraphicContext&             m_graphics;
 	std::mutex                  m_mutex;
+	// Held from taking buffers off the queue until they are submitted, so that the threads that
+	// submit keep the queue's order. Taken before the queue lock, and that before m_mutex.
+	std::mutex                  m_submit_mutex;
 	std::condition_variable_any m_available;
 	std::vector<Batch>          m_queued;
 	std::atomic<uint64_t>       m_pushed {0};

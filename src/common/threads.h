@@ -57,6 +57,7 @@ public:
 	~Mutex();
 
 	void Lock();
+	bool TryLock();
 	void Unlock();
 
 	KYTY_CLASS_NO_COPY(Mutex);
@@ -66,6 +67,7 @@ private:
 	alignas(8) unsigned char m_cs[40];
 #else
 	void Lock() { m_mutex.lock(); }
+	bool TryLock() { return m_mutex.try_lock(); }
 	void Unlock() { m_mutex.unlock(); }
 
 private:

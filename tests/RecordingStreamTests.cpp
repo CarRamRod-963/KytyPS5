@@ -15,6 +15,7 @@ namespace {
 
 using Libs::Graphics::Recording::ChunkBytes;
 using Libs::Graphics::Recording::ChunkCount;
+using Libs::Graphics::Recording::ChunkIdleCalls;
 using Libs::Graphics::Recording::ChunkMaxCalls;
 using Libs::Graphics::Recording::LargeCopyBytes;
 using Libs::Graphics::Recording::Stream;
@@ -207,6 +208,51 @@ void TestPublishAndThread() {
   Check(!stream.Pending(), "nothing is pending after a drain");
 }
 
+// A stream whose thread is idle gets a chunk before it is full; a busy one gets
+// full chunks.
+void TestIdleThreadGetsPartialChunks() {
+  std::atomic<uint32_t> ran{0};
+  std::atomic<bool> release{false};
+  Stream stream;
+  const auto queue = [&](uint32_t calls) {
+    for (uint32_t index = 0; index < calls; index++) {
+      Check(stream.Enqueue(
+                [&](Writer &writer) { writer.Call([&ran] { ran++; }); }),
+            "a call is queued");
+    }
+  };
+  const auto wait_for = [&](uint32_t calls) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (ran < calls && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  queue(ChunkIdleCalls - 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  Check(ran == 0, "a few calls wait for more");
+  queue(1);
+  wait_for(ChunkIdleCalls);
+  Check(ran == ChunkIdleCalls, "an idle thread runs a partial chunk");
+  stream.Drain();
+
+  Check(stream.Enqueue([&](Writer &writer) {
+    writer.Call([&] {
+      while (!release) {
+        std::this_thread::yield();
+      }
+    });
+  }),
+        "a blocking call is queued");
+  stream.Publish();
+  queue(ChunkIdleCalls * 2);
+  release = true;
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  Check(ran == ChunkIdleCalls, "a busy thread gets no partial chunk");
+  stream.Drain();
+  Check(ran == ChunkIdleCalls * 3, "every call ran");
+}
+
 // A full ring makes the producer wait for the stream's thread instead of
 // overwriting chunks.
 void TestFullRingWaits() {
@@ -247,6 +293,7 @@ int main() {
   TestCallLifetimes();
   TestChunkLimits();
   TestPublishAndThread();
+  TestIdleThreadGetsPartialChunks();
   TestFullRingWaits();
   std::printf("RecordingStreamTests: all passed\n");
   return 0;

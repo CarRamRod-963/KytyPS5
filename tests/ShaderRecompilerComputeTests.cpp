@@ -4942,9 +4942,37 @@ public:
       Libs::Graphics::VulkanRecording::Drain();
       submitter.PushReserved(timelines[0]->Handle(), reserved_tick,
                              reserved_buffer);
+      Require(
+          name, "reserved hand-over",
+          submitter.Submitted() == submitter.Pushed(),
+          "the thread that completed a reserved buffer left its submission, "
+          "or that of a buffer behind it, to the submission thread");
       timelines[1]->Wait(behind_tick);
       Require(name, "reserved order", ReadBuffer(name, target, 4)[2] == 21,
               "a reserved buffer did not reach the queue in its place");
+
+      // The holder of the queue lock may wait for the thread that completes a
+      // reserved buffer, so that thread leaves the submission to the others.
+      const auto locked_tick = submitter.Reserve(SubmitInfo{}, *timelines[0]);
+      const auto locked_buffer = record(2, 22, 3);
+      Libs::Graphics::VulkanRecording::Drain();
+      std::atomic<bool> handed_over{false};
+      graphics.queue_mutex.Lock();
+      std::jthread recorder([&] {
+        submitter.PushReserved(timelines[0]->Handle(), locked_tick,
+                               locked_buffer);
+        handed_over.store(true, std::memory_order_release);
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const bool returned = handed_over.load(std::memory_order_acquire);
+      graphics.queue_mutex.Unlock();
+      recorder.join();
+      Require(name, "reserved behind the queue lock", returned,
+              "completing a reserved buffer waited for the queue");
+      timelines[0]->Wait(locked_tick);
+      Require(name, "reserved after the queue lock",
+              ReadBuffer(name, target, 4)[2] == 22,
+              "a buffer completed while the queue was locked never ran");
     }
     m_device.freeCommandBuffers(
         m_command_pool, static_cast<u32>(buffers.size()), buffers.data());

@@ -34,6 +34,8 @@ constexpr size_t   ChunkBytes = 64 * 1024;
 constexpr uint32_t ChunkCount = 64;
 // A chunk is handed over after this many calls, so the stream's thread starts early.
 constexpr uint32_t ChunkMaxCalls = 128;
+// A chunk with this many calls is handed over early when the stream's thread has nothing to do.
+constexpr uint32_t ChunkIdleCalls = 16;
 // Arguments larger than this are copied into a block of their own.
 constexpr size_t LargeCopyBytes = ChunkBytes / 4;
 
@@ -230,7 +232,11 @@ public:
 			}
 			if (queued) {
 				m_queued_calls.fetch_add(1, std::memory_order_relaxed);
-				if (chunk.calls >= ChunkMaxCalls || chunk.used >= ChunkBytes * 3 / 4) {
+				// An idle thread starts on the calls now: a submission waits for the last chunk's
+				// calls to run, and the GPU with it when it has caught up.
+				if (chunk.calls >= ChunkMaxCalls || chunk.used >= ChunkBytes * 3 / 4 ||
+				    (chunk.calls >= ChunkIdleCalls &&
+				     m_completed.load(std::memory_order_relaxed) == m_sequence)) {
 					Publish();
 				}
 				return true;
