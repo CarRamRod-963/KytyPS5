@@ -80375,6 +80375,10 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--allocation-pressure-only") == 0) {
     VulkanHarness vulkan;
+    for (const auto kind : {VulkanHarness::PressuredAllocation::Buffer,
+                            VulkanHarness::PressuredAllocation::BufferUnderImageLock}) {
+      vulkan.CheckAllocationPressure(kind, MemoryReclaim::Mode::Buffers);
+    }
     for (const auto mode : {MemoryReclaim::Mode::Failure, MemoryReclaim::Mode::Budget}) {
       for (const auto kind : {VulkanHarness::PressuredAllocation::Image,
                               VulkanHarness::PressuredAllocation::Buffer,
@@ -81162,6 +81166,10 @@ int main(int argc, char **argv) {
   vulkan.CheckStreamBufferRing();
   vulkan.CheckStreamCopyWindow();
   vulkan.CheckResolveCache();
+  for (const auto kind : {VulkanHarness::PressuredAllocation::Buffer,
+                          VulkanHarness::PressuredAllocation::BufferUnderImageLock}) {
+    vulkan.CheckAllocationPressure(kind, MemoryReclaim::Mode::Buffers);
+  }
   for (const auto mode : {MemoryReclaim::Mode::Failure, MemoryReclaim::Mode::Budget}) {
     for (const auto kind : {VulkanHarness::PressuredAllocation::Image,
                             VulkanHarness::PressuredAllocation::Buffer,

@@ -268,11 +268,12 @@ static void PrintUsage() {
 	         "                                       window is in the background (the system's\n"
 	         "                                       default). Default: the emulator opts out.\n");
 	::printf(
-	    "  --memory-reclaim <value>             Off, Failure, or Budget: when device memory has\n"
-	    "                                       no room, free images the frame has not used\n"
-	    "                                       before an allocation goes to system memory\n"
-	    "                                       (Failure), or also before an image goes over the\n"
-	    "                                       device memory budget (Budget). Default: Off.\n"
+	    "  --memory-reclaim <value>             Off, Buffers, Failure, or Budget: when device\n"
+	    "                                       memory has no room, free images the frame has\n"
+	    "                                       not used before a game buffer (Buffers) or any\n"
+	    "                                       allocation (Failure) goes to system memory, or\n"
+	    "                                       also before one goes over the device memory\n"
+	    "                                       budget (Budget). Default: Off.\n"
 	    "  --no-pageable-memory                 Do not use Vulkan's memory priorities and\n"
 	    "                                       pageable device memory.\n"
 	    "  --no-over-limit-collection           Do not free textures at once while device memory\n"

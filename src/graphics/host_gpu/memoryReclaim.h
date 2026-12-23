@@ -17,6 +17,9 @@ namespace Libs::Graphics::MemoryReclaim {
 enum class Mode : uint8_t {
 	// Images are placed over the budget or in host memory, buffers in host memory.
 	Off,
+	// Before a game buffer is placed in host memory. Images go there without freeing others:
+	// most are small, and each round costs a wait for the GPU and uploads later.
+	Buffers,
 	// Before an image or a game buffer is placed in host memory.
 	Failure,
 	// As Failure, and also before an allocation takes usage past the budget, where the OS would
@@ -42,6 +45,11 @@ inline constexpr uint64_t RoundLimit = 512 * MemoryBudget::MiB;
 // Whether new device memory of this size keeps usage within the budget (0: no budget known).
 [[nodiscard]] constexpr bool FitsBudget(uint64_t size, uint64_t usage, uint64_t budget) {
 	return budget == 0 || (usage <= budget && size <= budget - usage);
+}
+
+// Whether idle images are freed for this kind of allocation.
+[[nodiscard]] constexpr bool Covers(Mode mode, Request request) {
+	return mode == Mode::Buffers ? request == Request::Buffer : mode != Mode::Off;
 }
 
 // How much one round frees. Each round waits for the GPU once, so when usage is already over the

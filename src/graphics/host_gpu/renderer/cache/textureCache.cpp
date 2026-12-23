@@ -285,7 +285,8 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 
 ImageId TextureCache::InsertImage(const ImageInfo& info, MemoryPriority::Class memory_class) {
 	NoteLayoutChange(info.data.address, info.data.size);
-	auto rule = info.pixel_format != vk::Format::eUndefined && BeginReclaim()
+	auto rule = info.pixel_format != vk::Format::eUndefined &&
+	                    BeginReclaim(MemoryReclaim::Request::Image)
 	                ? MemoryReclaim::Rule::DeviceOrNull
 	                : MemoryReclaim::Rule::Any;
 	auto id   = m_slot_images.insert(m_graphics, m_scheduler, info, memory_class, rule);
@@ -3834,9 +3835,9 @@ size_t TextureCache::CollectOverLimit(uint64_t tick, uint64_t limit) {
 	return evicted;
 }
 
-bool TextureCache::BeginReclaim() noexcept {
+bool TextureCache::BeginReclaim(MemoryReclaim::Request request) noexcept {
 	m_reclaim_rounds = 0;
-	return m_graphics.memory_reclaim != MemoryReclaim::Mode::Off && m_gc_tick != 0 &&
+	return MemoryReclaim::Covers(m_graphics.memory_reclaim, request) && m_gc_tick != 0 &&
 	       m_scheduler.Active() && !CommandScheduler::InDeferredOperation() &&
 	       m_reclaim_gate.Open(m_gc_tick);
 }

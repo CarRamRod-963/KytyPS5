@@ -186,7 +186,7 @@ public:
 	// the request and any shortage are covered, waits for the GPU once and returns their memory;
 	// false when nothing was freed, and then until the next frame. The caller may hold m_lock.
 	// ReportReclaim: the result of the allocation tried again after it.
-	[[nodiscard]] bool BeginReclaim() noexcept;
+	[[nodiscard]] bool BeginReclaim(MemoryReclaim::Request request) noexcept;
 	[[nodiscard]] bool ReleaseIdleImages(GuestRange requested, MemoryReclaim::Request request);
 	void               ReportReclaim(bool placed);
 

@@ -48,7 +48,8 @@ enum class MeshLayerWindows { Auto, On, Off };
 // --memory-reclaim: free images the frame has not used when device memory has no room for an
 // allocation: Failure before it would go to host memory, Budget also before an image would go
 // over the device memory budget.
-enum class MemoryReclaim { Off, Failure, Budget };
+// Buffers is Failure for game buffers only.
+enum class MemoryReclaim { Off, Buffers, Failure, Budget };
 
 using Keymap = std::vector<std::string>;
 using ControllerColor = std::array<uint8_t, 3>;

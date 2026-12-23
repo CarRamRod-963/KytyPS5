@@ -341,6 +341,12 @@ void TestReclaim() {
         "a round after a refused allocation frees more than the request");
   Check(RoundTarget(Mode::Budget, 3 * MiB, 14 * GiB, 0) == 3 * MiB,
         "a round without a known budget frees more than the request");
+  using MemoryReclaim::Covers;
+  using MemoryReclaim::Request;
+  Check(!Covers(Mode::Off, Request::Buffer) && Covers(Mode::Buffers, Request::Buffer) &&
+            !Covers(Mode::Buffers, Request::Image) && Covers(Mode::Failure, Request::Image) &&
+            Covers(Mode::Budget, Request::Buffer),
+        "a mode frees images for the wrong allocations");
   using MemoryReclaim::FitsBudget;
   Check(FitsBudget(2 * GiB, 8 * GiB, 10 * GiB) && !FitsBudget(2 * GiB + 1, 8 * GiB, 10 * GiB),
         "the budget is not the limit for new memory");

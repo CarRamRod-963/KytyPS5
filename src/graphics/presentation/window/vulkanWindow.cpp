@@ -553,11 +553,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                              ? MemoryReclaim::Mode::Budget
 	                          : reclaim == Config::MemoryReclaim::Failure
 	                              ? MemoryReclaim::Mode::Failure
+	                          : reclaim == Config::MemoryReclaim::Buffers
+	                              ? MemoryReclaim::Mode::Buffers
 	                              : MemoryReclaim::Mode::Off;
 	LOGF("Device memory shortage: memory reclaim %s, pageable memory %s, over-limit collection "
 	     "%s\n",
 	     graphics.memory_reclaim == MemoryReclaim::Mode::Budget    ? "budget"
 	     : graphics.memory_reclaim == MemoryReclaim::Mode::Failure ? "failure"
+	     : graphics.memory_reclaim == MemoryReclaim::Mode::Buffers ? "buffers"
 	                                                               : "off",
 	     graphics.pageable_memory_enabled ? "on" : "off",
 	     Config::OverLimitCollectionEnabled() ? "on" : "off");

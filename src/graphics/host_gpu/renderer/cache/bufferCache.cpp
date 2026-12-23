@@ -1615,8 +1615,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size, bool by_addres
 	// only then the buffer goes to host memory, where the GPU reads it over the bus.
 	const GuestRange range {overlap.begin, overlap.end - overlap.begin};
 	BufferId         id;
-	auto rule = m_texture_cache.BeginReclaim() ? MemoryReclaim::Rule::DeviceOrNull
-	                                           : MemoryReclaim::Rule::Any;
+	auto rule = m_texture_cache.BeginReclaim(MemoryReclaim::Request::Buffer)
+	                ? MemoryReclaim::Rule::DeviceOrNull
+	                : MemoryReclaim::Rule::Any;
 	for (;;) {
 		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, range.address,
 		                           AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
