@@ -264,6 +264,7 @@ void GpuTimestamps::Collect() {
 		submission.host_begin_ns = HostNs(begin);
 		submission.reason        = slot.reason;
 		submission.commands      = slot.commands;
+		slot.host_begin_ns       = submission.host_begin_ns;
 		slot.host_end_ns         = HostNs(data[1]);
 		m_accumulator.AddSubmission(submission);
 	}
@@ -308,6 +309,23 @@ std::optional<int64_t> GpuTimestamps::CompletedEndNs(uint64_t tick) {
 		return std::nullopt;
 	}
 	return slot.host_end_ns;
+}
+
+std::optional<int64_t> GpuTimestamps::CompletedStartNs(uint64_t tick) {
+	if (!CompletedEndNs(tick)) {
+		return std::nullopt;
+	}
+	std::scoped_lock lock(m_mutex);
+	const auto&      slot = SlotOf(tick);
+	if (slot.tick != tick || !slot.host_begin_ns) {
+		return std::nullopt;
+	}
+	auto        start  = *slot.host_begin_ns;
+	const auto& before = SlotOf(tick - 1);
+	if (before.tick == tick - 1 && before.host_end_ns) {
+		start = std::max(start, *before.host_end_ns);
+	}
+	return start;
 }
 
 void GpuTimestamps::MaybeRotate(int64_t now_ns) {

@@ -32,6 +32,10 @@ struct GuestWrites {
 	}
 };
 
+// Where an end-of-pipe timestamp stands between the submissions (CommandScheduler::DeferTimestamp):
+// behind the commands of a submission, or before the first command of the one it waits for.
+enum class TimestampPlace : uint8_t { AfterWork, BeforeWork };
+
 // What a priority operation hands the guest (CommandScheduler::DeferPriorityOperation).
 enum class PriorityKind : uint8_t { Data, Signal };
 
@@ -77,6 +81,14 @@ public:
 	uint64_t DeferPriorityOperationAfterRecorded(Common::UniqueFunction<void>&& operation,
 	                                             GuestWrites                    writes = {},
 	                                             PriorityKind kind = PriorityKind::Data);
+	// A signal that stores an end-of-pipe timestamp with nothing recorded since the last
+	// submission (behind recorded commands it is the end of theirs, like any label). The GPU
+	// reaches it when it starts on the commands recorded next: the operation is held back until
+	// there are some, and then waits for their submission. Anything it must come before (a label,
+	// an interrupt, a flip, the end of a queue slice) queues it as it stands, behind the last
+	// submission.
+	void DeferTimestamp(Common::UniqueFunction<void, TimestampPlace>&& operation,
+	                    GuestWrites                                    writes = {});
 	// The tick the running priority operation waited for; 0 outside one.
 	[[nodiscard]] uint64_t ActivePriorityTick();
 	// Whether a queued or running priority operation writes guest memory in the range.
@@ -138,6 +150,8 @@ private:
 	                        bool after_recorded = false, GuestWrites writes = {},
 	                        PriorityKind kind = PriorityKind::Data);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
+	// Queues the timestamps held back so far.
+	void QueueHeldTimestamps();
 	void WaitTick(uint64_t tick);
 	// GraphicContext::LostWorkReport: the noted commands of the first unfinished submission.
 	static void ReportLostSubmission(const void*                             scheduler,
@@ -154,6 +168,12 @@ private:
 	GpuTimestamps                m_timestamps;
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
+	struct HeldTimestamp {
+		Common::UniqueFunction<void, TimestampPlace> callback;
+		GuestWrites                                  writes;
+	};
+	// The recording thread's: timestamps no command was recorded behind yet.
+	std::vector<HeldTimestamp>   m_held_timestamps;
 	std::queue<PendingOperation> m_pending_operations;
 	std::deque<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;

@@ -1161,6 +1161,8 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --lazy-bda-sync)
 	add_test(NAME emulator_gpu_idle_submit_off
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-gpu-idle-submit)
+	add_test(NAME emulator_positioned_timestamps_off
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-positioned-timestamps)
 	add_test(NAME emulator_occlusion_queries_on
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --occlusion-queries)
 	add_test(NAME emulator_shared_pipeline_list_off

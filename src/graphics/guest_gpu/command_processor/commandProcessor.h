@@ -229,6 +229,7 @@ private:
 	const int      m_interrupt_event_id;
 	const uint32_t m_flush_draws                 = Config::GetFlushDraws();
 	const bool     m_gpu_idle_submit             = Config::GpuIdleSubmitEnabled();
+	const bool     m_positioned_timestamps       = Config::PositionedTimestampsEnabled();
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;

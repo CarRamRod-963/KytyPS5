@@ -126,6 +126,9 @@ void CommandScheduler::ReportLostSubmission(const void*                         
 }
 
 void CommandScheduler::Shutdown() {
+	if (g_deferred_callback_scheduler == nullptr) {
+		QueueHeldTimestamps();
+	}
 	{
 		std::unique_lock lock(m_operation_mutex);
 		if (m_operation_state == OperationState::Closed) {
@@ -191,6 +194,7 @@ void CommandScheduler::OrderDispatchesBeforeImageBarrier() {
 }
 
 void CommandScheduler::Flush() {
+	QueueHeldTimestamps();
 	if (!m_command.IsInvalid() && !m_command.HasCommands()) {
 		std::unique_lock lock(m_operation_mutex);
 		if (m_last_queued_tick < CurrentTick()) {
@@ -273,6 +277,28 @@ CommandScheduler::DeferPriorityOperationAfterRecorded(Common::UniqueFunction<voi
 	return QueueOperation(std::move(operation), true, true, writes, kind);
 }
 
+void CommandScheduler::DeferTimestamp(Common::UniqueFunction<void, TimestampPlace>&& operation,
+                                      GuestWrites                                    writes) {
+	CheckActive();
+	EXIT_IF(m_command.IsInvalid() || m_command.HasCommands());
+	m_held_timestamps.push_back({std::move(operation), writes});
+}
+
+void CommandScheduler::QueueHeldTimestamps() {
+	if (m_held_timestamps.empty()) {
+		return;
+	}
+	auto       held  = std::exchange(m_held_timestamps, {});
+	const auto place = !m_command.IsInvalid() && m_command.HasCommands()
+	                       ? TimestampPlace::BeforeWork
+	                       : TimestampPlace::AfterWork;
+	for (auto& [callback, writes]: held) {
+		// With no commands recorded it completes with the last submission.
+		QueueOperation([operation = std::move(callback), place] { operation(place); }, true, true,
+		               writes, PriorityKind::Signal);
+	}
+}
+
 uint64_t CommandScheduler::ActivePriorityTick() {
 	std::lock_guard lock(m_operation_mutex);
 	return m_priority_active_tick;
@@ -283,6 +309,10 @@ uint64_t CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operati
                                           PriorityKind kind) {
 	CheckActive();
 	EXIT_IF(!operation);
+	if (priority) {
+		// The timestamps come before every signal recorded behind them.
+		QueueHeldTimestamps();
+	}
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
 		auto tick = CurrentTick();
@@ -325,6 +355,7 @@ uint64_t CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operati
 }
 
 bool CommandScheduler::HasPendingPriorityWrites(uint64_t address, uint64_t size) {
+	QueueHeldTimestamps();
 	std::lock_guard lock(m_operation_mutex);
 	if (m_priority_active_tick != 0 && m_priority_active_writes.Overlaps(address, size)) {
 		return true;
@@ -435,6 +466,7 @@ void CommandScheduler::WaitBeforeNextSubmit(vk::Semaphore semaphore, uint64_t va
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
+	QueueHeldTimestamps();
 	if (m_next_wait_semaphore != nullptr) {
 		submit.AddWait(m_next_wait_semaphore, m_next_wait_value);
 		m_next_wait_semaphore = nullptr;

@@ -6904,6 +6904,86 @@ public:
     Require(name, "not before the packet", labels[2] >= processed[1],
             "a timestamp is earlier than the packet that requested it");
 
+    // A timestamp that opens a segment of work: the GPU waits 20 ms for the
+    // work before the packet and 20 ms after it. The time after it is not the
+    // segment's. The one a label follows directly is behind the work before
+    // it, and lands before that label without any later work.
+    alignas(uint64_t) std::array<uint64_t, 5> segment{};
+    const auto pause = [] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    };
+    uint64_t label_recorded = 0;
+    gpu.SendCommandSync([&] {
+      processor->BufferInit();
+      scheduler.Current().Handle().fillBuffer(fill_buffer, 0, 4096, 0);
+      complete &= process(make_timestamp(&segment[0]));
+      pause();
+      processor->ReleaseMem(3, 0, &segment[1], 0, 0, false);
+      pause();
+      auto handle = scheduler.Current().Handle();
+      for (uint32_t i = 0; i < fills; i++) {
+        handle.fillBuffer(fill_buffer, 0, VK_WHOLE_SIZE, i);
+      }
+      complete &= process(make_timestamp(&segment[2]));
+    });
+    gpu.SendCommandSync([&] {
+      scheduler.Finish();
+      scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+      processor->ReleaseMem(3, 0, &segment[3], 0, 0, false);
+      processor->ReleaseMem(2, 0, &segment[4], 1, 0, false);
+      label_recorded = Sync::ReadReferenceClock();
+      scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+    });
+    gpu.SendCommandSync([] {});
+    const double before = static_cast<double>(segment[1] - segment[0]) / 1e5;
+    const double inside = static_cast<double>(segment[2] - segment[1]) / 1e5;
+    std::printf("[host]    %-32s segment opened %.3f ms after the work before "
+                "it, %.3f ms long\n",
+                name, before, inside);
+    Require(name, "segment start", before >= 35.0 && before < 1000.0,
+            "the timestamp that opens a segment was not taken when the GPU "
+            "started on the segment");
+    Require(name, "segment length",
+            inside >= gpu_ticks / 1e5 * 0.9 - 0.02 &&
+                inside <= gpu_ticks / 1e5 * 1.1 + 5.0,
+            "the time the GPU waited for a segment counts as the segment's");
+    Require(name, "timestamp before a label",
+            segment[4] == 1 && segment[3] != 0 && segment[3] >= segment[2] &&
+                segment[3] <= label_recorded,
+            "a timestamp a label follows directly was not stored with it");
+
+    // One that opens a segment behind work the GPU still runs is not earlier
+    // than the end of that work, and a signal queued behind a timestamp that
+    // is held back finds it stored.
+    alignas(uint64_t) std::array<uint64_t, 4> behind{};
+    uint64_t seen = 0;
+    gpu.SendCommandSync([&] {
+      processor->BufferInit();
+      auto handle = scheduler.Current().Handle();
+      for (uint32_t i = 0; i < fills; i++) {
+        handle.fillBuffer(fill_buffer, 0, VK_WHOLE_SIZE, i);
+      }
+      processor->ReleaseMem(3, 0, &behind[0], 0, 0, false);
+      scheduler.Flush();
+      processor->ReleaseMem(3, 0, &behind[1], 0, 0, false);
+      scheduler.Current().Handle().fillBuffer(fill_buffer, 0, 4096, 0);
+      processor->ReleaseMem(3, 0, &behind[2], 0, 0, false);
+      scheduler.Flush();
+      processor->ReleaseMem(3, 0, &behind[3], 0, 0, false);
+      const auto tick = scheduler.DeferPriorityOperationAfterRecorded(
+          // The GPU thread stores these timestamps, in the order of the signals.
+          [&] { gpu.SendCommand([&] { seen = behind[3]; }); }, {},
+          PriorityKind::Signal);
+      scheduler.Wait(tick);
+      scheduler.WaitPriorityOperations(tick);
+    });
+    gpu.SendCommandSync([] {});
+    Require(name, "segment behind running work",
+            behind[0] != 0 && behind[1] >= behind[0] && behind[2] >= behind[1],
+            "a segment opened before the work ahead of it had ended");
+    Require(name, "signal behind a timestamp", seen != 0,
+            "a signal overtook a timestamp recorded before it");
+
     m_device.destroyQueryPool(pool, nullptr);
     vmaDestroyBuffer(m_runtime_context.allocator, fill_buffer, fill_allocation);
     context.ShutdownGpu();

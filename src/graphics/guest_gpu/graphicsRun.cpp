@@ -1685,13 +1685,15 @@ void CommandProcessor::EmitGlobalBarrier() {
 	CurrentBuffer().GuestFlush();
 }
 
-// The reference clock when the GPU finished submission `tick`: its end-of-pipe timestamp, or the
-// time the packet was processed when that submission ended before it (nothing was recorded in
-// between). Without a GPU timestamp the completion bounds it.
+// The reference clock when the GPU reached a timestamp: the end of submission `tick`, or its start
+// for one that stands before its commands, or the time the packet was processed when that is later
+// (nothing was recorded in between). Without a GPU timestamp the completion bounds it.
 static uint64_t EndOfPipeTimestamp(CommandScheduler& scheduler, uint64_t tick, int64_t issued_ns,
-                                   uint64_t issued_clock) {
-	const auto end_ns = scheduler.GetTimestamps().CompletedEndNs(tick);
-	const auto at_ns  = end_ns ? std::max(*end_ns, issued_ns)
+                                   uint64_t issued_clock, TimestampPlace place) {
+	auto&      timestamps = scheduler.GetTimestamps();
+	const auto reached_ns = place == TimestampPlace::BeforeWork ? timestamps.CompletedStartNs(tick)
+	                                                            : timestamps.CompletedEndNs(tick);
+	const auto at_ns      = reached_ns ? std::max(*reached_ns, issued_ns)
 	                           : std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                 std::chrono::steady_clock::now().time_since_epoch())
 	                                 .count();
@@ -1726,7 +1728,13 @@ void CommandProcessor::WriteLabelAtEndOfPipe(T* dst, T value, bool with_interrup
 	const auto issued_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                           std::chrono::steady_clock::now().time_since_epoch())
 	                           .count();
-	if (SubmitForLabel(with_interrupt, timestamp)) {
+	// A timestamp with nothing recorded since the last submission stands before the commands that
+	// follow: games open a segment of work with one and close it with another, and take the
+	// difference for the time the GPU spent on it. The time the GPU waited for those commands is
+	// not part of it.
+	const bool before_work = timestamp && !with_interrupt && m_positioned_timestamps &&
+	                         !CurrentBuffer().HasCommands();
+	if (!before_work && SubmitForLabel(with_interrupt, timestamp)) {
 		const Common::GpuTiming::SyncScope sync_reason(Common::GpuTiming::SyncReason::Label);
 		scheduler.Flush();
 	}
@@ -1737,13 +1745,13 @@ void CommandProcessor::WriteLabelAtEndOfPipe(T* dst, T value, bool with_interrup
 	// A signal: the publication of its submission's asynchronous downloads runs before it on the
 	// completion thread, also when the label rides in the open command buffer and that
 	// publication is only queued at the submission.
-	const auto label_tick = scheduler.DeferPriorityOperationAfterRecorded(
+	auto deliver =
 	    [&renderer = m_renderer, &scheduler, dst, value, with_interrupt, issued_ns, label_id,
-	     event_id  = m_interrupt_event_id, interrupt_context_id, timestamp] {
+	     event_id  = m_interrupt_event_id, interrupt_context_id, timestamp](TimestampPlace place) {
 		    const auto tick   = scheduler.ActivePriorityTick();
 		    auto       stored = static_cast<uint64_t>(value);
 		    if (timestamp) {
-			    stored = EndOfPipeTimestamp(scheduler, tick, issued_ns, stored);
+			    stored = EndOfPipeTimestamp(scheduler, tick, issued_ns, stored, place);
 			    renderer.GetPendingLabels().SetValue(label_id, stored);
 		    }
 		    renderer.DeliverLabel(
@@ -1756,8 +1764,17 @@ void CommandProcessor::WriteLabelAtEndOfPipe(T* dst, T value, bool with_interrup
 			        }
 		        },
 		        label_id);
-	    },
-	    GuestWrites {reinterpret_cast<uint64_t>(dst), sizeof(T)}, PriorityKind::Signal);
+	    };
+	const GuestWrites writes {reinterpret_cast<uint64_t>(dst), sizeof(T)};
+	if (before_work) {
+		// No wait is elided on a timestamp (its value is not known), so the tick only bounds it.
+		labels.SetTick(label_id, scheduler.CurrentTick());
+		scheduler.DeferTimestamp(std::move(deliver), writes);
+		return;
+	}
+	const auto label_tick = scheduler.DeferPriorityOperationAfterRecorded(
+	    [deliver = std::move(deliver)] { deliver(TimestampPlace::AfterWork); }, writes,
+	    PriorityKind::Signal);
 	if (label_tick == 0) {
 		labels.Stored(label_id); // Shutdown: already stored.
 	} else {

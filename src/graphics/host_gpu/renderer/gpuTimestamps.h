@@ -42,6 +42,9 @@ public:
 	// When the GPU finished submission `tick` (steady clock), once that submission completed;
 	// nothing for untimed submissions or without calibrated timestamps.
 	[[nodiscard]] std::optional<int64_t> CompletedEndNs(uint64_t tick);
+	// When the GPU started on the submission: its begin timestamp, or the end of the one before it
+	// when that ran on (the begin timestamp waits for no earlier work).
+	[[nodiscard]] std::optional<int64_t> CompletedStartNs(uint64_t tick);
 	// The renderer's scheduler: its windows carry the per-reason submission and wait counts and
 	// are the ones the performance overlay shows. Other schedulers (presentation) only log.
 	void SetPrimary(bool primary) noexcept { m_primary = primary; }
@@ -56,6 +59,7 @@ private:
 		bool                   submitted = false;
 		Common::GpuTiming::SyncReason reason    = Common::GpuTiming::SyncReason::Other;
 		uint32_t                      commands  = 0;
+		std::optional<int64_t> host_begin_ns;
 		std::optional<int64_t> host_end_ns;
 	};
 

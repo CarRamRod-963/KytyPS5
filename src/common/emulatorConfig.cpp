@@ -309,6 +309,10 @@ bool GpuIdleSubmitEnabled() {
 	return g_config->gpu_idle_submit;
 }
 
+bool PositionedTimestampsEnabled() {
+	return g_config->positioned_timestamps;
+}
+
 bool NarrowReadbacksChosen() {
 	return g_config->narrow_readbacks.has_value();
 }
