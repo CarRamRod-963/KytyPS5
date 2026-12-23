@@ -609,6 +609,10 @@ struct TextureCacheTestAccess {
     std::scoped_lock lock{cache.m_lock};
     cache.MarkDisplaced(id);
   }
+  // GetImage counts as a use, which ends the displacement.
+  static bool IsDisplaced(const TextureCache &cache, ImageId id) {
+    return cache.m_slot_images[id].displaced;
+  }
 
   // The frame of the image's last lookup, without touching it in the LRU.
   static void SetLastAccess(TextureCache &cache, ImageId id, uint64_t tick) {
@@ -21110,17 +21114,17 @@ public:
               texel(shared_shallow_id, 0) == guest_texel,
           "a shallower texture took the deeper guest texture's image over");
       // Contents the GPU wrote are not guest memory's: one image holds them,
-      // and a request of another layout takes it over as before.
+      // and a texture request inside its extent reads a copy beside it.
       paint_slices(shared_deep_id, 1, 1);
       auto shared_written = sampled_volume(shallow_base, 30, 2, volume_format);
       const auto shared_written_id = bind_volume(shared_written);
-      Require(name, "GPU-written texture is still taken over",
-              shared_written_id != shared_deep_id &&
-                  !TextureCacheTestAccess::Contains(texture_cache,
-                                                    shared_deep_id) &&
-
-                  texel(shared_written_id, 1) == painted_texel,
-              "a request over a GPU-written texture left its contents behind");
+      Require(
+          name, "GPU-written texture is copied beside",
+          shared_written_id != shared_deep_id &&
+              TextureCacheTestAccess::Contains(texture_cache, shared_deep_id) &&
+              texture_cache.GetImage(shared_written_id).texture_copy &&
+              texel(shared_written_id, 1) == painted_texel,
+          "a request over a GPU-written texture left its contents behind");
       // A storage request writes the memory: it takes a guest texture's image
       // over instead of leaving it beside the written one.
       auto shared_storage = slot_volume(26, 2);
@@ -21132,12 +21136,14 @@ public:
               "a storage request left a guest texture of another layout "
               "beside its image");
 
-      // (k) A narrower storage request (or integer texture) with the layout of
-      // a GPU-written image binds that image: on the console both widths view
-      // one memory. Saros writes an R32Uint tile mask 11 and 9 texels wide each
-      // frame; taking the image over re-created it at every switch, and once
-      // held back the 11-wide writes went to the 9-wide image and columns 9-10
-      // were lost.
+      // (k) A narrower storage request with the layout of a GPU-written image
+      // binds that image: on the console both widths view one memory. Saros
+      // writes an R32Uint tile mask 11 and 9 texels wide each frame; taking the
+      // image over re-created it at every switch, and once held back the
+      // 11-wide writes went to the 9-wide image and columns 9-10 were lost. A
+      // narrower integer texture reads a copy of its own extent beside it, as
+      // a filtered one does: shaders also gather integer texels at normalized
+      // coordinates.
       constexpr uintptr_t mask_base = base + 123 * slice_size;
       const auto mask = [&](uint32_t width, BindingType type) {
         auto desc = storage_desc;
@@ -21177,6 +21183,7 @@ public:
       const auto extents_before_mask = ExtentReport::Totals();
       bool one_image = true;
       bool edge_kept = true;
+      bool texture_reads_copy = true;
       constexpr uint32_t mask_rounds = 40;
       for (uint32_t round = 0; round < mask_rounds; round++) {
         auto wide = mask(11, BindingType::Storage);
@@ -21186,8 +21193,16 @@ public:
         }
         const uint32_t value = 0x1000u + round;
         paint_mask(mask_id, value);
-        auto narrow = mask(9, round % 4 == 3 ? BindingType::Texture
-                                             : BindingType::Storage);
+        if (round % 4 == 3) {
+          auto sampled = mask(9, BindingType::Texture);
+          const auto sampled_id = bind_volume(sampled);
+          texture_reads_copy &=
+              sampled_id != mask_id &&
+              texture_cache.GetImage(sampled_id).backing.extent ==
+                  vk::Extent3D{9, 7, 1} &&
+              mask_texel(sampled_id, 8, 3) == value;
+        }
+        auto narrow = mask(9, BindingType::Storage);
         one_image &= bind_volume(narrow) == mask_id;
         if (!one_image) {
           break;
@@ -21198,7 +21213,7 @@ public:
       }
       const auto extents_after_mask = ExtentReport::Totals();
       Require(name, "narrower storage requests bind the GPU-written image",
-              one_image && edge_kept &&
+              one_image && edge_kept && texture_reads_copy &&
                   TextureCacheTestAccess::Contains(texture_cache, mask_id) &&
                   texture_cache.GetImage(mask_id).backing.extent ==
                       vk::Extent3D{11, 7, 1} &&
@@ -21270,6 +21285,134 @@ public:
                   extents_after_tiles.narrower_bound ==
                       extents_after_grow.narrower_bound + 24,
               "tiles inside the grown extent re-created the image");
+      // An integer texture the image does not contain grows it as well, and
+      // reads a copy of its own extent.
+      auto tile_texture = tile(4, 8);
+      tile_texture.type = BindingType::Texture;
+      tile_texture.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+      const auto tile_texture_id = bind_volume(tile_texture);
+      Require(name, "an integer texture outside the image reads its own extent",
+              !TextureCacheTestAccess::Contains(texture_cache, grown_id) &&
+                  texture_cache.GetImage(tile_texture_id).texture_copy &&
+                  texture_cache.GetImage(tile_texture_id).backing.extent ==
+                      vk::Extent3D{4, 8, 1} &&
+                  mask_texel(tile_texture_id, 3, 4) == 0x2222u &&
+                  ExtentReport::Totals().union_grown ==
+                      extents_after_tiles.union_grown + 1,
+              "a 4x8 integer texture over the grown tile did not grow it or "
+              "does not read a copy of its extent");
+
+      // (m) While the resolution steps, a storage volume of each new extent
+      // (another height as well) is written in the larger GPU-written image,
+      // and the same frame's filtered texture of that extent reads it. Saros
+      // accumulates such a fog volume from frame to frame; when the texture
+      // request got an image read from guest memory instead, the picture faded
+      // to black.
+      constexpr uintptr_t fog_base = base + 56 * slice_size;
+      const auto fog = [&](uint32_t width, uint32_t height, BindingType type) {
+        auto desc = storage_desc;
+        desc.type = type;
+        desc.view_info.usage = type == BindingType::Storage
+                                   ? vk::ImageUsageFlagBits::eStorage
+                                   : vk::ImageUsageFlagBits::eSampled;
+        desc.info.data = {fog_base, 4 * slice_size};
+        desc.info.extent = {width, height, 4};
+        desc.info.UpdateSize();
+        return desc;
+      };
+      const auto fog_texel = [&](ImageId id, int32_t x, int32_t y, int32_t z) {
+        const auto value = ReadCachedTexel(name, context, id, {x, y, z});
+        return value.empty() ? 0u : value[0];
+      };
+      const auto paint_fog = [&](ImageId id, float value) {
+        vk::ClearValue clear{};
+        clear.color.float32 = std::array{value, 1.0f - value, 0.0f, 1.0f};
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 4}, clear);
+      };
+      auto fog_large = fog(32, 32, BindingType::Storage);
+      const auto fog_id = bind_volume(fog_large);
+      paint_fog(fog_id, 0.0f);
+      bool fog_one_image = true;
+      bool fog_read = true;
+      for (uint32_t step = 1; step <= 6; step++) {
+        const uint32_t width = 32 - step % 4;
+        const uint32_t height = 32 - step % 3;
+        auto written_fog = fog(width, height, BindingType::Storage);
+        fog_one_image &= bind_volume(written_fog) == fog_id;
+        paint_fog(fog_id, static_cast<float>(step % 2));
+        auto read_fog = fog(width, height, BindingType::Texture);
+        const auto read_id = bind_volume(read_fog);
+        const auto &read_image = texture_cache.GetImage(read_id);
+        const auto expected = fog_texel(fog_id, 0, 0, 3);
+        const auto x = static_cast<int32_t>(width) - 1;
+        const auto y = static_cast<int32_t>(height) - 1;
+        fog_read &=
+            read_id != fog_id && expected != guest_texel &&
+            read_image.backing.extent == vk::Extent3D{width, height, 4} &&
+            fog_texel(read_id, 0, 0, 0) == expected &&
+            fog_texel(read_id, x, y, 3) == expected;
+      }
+      Require(name,
+              "a volume texture reads what a storage volume of its extent "
+              "wrote",
+              fog_one_image && fog_read &&
+                  TextureCacheTestAccess::Contains(texture_cache, fog_id) &&
+                  texture_cache.GetImage(fog_id).IsGpuModified(),
+              "a volume texture of the written extent read guest memory or the "
+              "larger image");
+      // The same for a view of another format, and for an image an overlapping
+      // one displaced meanwhile: reading it is a use of it.
+      auto fog_uint = fog(27, 26, BindingType::Texture);
+      fog_uint.info.pixel_format = vk::Format::eR32Uint;
+      fog_uint.view_info.format = vk::Format::eR32Uint;
+      const auto fog_uint_id = bind_volume(fog_uint);
+      TextureCacheTestAccess::MarkDisplaced(texture_cache, fog_id);
+      auto fog_displaced = fog(25, 24, BindingType::Texture);
+      const auto fog_displaced_id = bind_volume(fog_displaced);
+      const bool fog_in_use =
+          !TextureCacheTestAccess::IsDisplaced(texture_cache, fog_id);
+      const auto fog_expected = fog_texel(fog_id, 0, 0, 0);
+      Require(name, "other formats and displaced images are read as well",
+              fog_uint_id != fog_id && fog_displaced_id != fog_id &&
+                  fog_texel(fog_uint_id, 26, 25, 3) == fog_expected &&
+                  fog_texel(fog_displaced_id, 24, 23, 3) == fog_expected &&
+                  fog_expected != guest_texel && fog_in_use,
+              "a texture of the written extent in another format or over a "
+              "displaced image read guest memory");
+      // The image grows (it is newer than its copies then) and is written: a
+      // texture of a new extent reads it instead of taking over an older,
+      // narrower copy.
+      const auto step_plane = [&](uint32_t width, BindingType type) {
+        auto desc = plane(width);
+        desc.type = type;
+        desc.view_info.usage = type == BindingType::Storage
+                                   ? vk::ImageUsageFlagBits::eStorage
+                                   : vk::ImageUsageFlagBits::eSampled;
+        desc.info.data.address = base + 61 * slice_size;
+        return desc;
+      };
+      auto step_first = step_plane(32, BindingType::Storage);
+      const auto step_first_id = bind_volume(step_first);
+      paint_slices(step_first_id, 0, 1);
+      auto step_copy = step_plane(28, BindingType::Texture);
+      const auto step_copy_id = bind_volume(step_copy);
+      auto step_larger = step_plane(34, BindingType::Storage);
+      const auto step_larger_id = bind_volume(step_larger);
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), step_larger_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, repainted);
+      auto step_between = step_plane(30, BindingType::Texture);
+      const auto step_between_id = bind_volume(step_between);
+      Require(name, "a new extent reads the image, not an older copy",
+              step_larger_id != step_first_id &&
+                  step_copy_id != step_larger_id &&
+                  step_between_id != step_larger_id &&
+                  texture_cache.GetImage(step_between_id).texture_copy &&
+                  plane_texel(step_between_id, 0, 0) == repainted_texel &&
+                  plane_texel(step_between_id, 29, 31) == repainted_texel,
+              "a texture of a new extent took an older copy over");
 
       RenderExecutorTestAccess::ResetBindings(executor);
       resources.UnmapMemory(base, allocation_size);
@@ -30816,9 +30959,10 @@ public:
       }
       {
         // Two bindings of one draw whose T#s describe one GPU-written volume
-        // in two widths of one padded pitch: each resolution takes the volume
-        // over from the other, the rebind gives up; the binding left without
-        // an image is counted every time and its case is logged once.
+        // in two depths: each resolution takes the volume over from the other,
+        // the rebind gives up; the binding left without an image is counted
+        // every time and its case is logged once. (In two widths of one padded
+        // pitch both bind: the narrower one reads a copy.)
         constexpr uint64_t address = base + 0x800000;
         auto sampled_volume_resource = sampled_overwide_resource;
         sampled_volume_resource.numeric_class =
@@ -30830,21 +30974,20 @@ public:
                        0xc1600000u,
                        0x0007c07fu,
                        0xa0500facu,
-                       3,
+                       47,
                        0x00700000u,
                        0,
                        0};
         wide.dword_count = 8;
-        // Volumes keep no padded pitch: 510 texels pad to 512 in tiles.
-        auto narrow = wide;
-        narrow.dwords[1] = 0x41600000u;
+        auto shallow = wide;
+        shallow.dwords[4] = 31;
         ShaderRecompiler::IR::CompiledShaderInfo program{};
         program.stage = ShaderType::Pixel;
         program.shader_hash = 0x1234;
         program.info.images.push_back(sampled_volume_resource);
         program.info.images.push_back(sampled_volume_resource);
         ShaderRecompiler::IR::ResourceSnapshot snapshot{};
-        snapshot.images = {wide, narrow};
+        snapshot.images = {wide, shallow};
         ShaderStageRuntime runtime{&program, &snapshot};
         PreparedBindings prepared{};
         prepared.runtime = &runtime;
@@ -30858,25 +31001,25 @@ public:
             texture_cache, scheduler.Current(), wide_id,
             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, written);
         prepared.images.push_back(RenderExecutorTestAccess::ResolveTexture(
-            executor, sampled_volume_resource, narrow));
-        const auto narrow_info = prepared.images[1].desc.info;
+            executor, sampled_volume_resource, shallow));
+        const auto shallow_info = prepared.images[1].desc.info;
         Require(name, "alternating volume bindings share a layout",
                 wide_info.extent.width == 512 &&
-                    narrow_info.extent.width == 510 &&
-                    wide_info.extent.depth == 4 &&
-                    wide_info.pitch == narrow_info.pitch &&
-                    wide_info.data.size == narrow_info.data.size,
-                "a narrower volume T# inside the padded pitch changed the "
-                "layout");
+                    shallow_info.extent.width == 512 &&
+                    wide_info.extent.depth == 48 &&
+                    shallow_info.extent.depth == 32 &&
+                    wide_info.pitch == shallow_info.pitch &&
+                    2 * wide_info.data.size == 3 * shallow_info.data.size,
+                "a shallower volume T# changed the slice layout");
         Require(name,
-                "narrower volume binding takes the GPU-written volume "
+                "shallower volume binding takes the GPU-written volume "
                 "over",
                 prepared.images[0].image_id != prepared.images[1].image_id &&
                     !TextureCacheTestAccess::Contains(
                         texture_cache, prepared.images[0].image_id) &&
                     texture_cache.GetImage(prepared.images[1].image_id)
                         .IsGpuModified(),
-                "the narrower T# did not take the wider T#'s GPU-written "
+                "the shallower T# did not take the deeper T#'s GPU-written "
                 "volume over");
         PreparedBindings *const stages[] = {&prepared};
         const auto unbound_before =
@@ -30891,7 +31034,7 @@ public:
                     texture_cache.GetImage(prepared.images[1].image_id)
                         .registered &&
                     texture_cache.GetImage(prepared.images[1].image_id)
-                            .info.extent.width == 510 &&
+                            .info.extent.depth == 32 &&
                     RenderExecutorTestAccess::UnboundBindings(executor) ==
                         unbound_before + 1 &&
                     RenderExecutorTestAccess::UnboundBindingCases(executor) ==
@@ -30911,7 +31054,7 @@ public:
                     first_case.resolved.width == 512 &&
                     first_case.displacing.present &&
                     first_case.displacing.address == address &&
-                    first_case.displacing.width == 510,
+                    first_case.displacing.depth == 32,
                 "the case of an unbound binding does not name its request, "
                 "the image it resolved to and the image over its memory");
         // The same pair again: counted again, logged no second time.
@@ -30925,19 +31068,19 @@ public:
                     RenderExecutorTestAccess::UnboundBindingCases(executor) ==
                         cases_before + 1,
                 "a repeated case was not counted or was logged again");
-        // Another width against the same wide T# is another case.
-        auto narrower = wide;
-        narrower.dwords[2] = 0x0007c07eu;
-        snapshot.images[1] = narrower;
+        // Another depth against the same T# is another case.
+        auto shallower = wide;
+        shallower.dwords[4] = 15;
+        snapshot.images[1] = shallower;
         prepared.images[0] = RenderExecutorTestAccess::ResolveTexture(
             executor, sampled_volume_resource, wide);
         prepared.images[1] = RenderExecutorTestAccess::ResolveTexture(
-            executor, sampled_volume_resource, narrower);
+            executor, sampled_volume_resource, shallower);
         RenderExecutorTestAccess::RebindReplacedImages(executor, stages);
         Require(name, "another unbound binding is another case",
                 !prepared.images[0].image_id && prepared.images[1].image_id &&
                     texture_cache.GetImage(prepared.images[1].image_id)
-                            .info.extent.width == 508 &&
+                            .info.extent.depth == 16 &&
                     RenderExecutorTestAccess::UnboundBindings(executor) ==
                         unbound_before + 3 &&
                     RenderExecutorTestAccess::UnboundBindingCases(executor) ==

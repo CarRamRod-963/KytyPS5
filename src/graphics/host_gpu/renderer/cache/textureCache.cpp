@@ -984,27 +984,34 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	// 11 and 9 texels wide each frame: the water went missing in rectangles; its dynamic resolution
 	// also binds 8x5 and 5x7 tiles, and 334x223, 324x223, 334x200 and 267x200 intermediates of one
 	// layout).
-	// - A storage request, or a texture request of an integer format (nothing is filtered across
-	//   its edge), inside the image's extent binds the image, whatever buffer writes overlapped it
-	//   since: an exact request binds it then too. One the image does not contain grows the image
-	//   to the extent that contains both, so each later one is inside it.
-	// - A filtered texture request inside the image's extent reads a copy of its texels kept beside
-	//   it (CopyTextureBeside): a view of the larger image would filter texels past its edge into
-	//   the picture (the bloom chain below). The image stays for the other bindings, and the copy
-	//   takes the texels again after each newer native write (RefreshTextureCopy).
-	const bool views_texels =
-	    binding == BindingType::Storage ||
-	    (binding == BindingType::Texture && IsIntegerFormat(requested.pixel_format));
-	const bool filtered_view = binding == BindingType::Texture && !views_texels &&
-	                           !requested.IsVolume() && cached.info.samples == 1 &&
-	                           !cached.depth_id && !cached.info.IsDepth() && !cached.displaced;
+	// - A storage request inside the image's extent binds the image, whatever buffer writes
+	//   overlapped it since: an exact request binds it then too. One the image does not contain
+	//   grows the image to the extent that contains both, so each later one is inside it.
+	// - A texture request inside the image's extent reads a copy of its texels kept beside it
+	//   (CopyTextureBeside), whatever its shape or view format: the texels a storage request of
+	//   that extent wrote are only in the larger image. Without the copy the request would fall
+	//   through to an image read from guest memory, which never got them (Saros accumulates its
+	//   fog shadow volume from frame to frame; while the dynamic resolution stepped, every new
+	//   extent read old bytes and the picture faded to black). A view of the larger image is no
+	//   substitute: normalized coordinates, size queries and filtering at the edge would see the
+	//   larger extent (the bloom chain below). The image stays for the other bindings, and the
+	//   copy takes the texels again after each newer native write (RefreshTextureCopy).
+	// - A texture request of an integer format the image does not contain grows the image as a
+	//   storage request does, and reads a copy if the image is larger than the request then.
+	const bool texture_view = binding == BindingType::Texture && cached.info.samples == 1 &&
+	                          !cached.depth_id && !cached.info.IsDepth();
+	const bool same_texels =
+	    requested.pixel_format == cached.info.pixel_format ||
+	    (!exact_format && requested.IsBlock() == cached.info.IsBlock() &&
+	     requested.GetColorTransform() == cached.info.GetColorTransform() &&
+	     ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format));
 	// GPU contents a partial buffer write published into the buffer cache (the image is refreshed
 	// from there at its next use) count as well: replacing the image through guest memory there
 	// re-created it every frame.
 	const bool gpu_contents = cached.IsGpuModified() || cached.IsBufferModified();
-	if (!merged_id && (views_texels || filtered_view) && gpu_contents &&
-	    requested.data.address == cached.info.data.address && requested_block == cached_block &&
-	    requested.type == cached.info.type && requested.pixel_format == cached.info.pixel_format &&
+	if (!merged_id && (binding == BindingType::Storage || texture_view) && gpu_contents &&
+	    same_texels && requested.data.address == cached.info.data.address &&
+	    requested_block == cached_block && requested.type == cached.info.type &&
 	    requested.resources == cached.info.resources &&
 	    requested.data.size == cached.info.data.size && requested.pitch == cached.info.pitch &&
 	    requested.tile_mode == cached.info.tile_mode && requested.extent != cached.info.extent &&
@@ -1014,17 +1021,24 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		const bool inside = requested.extent.width <= cached.info.extent.width &&
 		                    requested.extent.height <= cached.info.extent.height &&
 		                    requested.extent.depth <= cached.info.extent.depth;
-		if (filtered_view) {
-			if (inside) {
-				ExtentReport::Add(ExtentReport::Count::TextureCopied);
-				return {CopyTextureBeside(requested, cached_id)};
+		auto larger_id = inside ? cached_id : ImageId {};
+		if (!inside &&
+		    (binding == BindingType::Storage || IsIntegerFormat(requested.pixel_format))) {
+			if (const auto grown = UnionExtent(cached.info, requested)) {
+				ExtentReport::Add(ExtentReport::Count::UnionGrown);
+				larger_id = ExpandImage(*grown, cached_id);
 			}
-		} else if (inside) {
-			ExtentReport::Add(ExtentReport::Count::NarrowerBound);
-			return {cached_id, -1, -1, OverlapResult::Served::Reuse};
-		} else if (const auto grown = UnionExtent(cached.info, requested)) {
-			ExtentReport::Add(ExtentReport::Count::UnionGrown);
-			return {ExpandImage(*grown, cached_id)};
+		}
+		if (larger_id) {
+			if (texture_view && m_slot_images[larger_id].info.extent != requested.extent) {
+				ExtentReport::Add(ExtentReport::Count::TextureCopied);
+				return {CopyTextureBeside(requested, larger_id)};
+			}
+			if (inside) {
+				ExtentReport::Add(ExtentReport::Count::NarrowerBound);
+				return {larger_id, -1, -1, OverlapResult::Served::Reuse};
+			}
+			return {larger_id};
 		}
 	}
 	if (requested.data.address == cached.info.data.address &&
@@ -1543,10 +1557,10 @@ ImageId TextureCache::TextureCopySource(ImageId copy_id) {
 	// The walk only reads images, as ForEachImageInRegion requires.
 	ForEachImageInRegion(
 	    copy.info.data.address, copy.info.data.size, [&](ImageId id, const Image& image) {
-		    if (id == copy_id || !image.registered || image.texture_copy || image.displaced ||
-		        image.depth_id || image.info.data != copy.info.data ||
-		        image.info.type != copy.info.type ||
-		        image.info.pixel_format != copy.info.pixel_format ||
+		    if (id == copy_id || !image.registered || image.texture_copy || image.depth_id ||
+		        image.info.IsDepth() || image.info.data != copy.info.data ||
+		        image.info.type != copy.info.type || image.info.IsBlock() != copy.info.IsBlock() ||
+		        !ImageViewOps::FormatsCompatible(image.info.pixel_format, copy.info.pixel_format) ||
 		        image.info.resources != copy.info.resources ||
 		        image.info.tile_mode != copy.info.tile_mode ||
 		        image.info.pitch != copy.info.pitch ||
@@ -1572,8 +1586,11 @@ void TextureCache::RefreshTextureCopy(ImageId copy_id) {
 		m_slot_images[copy_id].MarkCpuDirty();
 		return;
 	}
-	auto& copy = m_slot_images[copy_id];
-	const auto& current = m_slot_images[source_id];
+	auto& copy    = m_slot_images[copy_id];
+	auto& current = m_slot_images[source_id];
+	// A binding of the copy is a use of the image it copies, as a binding of the image is: only
+	// that image holds the texels, so it must not age out or stay displaced while it is read.
+	TouchImage(current);
 	if (copy.copied_write_sequence == current.native_write_sequence && !copy.IsCpuDirty() &&
 	    !copy.IsBufferModified() && !current.IsCpuDirty() && !current.IsBufferModified()) {
 		return;
@@ -2367,6 +2384,13 @@ ImageId TextureCache::LookupImage(ImageDesc& desc, bool exact_format, bool* sole
 			// Later candidates resolve against a view's container and keep its layout, so
 			// only a new view replaces the view's mip and layer.
 			for (const auto candidate: candidates) {
+				// A texture copy of another extent holds nothing its source does not: the request
+				// resolves against the source.
+				if (const auto& image = m_slot_images[candidate];
+				    image.registered && image.texture_copy && image.info.data == desc.info.data &&
+				    TextureCopySource(candidate)) {
+					continue;
+				}
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
 				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
 				if (overlap.image) {
