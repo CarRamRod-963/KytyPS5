@@ -40679,6 +40679,8 @@ TestCase Wave32LaneGroupCase(const ShaderProfile *profile) {
   return test;
 }
 
+TestCase PartialWaveFloatMinimum(u32 wave_size);
+
 void CheckWave32LaneGroups(VulkanHarness *vulkan) {
   static const ShaderProfile groups{
       .maintenance8 = true,
@@ -40737,6 +40739,12 @@ void CheckWave32LaneGroups(VulkanHarness *vulkan) {
               groups.wave32_lane_groups_compute ? "on" : "off");
   g_free_compute_subgroup_size = true;
   RunCase(vulkan, Wave32LaneGroupCase(&groups));
+  // A partly filled wave rounded up to 32 lanes: only half of a 64-lane
+  // subgroup exists, and its lanes 15 and 31 are read.
+  auto partial = PartialWaveFloatMinimum(32);
+  partial.name = "Wave32LaneGroupsPartialWave";
+  partial.profile = &groups;
+  RunCase(vulkan, partial);
   g_free_compute_subgroup_size = false;
 }
 
