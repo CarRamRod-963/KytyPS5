@@ -3472,6 +3472,17 @@ public:
                       .MapDownload(oversized_download, sizeof(uint32_t), MemoryReclaim::Rule::AnyOrNull)
                       .mapped == nullptr,
               "a download larger than the free memory got a buffer");
+      vk::ImageCreateInfo oversized{};
+      oversized.imageType = vk::ImageType::e2D;
+      oversized.format = vk::Format::eR8G8B8A8Unorm;
+      oversized.extent = {16384, 8192, 1};
+      oversized.mipLevels = 1;
+      oversized.arrayLayers = 1;
+      oversized.usage = vk::ImageUsageFlagBits::eSampled;
+      VulkanImage refused;
+      Require(name, "image without memory",
+              !graphics.CreateImage(oversized, refused) && refused.image == nullptr,
+              "an image larger than the free memory was created");
       cache.InvalidateMemory(base + small_offset + small_bytes, sizeof(stale));
       Require(name, "maybe-dirty small image", cache.GetImage(small_image).IsMaybeCpuDirty(),
               "a CPU write next to the small image did not leave it maybe-dirty");

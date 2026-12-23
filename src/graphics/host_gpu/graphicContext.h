@@ -209,6 +209,9 @@ struct GraphicContext {
 	// For an allocation that may not take device memory past the budget (0: no such limit): lets
 	// it use room in the blocks VMA already holds, and new memory only while that fits.
 	[[nodiscard]] VmaAllocationCreateFlags BudgetFlags(uint64_t size) const;
+	// Logs what the driver answers for each memory type an image could live in. For an image no
+	// memory was found for: VMA reports the same error whatever the driver returned.
+	void LogImageAllocationFailure(const vk::ImageCreateInfo& image_info) const;
 	// Once per frame: refreshes VMA's copy of the budget (otherwise read again only every 30
 	// allocations, so driver allocations went unseen while the caches were stable) and logs
 	// growth of the driver's own device memory or of its memory in the host heap.

@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <fmt/format.h>
 #include <span>
 #include <string>
 #include <thread>
@@ -485,6 +486,59 @@ VmaAllocationCreateFlags GraphicContext::BudgetFlags(uint64_t size) const {
 	           : VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
 }
 
+void GraphicContext::LogImageAllocationFailure(const vk::ImageCreateInfo& image_info) const {
+	vk::Image  probe;
+	const auto created = device.createImage(&image_info, nullptr, &probe);
+	auto       line    = fmt::format(
+	    "Image without memory: {}x{}x{} {}, {} levels, {} layers, usage 0x{:x}, flags 0x{:x}: "
+	    "vkCreateImage {}",
+	    image_info.extent.width, image_info.extent.height, image_info.extent.depth,
+	    vk::to_string(image_info.format), image_info.mipLevels, image_info.arrayLayers,
+	    static_cast<vk::ImageUsageFlags::MaskType>(image_info.usage),
+	    static_cast<vk::ImageCreateFlags::MaskType>(image_info.flags), vk::to_string(created));
+	if (created != vk::Result::eSuccess) {
+		LOGF("%s\n", line.c_str());
+		return;
+	}
+	vk::ImageMemoryRequirementsInfo2 query {};
+	query.image = probe;
+	vk::MemoryDedicatedRequirements dedicated {};
+	vk::MemoryRequirements2         requirements {};
+	requirements.pNext = &dedicated;
+	device.getImageMemoryRequirements2(&query, &requirements);
+	const auto& memory = requirements.memoryRequirements;
+	line += fmt::format(", {} KiB, memory type bits 0x{:x}, dedicated memory {}; vkAllocateMemory:",
+	                    memory.size >> 10u, memory.memoryTypeBits,
+	                    dedicated.requiresDedicatedAllocation  ? "required"
+	                    : dedicated.prefersDedicatedAllocation ? "preferred"
+	                                                           : "not needed");
+	for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; type++) {
+		if ((memory.memoryTypeBits & (1u << type)) == 0) {
+			continue;
+		}
+		vk::MemoryDedicatedAllocateInfo dedicated_info {};
+		dedicated_info.image = probe;
+		vk::MemoryAllocateInfo allocate {};
+		allocate.pNext           = &dedicated_info;
+		allocate.allocationSize  = memory.size;
+		allocate.memoryTypeIndex = type;
+		vk::DeviceMemory block;
+		const auto       result = device.allocateMemory(&allocate, nullptr, &block);
+		if (result == vk::Result::eSuccess) {
+			device.freeMemory(block);
+		}
+		line += fmt::format(
+		    " type {} (heap {}, {}) {}{}", type,
+		    physical_device_memory_properties.memoryTypes[type].heapIndex,
+		    vk::to_string(physical_device_memory_properties.memoryTypes[type].propertyFlags),
+		    vk::to_string(result), type + 1 < 32 && (memory.memoryTypeBits >> (type + 1)) != 0
+		                               ? ","
+		                               : "");
+	}
+	device.destroyImage(probe);
+	LOGF("%s\n", line.c_str());
+}
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
                                  MemoryPriority::Class memory_class, MemoryReclaim::Rule rule) {
 	KYTY_PROFILER_FUNCTION();
@@ -574,6 +628,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		}
 		if (!created) {
 			LogMemoryBudget();
+			LogImageAllocationFailure(image_info);
 			return false;
 		}
 	}
