@@ -14,6 +14,7 @@ using Libs::Graphics::MemoryBudget::CacheLimit;
 using Libs::Graphics::MemoryBudget::CollectionMarks;
 using Libs::Graphics::MemoryBudget::DriverHeadroom;
 using Libs::Graphics::MemoryBudget::DriverUsage;
+using Libs::Graphics::MemoryBudget::KnownUsage;
 using Libs::Graphics::MemoryBudget::GiB;
 using Libs::Graphics::MemoryBudget::HeapState;
 using Libs::Graphics::MemoryBudget::LiveMarks;
@@ -31,6 +32,8 @@ void Check(bool value, const char *text) {
 }
 
 void TestLimit() {
+  Check(KnownUsage(12 * GiB, 9 * GiB) == 12 * GiB && KnownUsage(6 * GiB, 8 * GiB) == 8 * GiB,
+        "usage capped at the budget hides what the caches allocated");
   Check(DriverUsage(
             {.budget = 10 * GiB, .usage = 3 * GiB, .blocks = 2 * GiB}) == GiB,
         "driver usage is not usage minus VMA blocks");

@@ -11,6 +11,12 @@ namespace Libs::Graphics::MemoryBudget {
 inline constexpr uint64_t MiB = 1024ull * 1024;
 inline constexpr uint64_t GiB = 1024ull * MiB;
 
+// Some drivers never report more usage than the budget (seen on an 8 GiB Radeon: 6.6 GiB of 6.6
+// with 8.5 GiB allocated). What VMA holds is a floor, or the shortage would read as zero.
+[[nodiscard]] constexpr uint64_t KnownUsage(uint64_t reported, uint64_t blocks) {
+	return reported > blocks ? reported : blocks;
+}
+
 // A heap (or the sum of the heaps of one kind) as VK_EXT_memory_budget reports it.
 struct HeapState {
 	uint64_t budget = 0; // What the process may use before the OS moves allocations out.

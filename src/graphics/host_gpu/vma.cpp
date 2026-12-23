@@ -329,7 +329,8 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
 		    static_cast<bool>(physical_device_memory_properties.memoryHeaps[heap].flags &
 		                      vk::MemoryHeapFlagBits::eDeviceLocal);
 		if (!discrete || device_local) {
-			usage += budgets[heap].usage;
+			usage += MemoryBudget::KnownUsage(budgets[heap].usage,
+			                                  budgets[heap].statistics.blockBytes);
 		}
 	}
 	return usage;
@@ -368,7 +369,8 @@ GraphicContext::MemoryHeaps GraphicContext::SampleMemoryHeaps() const {
 		                      vk::MemoryHeapFlagBits::eDeviceLocal);
 		auto& state = device_local ? heaps.device : heaps.host;
 		state.budget += budgets[heap].budget;
-		state.usage += budgets[heap].usage;
+		state.usage += MemoryBudget::KnownUsage(budgets[heap].usage,
+		                                        budgets[heap].statistics.blockBytes);
 		state.blocks += budgets[heap].statistics.blockBytes;
 		state.allocations += budgets[heap].statistics.allocationBytes;
 	}
