@@ -3883,9 +3883,7 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested, MemoryReclaim::Reques
 	if (!m_lock.HeldByCurrentThread()) {
 		lock.lock();
 	}
-	const auto heaps  = m_graphics.SampleMemoryHeaps();
-	const auto target = MemoryReclaim::RoundTarget(m_graphics.memory_reclaim, requested.size,
-	                                               heaps.device.usage, heaps.device.budget);
+	const auto           heaps = m_graphics.SampleMemoryHeaps();
 	std::vector<ImageId> candidates;
 	m_lru_cache.ForEachItemBelow(m_gc_tick - 1, [&](ImageId id) { candidates.push_back(id); });
 	std::vector<std::pair<ImageId, uint64_t>> released;
@@ -3895,7 +3893,7 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested, MemoryReclaim::Reques
 	                    .usage      = heaps.device.usage,
 	                    .budget     = heaps.device.budget};
 	for (const auto id: candidates) {
-		if (event.bytes >= target) {
+		if (event.bytes >= requested.size) {
 			break;
 		}
 		auto* image = m_slot_images.try_get(id);

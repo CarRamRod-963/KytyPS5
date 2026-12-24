@@ -328,30 +328,15 @@ void TestMonitor() {
 
 void TestReclaim() {
   using namespace Libs::Graphics;
-  using MemoryReclaim::Mode;
-  using MemoryReclaim::RoundTarget;
-  Check(RoundTarget(Mode::Budget, 3 * MiB, 9 * GiB, 10 * GiB) == 3 * MiB,
-        "a round within the budget frees more than the request");
-  Check(RoundTarget(Mode::Budget, 3 * MiB, 10 * GiB + 40 * MiB, 10 * GiB) == 43 * MiB,
-        "a round over the budget does not free the shortage");
-  Check(RoundTarget(Mode::Budget, 3 * MiB, 14 * GiB, 10 * GiB) ==
-            3 * MiB + MemoryReclaim::RoundLimit,
-        "a round is not bounded");
-  Check(RoundTarget(Mode::Failure, 3 * MiB, 14 * GiB, 10 * GiB) == 3 * MiB,
-        "a round after a refused allocation frees more than the request");
-  Check(RoundTarget(Mode::Budget, 3 * MiB, 14 * GiB, 0) == 3 * MiB,
-        "a round without a known budget frees more than the request");
   using MemoryReclaim::Covers;
+  using MemoryReclaim::Mode;
   using MemoryReclaim::Request;
-  Check(!Covers(Mode::Off, Request::Buffer) && Covers(Mode::Buffers, Request::Buffer) &&
-            !Covers(Mode::Buffers, Request::Image) && Covers(Mode::Failure, Request::Image) &&
-            Covers(Mode::Budget, Request::Buffer),
+  Check(!Covers(Mode::Off, Request::Buffer) &&
+            Covers(Mode::Buffers, Request::Buffer) &&
+            !Covers(Mode::Buffers, Request::Image) &&
+            Covers(Mode::Failure, Request::Image) &&
+            Covers(Mode::Failure, Request::Buffer),
         "a mode frees images for the wrong allocations");
-  using MemoryReclaim::FitsBudget;
-  Check(FitsBudget(2 * GiB, 8 * GiB, 10 * GiB) && !FitsBudget(2 * GiB + 1, 8 * GiB, 10 * GiB),
-        "the budget is not the limit for new memory");
-  Check(!FitsBudget(1, 11 * GiB, 10 * GiB), "new memory fits a budget already passed");
-  Check(FitsBudget(2 * GiB, 8 * GiB, 0), "an unknown budget refuses new memory");
   MemoryReclaim::Gate gate;
   Check(gate.Open(0) && gate.Open(7), "a new gate is closed");
   gate.Close(7);

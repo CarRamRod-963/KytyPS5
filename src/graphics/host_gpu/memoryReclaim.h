@@ -1,8 +1,5 @@
 #pragma once
 
-#include "graphics/host_gpu/memoryBudget.h"
-
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 
@@ -22,9 +19,6 @@ enum class Mode : uint8_t {
 	Buffers,
 	// Before an image or a game buffer is placed in host memory.
 	Failure,
-	// As Failure, and also before an allocation takes usage past the budget, where the OS would
-	// page memory over the bus instead of failing it.
-	Budget,
 };
 
 // What an allocation does when device memory has no room for it.
@@ -39,28 +33,9 @@ enum class Rule : uint8_t {
 
 enum class Request : uint8_t { Image, Buffer };
 
-// Most bytes freed by one round beyond the request itself.
-inline constexpr uint64_t RoundLimit = 512 * MemoryBudget::MiB;
-
-// Whether new device memory of this size keeps usage within the budget (0: no budget known).
-[[nodiscard]] constexpr bool FitsBudget(uint64_t size, uint64_t usage, uint64_t budget) {
-	return budget == 0 || (usage <= budget && size <= budget - usage);
-}
-
 // Whether idle images are freed for this kind of allocation.
 [[nodiscard]] constexpr bool Covers(Mode mode, Request request) {
 	return mode == Mode::Buffers ? request == Request::Buffer : mode != Mode::Off;
-}
-
-// How much one round frees. Each round waits for the GPU once, so when usage is already over the
-// budget it frees the shortage as well as the request: with only the request's size, a small
-// request would take a wait per few KiB until usage is back within the budget.
-[[nodiscard]] constexpr uint64_t RoundTarget(Mode mode, uint64_t request, uint64_t usage,
-                                             uint64_t budget) {
-	if (mode != Mode::Budget || budget == 0 || usage <= budget) {
-		return request;
-	}
-	return request + std::min(usage - budget, RoundLimit);
 }
 
 // A round that freed nothing ends reclaiming for the frame: what is left is in use, and every

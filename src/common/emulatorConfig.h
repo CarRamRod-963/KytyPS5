@@ -45,11 +45,9 @@ enum class InPlaceReadbacks { Auto, On, Off };
 // --mesh-layer-windows: draw layered mesh draws in windows of 8 layers. Auto does so where a
 // startup probe finds that the driver keeps only the low 3 bits of a mesh shader's Layer.
 enum class MeshLayerWindows { Auto, On, Off };
-// --memory-reclaim: free images the frame has not used when device memory has no room for an
-// allocation: Failure before it would go to host memory, Budget also before an image would go
-// over the device memory budget.
-// Buffers is Failure for game buffers only.
-enum class MemoryReclaim { Off, Buffers, Failure, Budget };
+// --memory-reclaim: free images the frame has not used when device memory has no room for a game
+// buffer (Buffers) or for any image or game buffer (Failure), before it would go to host memory.
+enum class MemoryReclaim { Off, Buffers, Failure };
 
 using Keymap = std::vector<std::string>;
 using ControllerColor = std::array<uint8_t, 3>;

@@ -474,18 +474,6 @@ MemoryBudget::LiveMarks GraphicContext::UpdateCacheMarks() {
 	return cache_marks;
 }
 
-VmaAllocationCreateFlags GraphicContext::BudgetFlags(uint64_t size) const {
-	if (size == 0) {
-		return 0;
-	}
-	// Not VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT: VMA honours it only for allocations that ask
-	// for dedicated memory. The others fall back to a dedicated one, whatever the budget says.
-	const auto device = SampleMemoryHeaps().device;
-	return MemoryReclaim::FitsBudget(size, device.usage, device.budget)
-	           ? 0
-	           : VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
-}
-
 void GraphicContext::LogImageAllocationFailure(const vk::ImageCreateInfo& image_info) const {
 	vk::Image  probe;
 	const auto created = device.createImage(&image_info, nullptr, &probe);
@@ -561,19 +549,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	}
 	if (image.image == nullptr) {
 		const auto native_info = static_cast<const vk::ImageCreateInfo::NativeType*>(image_info);
-		// Refused past the budget instead of paged by the OS: the caller frees idle images first.
-		VkDeviceSize budgeted_size = 0;
-		if (rule == MemoryReclaim::Rule::DeviceOrNull &&
-		    memory_reclaim == MemoryReclaim::Mode::Budget) {
-			vk::DeviceImageMemoryRequirements query {};
-			query.pCreateInfo = &image_info;
-			vk::MemoryRequirements2 requirements {};
-			device.getImageMemoryRequirements(&query, &requirements);
-			budgeted_size = requirements.memoryRequirements.size;
-		}
-		const auto create = [&](VkMemoryPropertyFlags required, bool pooled) {
+		const auto create      = [&](VkMemoryPropertyFlags required, bool pooled) {
 			VmaAllocationCreateInfo alloc_info {};
-			alloc_info.flags          = BudgetFlags(budgeted_size);
 			alloc_info.requiredFlags  = required;
 			alloc_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 			uint32_t memory_type      = UINT32_MAX;

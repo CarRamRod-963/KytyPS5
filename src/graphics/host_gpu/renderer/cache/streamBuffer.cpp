@@ -99,10 +99,6 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
 	                                     ? VkMemoryPropertyFlags {}
 	                                     : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-	if (rule == MemoryReclaim::Rule::DeviceOrNull &&
-	    graphics.memory_reclaim == MemoryReclaim::Mode::Budget) {
-		allocation_info.flags |= graphics.BudgetFlags(size);
-	}
 	const bool want_mapping        = host_readable && usage == MemoryUsage::DeviceLocal;
 	if (want_mapping) {
 		allocation_info.flags |=

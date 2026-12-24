@@ -3278,11 +3278,11 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
-  // The video-out layer shader converts PQ and linear-nit main-bus frames for
   enum class PressuredAllocation { Image, Buffer, BufferUnderImageLock };
 
-  // Nawid3333's cases of upstream pull request 2551, on both reclaim modes, plus what this tree
-  // adds: images shaders reach through a bindless slot, a pending HTile clear, the reuse pool.
+  // Nawid3333's cases of upstream pull request 2551, in every reclaim mode,
+  // plus what this tree adds: images shaders reach through a bindless slot, a
+  // pending HTile clear, the reuse pool.
   void CheckAllocationPressure(PressuredAllocation allocation_kind,
                                MemoryReclaim::Mode mode) {
     const char *name = allocation_kind == PressuredAllocation::Image    ? "ImageAllocationPressure"
@@ -3448,6 +3448,10 @@ public:
               cache.ClearImageFromBuffer(scheduler.Current(), base, image_size, written),
               "failed to write the image the allocation retires");
       LibKernel::Memory::WriteBacking(base, &stale, sizeof(stale));
+      auto later_desc = bindless_desc;
+      later_desc.info.data.address =
+          base + bindless_offset + 16 * TRACKER_PAGE_SIZE;
+      const auto later_image = cache.FindImage(later_desc);
       VmaAllocationInfo allocation{};
       vmaGetAllocationInfo(graphics.allocator, cache.GetImage(idle).backing.allocation,
                            &allocation);
@@ -3552,6 +3556,9 @@ public:
       Require(name, "kept pending HTile clear",
               TextureCacheTestAccess::Contains(cache, cleared_image),
               "an image was released with a guest HTile clear no pass had applied");
+      Require(name, "kept later idle image",
+              TextureCacheTestAccess::Contains(cache, later_image),
+              "a round released more than the allocation asked for");
       Require(name, "one round", MemoryReclaim::Count().rounds.load() == rounds_before + 1 &&
                                      MemoryReclaim::Count().images.load() > recording_before,
               "the allocation did not succeed after one round of releases");
@@ -3571,6 +3578,7 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // The video-out layer shader converts PQ and linear-nit main-bus frames for
   // an SDR swapchain.
   void CheckVideoOutHdr10ToSdr() {
     constexpr const char *name = "VideoOutHdr10ToSdr";
@@ -80390,12 +80398,11 @@ int main(int argc, char **argv) {
                             VulkanHarness::PressuredAllocation::BufferUnderImageLock}) {
       vulkan.CheckAllocationPressure(kind, MemoryReclaim::Mode::Buffers);
     }
-    for (const auto mode : {MemoryReclaim::Mode::Failure, MemoryReclaim::Mode::Budget}) {
-      for (const auto kind : {VulkanHarness::PressuredAllocation::Image,
-                              VulkanHarness::PressuredAllocation::Buffer,
-                              VulkanHarness::PressuredAllocation::BufferUnderImageLock}) {
-        vulkan.CheckAllocationPressure(kind, mode);
-      }
+    for (const auto kind :
+         {VulkanHarness::PressuredAllocation::Image,
+          VulkanHarness::PressuredAllocation::Buffer,
+          VulkanHarness::PressuredAllocation::BufferUnderImageLock}) {
+      vulkan.CheckAllocationPressure(kind, MemoryReclaim::Mode::Failure);
     }
     return 0;
   }
@@ -81181,12 +81188,11 @@ int main(int argc, char **argv) {
                           VulkanHarness::PressuredAllocation::BufferUnderImageLock}) {
     vulkan.CheckAllocationPressure(kind, MemoryReclaim::Mode::Buffers);
   }
-  for (const auto mode : {MemoryReclaim::Mode::Failure, MemoryReclaim::Mode::Budget}) {
-    for (const auto kind : {VulkanHarness::PressuredAllocation::Image,
-                            VulkanHarness::PressuredAllocation::Buffer,
-                            VulkanHarness::PressuredAllocation::BufferUnderImageLock}) {
-      vulkan.CheckAllocationPressure(kind, mode);
-    }
+  for (const auto kind :
+       {VulkanHarness::PressuredAllocation::Image,
+        VulkanHarness::PressuredAllocation::Buffer,
+        VulkanHarness::PressuredAllocation::BufferUnderImageLock}) {
+    vulkan.CheckAllocationPressure(kind, MemoryReclaim::Mode::Failure);
   }
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();

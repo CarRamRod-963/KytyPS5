@@ -183,8 +183,8 @@ public:
 	// --memory-reclaim. BeginReclaim: whether an allocation starting now may free idle images
 	// when it finds no room (it then asks with MemoryReclaim::Rule::DeviceOrNull).
 	// ReleaseIdleImages: frees images the frame has not used, least recently used first, until
-	// the request and any shortage are covered, waits for the GPU once and returns their memory;
-	// false when nothing was freed, and then until the next frame. The caller may hold m_lock.
+	// the request is covered, waits for the GPU once and returns their memory; false when
+	// nothing was freed, and then until the next frame. The caller may hold m_lock.
 	// ReportReclaim: the result of the allocation tried again after it.
 	[[nodiscard]] bool BeginReclaim(MemoryReclaim::Request request) noexcept;
 	[[nodiscard]] bool ReleaseIdleImages(GuestRange requested, MemoryReclaim::Request request);
