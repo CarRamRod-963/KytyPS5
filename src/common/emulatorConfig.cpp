@@ -420,11 +420,11 @@ bool QuadHelperReadsEnabled() {
 }
 
 bool BcStorageShadowEnabled() {
-	return g_config->bc_storage_shadow;
+	return g_config->bc_storage_shadow || g_config->force_bc_storage_shadow;
 }
 
 bool BcStorageShadowForced() {
-	return g_config->bc_storage_shadow && g_config->force_bc_storage_shadow;
+	return g_config->force_bc_storage_shadow;
 }
 
 bool NativeRtEnabled() {

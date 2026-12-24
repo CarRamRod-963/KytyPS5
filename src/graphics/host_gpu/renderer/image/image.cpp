@@ -105,7 +105,7 @@ void NoteRefusedFormat(const ImageInfo& info, DeviceDiagnostics::FormatUse use, 
 				        ? "created without storage use; shader writes through block views go "
 				          "to an uncompressed shadow image and are copied in"
 				        : "created without storage use; block-compressed textures written by "
-				          "the guest will not render (--no-bc-storage-shadow)",
+				          "the guest may not render (--bc-storage-shadow is off)",
 				    true);
 			}
 		}

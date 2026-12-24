@@ -588,7 +588,8 @@ void TestBcStorageShadow() {
           "refused; shader writes go to an uncompressed copy)",
       "shadow line with refusals");
   Check(Diagnostics::BcStorageShadowLine(false, false, "Bc5UnormBlock (2D)")
-                .rfind("BC storage shadow: off (--no-bc-storage-shadow)", 0) ==
+                .rfind("BC storage shadow: off (--bc-storage-shadow turns it on)",
+                       0) ==
             0,
         "shadow line when off");
   Diagnostics::BcStorageShadowCounts counts;

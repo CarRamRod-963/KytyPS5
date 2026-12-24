@@ -180,7 +180,7 @@ public:
 	bool                   log_pipeline_executables    = false;
 	bool                   no_required_lane_widths     = false;
 	bool                   no_quad_helper_reads        = false;
-	bool                   no_bc_storage_shadow        = false;
+	bool                   bc_storage_shadow           = false;
 	ShaderSimplification   shader_simplification       = ShaderSimplification::Full;
 	bool                   no_wave32_lane_groups       = false;
 	bool                   no_subgroup_scope_fences    = false;
@@ -251,7 +251,7 @@ public:
 		log_pipeline_executables    = other.log_pipeline_executables;
 		no_required_lane_widths     = other.no_required_lane_widths;
 		no_quad_helper_reads        = other.no_quad_helper_reads;
-		no_bc_storage_shadow        = other.no_bc_storage_shadow;
+		bc_storage_shadow           = other.bc_storage_shadow;
 		shader_simplification       = other.shader_simplification;
 		no_wave32_lane_groups       = other.no_wave32_lane_groups;
 		no_subgroup_scope_fences    = other.no_subgroup_scope_fences;

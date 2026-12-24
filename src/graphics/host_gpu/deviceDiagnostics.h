@@ -529,7 +529,7 @@ struct BcStorageShadowCase {
 	bool single_level      = false;
 	bool whole_slices      = false; // 2D image, or a 3D view of all slices of a 3D image.
 	bool image_has_storage = false; // The device gave the BC image storage use.
-	bool enabled           = true;  // --no-bc-storage-shadow clears it.
+	bool enabled           = true;  // --bc-storage-shadow (the default is off).
 	bool forced            = false; // --force-bc-storage-shadow (diagnostic).
 };
 
@@ -547,7 +547,7 @@ struct BcStorageShadowCase {
                                                      const std::string& refused) {
 	std::string text = "BC storage shadow: ";
 	if (!enabled) {
-		text += "off (--no-bc-storage-shadow)";
+		text += "off (--bc-storage-shadow turns it on)";
 		if (!refused.empty()) {
 			text +=
 			    "; storage refused for " + refused + ", writes through such views are undefined";

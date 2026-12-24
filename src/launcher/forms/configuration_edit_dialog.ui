@@ -677,9 +677,9 @@
            </widget>
           </item>
           <item row="8" column="0" colspan="2">
-           <widget class="QCheckBox" name="checkBox_no_bc_storage_shadow">
-            <property name="toolTip"><string>Let shaders write compressed (BC) textures directly even where the GPU does not allow it, as before. By default such writes go to an uncompressed copy that is copied into the texture (AMD Radeon refuses BC5 and BC6H). For comparing pictures in a report; off for normal play.</string></property>
-            <property name="text"><string>Write compressed textures without an uncompressed copy (GPU test)</string></property>
+           <widget class="QCheckBox" name="checkBox_bc_storage_shadow">
+            <property name="toolTip"><string>Where the GPU does not let shaders write a compressed (BC) texture format (AMD Radeon refuses BC5 and BC6H), let them write an uncompressed copy that is then copied into the texture. Slower. For comparing pictures in a report; off for normal play.</string></property>
+            <property name="text"><string>Write compressed textures through an uncompressed copy (GPU test)</string></property>
            </widget>
           </item>
           <item row="9" column="0">

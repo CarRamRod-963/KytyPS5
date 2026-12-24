@@ -87,7 +87,7 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(log_pipeline_executables);
 	KYTY_CFG_SET(no_required_lane_widths);
 	KYTY_CFG_SET(no_quad_helper_reads);
-	KYTY_CFG_SET(no_bc_storage_shadow);
+	KYTY_CFG_SET(bc_storage_shadow);
 	KYTY_CFG_SET(shader_simplification);
 	KYTY_CFG_SET(no_wave32_lane_groups);
 	KYTY_CFG_SET(no_subgroup_scope_fences);
@@ -202,7 +202,7 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(log_pipeline_executables);
 	KYTY_CFG_GET(no_required_lane_widths);
 	KYTY_CFG_GET(no_quad_helper_reads);
-	KYTY_CFG_GET(no_bc_storage_shadow);
+	KYTY_CFG_GET(bc_storage_shadow);
 	KYTY_CFG_GET(shader_simplification);
 	if (EnumToText(shader_simplification).isEmpty()) {
 		shader_simplification = ShaderSimplification::Full;

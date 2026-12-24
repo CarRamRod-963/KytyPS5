@@ -18805,6 +18805,7 @@ public:
     for (const bool forced : {true, false}) {
       Config::ConfigOptions options;
       options.printf_direction = Config::LogDirection::Silent;
+      options.bc_storage_shadow = true;
       options.force_bc_storage_shadow = forced;
       LoadTestConfig(options);
       std::mt19937 random(forced ? 0x0bc5u : 0x0bc6u);

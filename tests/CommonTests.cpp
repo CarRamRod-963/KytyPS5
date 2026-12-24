@@ -352,6 +352,25 @@ TEST(EmulatorConfig, NarrowReadbacksFollowGuestThreadCopiesUnlessChosen) {
 	EXPECT_FALSE(Config::NarrowReadbacks(options));
 }
 
+// The uncompressed copy behind refused BC storage views is a choice, and forcing it for every
+// view includes that choice.
+TEST(EmulatorConfig, BcStorageShadowRunsOnlyWhenAskedFor) {
+	EXPECT_EXIT(
+	    {
+		    Config::Initialize();
+		    Config::Load(Config::ConfigOptions {});
+		    const bool default_ok =
+		        !Config::BcStorageShadowEnabled() && !Config::BcStorageShadowForced();
+		    Config::ConfigOptions options;
+		    options.force_bc_storage_shadow = true;
+		    Config::Load(options);
+		    const bool forced_ok =
+		        Config::BcStorageShadowEnabled() && Config::BcStorageShadowForced();
+		    std::_Exit(default_ok && forced_ok ? 0 : 1);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
+
 TEST(EmulatorConfig, MemoryReclaimRunsAfterRefusedAllocationsUnlessTurnedOff) {
 	EXPECT_EXIT(
 	    {

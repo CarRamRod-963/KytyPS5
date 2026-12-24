@@ -197,9 +197,9 @@ static void PrintUsage() {
 	    "                                       subgroup shuffles, which leave helper pixels\n"
 	    "                                       out on some GPUs. Default: quad operations.\n");
 	::printf(
-	    "  --no-bc-storage-shadow               Create shader-writable views of BC images the\n"
-	    "                                       GPU refuses for their format anyway. Default:\n"
-	    "                                       such views use an uncompressed copy.\n"
+	    "  --bc-storage-shadow                  Serve shader-writable views of BC images the GPU\n"
+	    "                                       refuses for their format from an uncompressed\n"
+	    "                                       copy. Default: off (--no-bc-storage-shadow).\n"
 	    "  --force-bc-storage-shadow            Use that copy for every shader-writable view\n"
 	    "                                       of a BC image (diagnostic). Default: off.\n");
 	::printf("  --native-rt                         Use native RT on the GPU.\n");

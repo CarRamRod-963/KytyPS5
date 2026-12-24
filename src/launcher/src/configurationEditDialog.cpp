@@ -372,7 +372,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_log_pipeline_executables->setChecked(info.log_pipeline_executables);
 	m_ui->checkBox_no_required_lane_widths->setChecked(info.no_required_lane_widths);
 	m_ui->checkBox_no_quad_helper_reads->setChecked(info.no_quad_helper_reads);
-	m_ui->checkBox_no_bc_storage_shadow->setChecked(info.no_bc_storage_shadow);
+	m_ui->checkBox_bc_storage_shadow->setChecked(info.bc_storage_shadow);
 	ListInit(m_ui->comboBox_shader_simplification, info.shader_simplification);
 	m_ui->checkBox_no_wave32_lane_groups->setChecked(info.no_wave32_lane_groups);
 	m_ui->checkBox_no_subgroup_scope_fences->setChecked(info.no_subgroup_scope_fences);
@@ -626,7 +626,7 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.log_pipeline_executables = ui.checkBox_log_pipeline_executables->isChecked();
 	info.no_required_lane_widths  = ui.checkBox_no_required_lane_widths->isChecked();
 	info.no_quad_helper_reads     = ui.checkBox_no_quad_helper_reads->isChecked();
-	info.no_bc_storage_shadow     = ui.checkBox_no_bc_storage_shadow->isChecked();
+	info.bc_storage_shadow        = ui.checkBox_bc_storage_shadow->isChecked();
 	info.shader_simplification    = TextToEnum<Configuration::ShaderSimplification>(
 	    ui.comboBox_shader_simplification->currentText());
 	info.no_wave32_lane_groups    = ui.checkBox_no_wave32_lane_groups->isChecked();
