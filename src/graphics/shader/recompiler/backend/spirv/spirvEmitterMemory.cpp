@@ -648,12 +648,15 @@ uint32_t LoadSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const 
 
 uint32_t LoadWordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& resource,
                           uint32_t index) {
-	const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
 	if ((resource.memory_access & spv::MemoryAccessVolatileMask) != 0 &&
 	    ctx.state.profile.atomic_coherent_loads) {
-		return EmitCoherentAtomicLoadU32(ctx.state, pointer);
+		return EmitCoherentAtomicLoadU32(ctx.state,
+		                                 EmitMemoryElementPointer(ctx.state, resource, index));
 	}
-	const auto value = ctx.state.builder.AllocateId();
+	// The value's id comes first: another order renumbers the ids of every module with a buffer
+	// load, and the driver caches recorded for them would be built again.
+	const auto value   = ctx.state.builder.AllocateId();
+	const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
 	ctx.state.builder.AddFunction(spv::OpLoad, TypeU32(ctx.state), value, pointer,
 	                              resource.memory_access);
 	return value;
