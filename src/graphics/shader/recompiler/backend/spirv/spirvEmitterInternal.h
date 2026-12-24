@@ -252,6 +252,19 @@ inline void EmitLabel(EmitterState& state, uint32_t label) {
 
 uint32_t TypeId(EmitterState& state, IR::Type type);
 
+// The guest rounds after every V_MUL_F32, V_ADD_F32 and V_SUB_F32. A host compiler may fuse a
+// multiplication into the addition that uses it, and whether it does depends on the rest of the
+// program: a depth prepass and the main pass, two programs with the same position arithmetic, then
+// disagree in the last bits and the main pass fails its test for equal depth. Stages before the
+// rasterizer therefore keep every step apart.
+inline bool KeepsFloatRounding(const EmitterState& state) {
+	return state.program.stage != ShaderType::Pixel && state.program.stage != ShaderType::Compute;
+}
+
+inline void DecorateNoContraction(EmitterState& state, uint32_t result) {
+	state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+}
+
 // Shared instruction construction; typed aliases add no forwarding functions.
 template <spv::Op opcode, IR::Type type, typename... Args>
 uint32_t EmitNative(EmitterState& state, Args... args) {
@@ -259,7 +272,13 @@ uint32_t EmitNative(EmitterState& state, Args... args) {
 	state.builder.AddFunction(opcode, TypeId(state, type), result, args...);
 	if constexpr (type == IR::Type::F64 &&
 	              (opcode == spv::OpFMul || opcode == spv::OpFDiv || opcode == spv::OpExtInst)) {
-		state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+		DecorateNoContraction(state, result);
+	}
+	if constexpr (type == IR::Type::F32 &&
+	              (opcode == spv::OpFMul || opcode == spv::OpFAdd || opcode == spv::OpFSub)) {
+		if (KeepsFloatRounding(state)) {
+			DecorateNoContraction(state, result);
+		}
 	}
 	return result;
 }

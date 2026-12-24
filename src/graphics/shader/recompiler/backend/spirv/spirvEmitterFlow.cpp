@@ -515,6 +515,9 @@ uint32_t ConvertClipCoordinate(EmitterState& state, uint32_t coordinate, float s
 	                          ConstantF32Value(state, half_extent));
 	state.builder.AddFunction(spv::OpFSub, TypeF32(state), ndc, divided,
 	                          ConstantF32Value(state, 1.0f));
+	for (const auto step: {window, biased, divided, ndc}) {
+		DecorateNoContraction(state, step);
+	}
 	return ndc;
 }
 

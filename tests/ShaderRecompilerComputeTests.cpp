@@ -3091,6 +3091,192 @@ u32 EncodeD16AsD32(uint16_t value) {
   return std::bit_cast<u32>(static_cast<float>(value) / 65535.0f);
 }
 
+// Guest programs that place one triangle per instance on its own pixel of a
+// 64x64 target, at a depth computed with separate multiplies and adds. The
+// guest rounds after every one of them, whatever else the program computes.
+enum class PositionMath { MulAdd, MulSub, TwoProducts, ThreeProducts };
+struct PositionProgram {
+  PositionMath math = PositionMath::MulAdd;
+  // 0 exports the position alone (a depth pre-pass); the others also use its
+  // products and sums elsewhere: 1 exports them, 2 multiplies in another order
+  // and exports values derived from them, 3 multiplies them on.
+  u32 variant = 0;
+  bool mesh = false;
+  // The products are computed under an EXEC mask that the triangles pass.
+  bool masked = false;
+};
+constexpr std::array<u32, 6> PositionExponents{0x3e800000u, 0x3f000000u,
+                                               0x3e000000u, 0x3f000000u,
+                                               0x3e000000u, 0x3f000000u};
+
+u32 PositionFactorBits(u32 triangle, u32 index) {
+  u32 value = triangle * 0x9e3779b1u + 0x3c6ef372u * (index + 1u);
+  value ^= value >> 15u;
+  value *= 0x85ebca77u;
+  return (value >> 9u) | PositionExponents[index];
+}
+
+std::vector<u32> MakePositionCode(const PositionProgram &program) {
+  std::vector<u32> code;
+  const u32 triangle = program.mesh ? 6u : 8u;
+  u32 corner = 5;
+  AppendSMovLiteral(&code, 20, 0x9e3779b1u);
+  AppendSMovLiteral(&code, 21, 0x85ebca77u);
+  if (program.mesh) {
+    AppendSMovLiteral(&code, 124, 3u | (1u << 12u));
+    code.push_back(EncodeSopp(0x10, 9));
+    corner = 20;
+    AppendVop3(&code, 0x365, corner, 193u, InlineU32(0));
+    AppendVMovLiteral(&code, 19, 0u | (1u << 10u) | (2u << 20u));
+    code.push_back(EncodeExp0(0x14, 0x1, false));
+    code.push_back(EncodeExp1(19, 0, 0, 0));
+    // EXEC = this wave's vertices, counted by the wave info in s3.
+    code.push_back(EncodeSop2(0x24, 126, 3, InlineU32(0)));
+  }
+  // x and y are exact: whole pixels and powers of two.
+  AppendVMovLiteral(&code, 21, 0x3fc00000u);
+  code.push_back(EncodeVop2(0x1b, 22, InlineU32(63), triangle));
+  code.push_back(EncodeVop1(0x06, 22, Vgpr(22)));
+  code.push_back(EncodeVop2(0x16, 23, InlineU32(6), triangle));
+  code.push_back(EncodeVop1(0x06, 23, Vgpr(23)));
+  code.push_back(EncodeVopc(0xc2, InlineU32(1), corner));
+  code.push_back(EncodeVop2(0x01, 24, InlineU32(0), 21));
+  code.push_back(EncodeVopc(0xc2, InlineU32(2), corner));
+  code.push_back(EncodeVop2(0x01, 25, InlineU32(0), 21));
+  AppendVMovLiteral(&code, 26, 0x3d000000u);
+  AppendVMovLiteral(&code, 27, 0xbf800000u);
+  for (const u32 axis : {0u, 1u}) {
+    code.push_back(EncodeVop2(0x03, 22 + axis, Vgpr(22 + axis), 24 + axis));
+    code.push_back(EncodeVop2(0x08, 22 + axis, Vgpr(22 + axis), 26));
+    code.push_back(EncodeVop2(0x03, 22 + axis, Vgpr(22 + axis), 27));
+  }
+  AppendVMovLiteral(&code, 28, 0x3f800000u);
+  // v30..v35: the factors (PositionFactorBits).
+  for (u32 i = 0; i < 6; i++) {
+    const u32 reg = 30 + i;
+    AppendVop3(&code, 0x169, reg, Vgpr(triangle), 20);
+    AppendVMovLiteral(&code, 40, 0x3c6ef372u * (i + 1u));
+    code.push_back(EncodeVop2(0x25, reg, Vgpr(reg), 40));
+    code.push_back(EncodeVop2(0x16, 40, InlineU32(15), reg));
+    code.push_back(EncodeVop2(0x1d, reg, Vgpr(reg), 40));
+    AppendVop3(&code, 0x169, reg, Vgpr(reg), 21);
+    code.push_back(EncodeVop2(0x16, reg, InlineU32(9), reg));
+    AppendVMovLiteral(&code, 40, PositionExponents[i]);
+    code.push_back(EncodeVop2(0x1c, reg, Vgpr(reg), 40));
+  }
+  const auto product = [&](u32 index) {
+    code.push_back(
+        EncodeVop2(0x08, 42 + index, Vgpr(30 + 2 * index), 31 + 2 * index));
+  };
+  const u32 products = program.math == PositionMath::TwoProducts     ? 2u
+                       : program.math == PositionMath::ThreeProducts ? 3u
+                                                                     : 1u;
+  if (program.masked) {
+    for (const u32 reg : {42u, 43u, 44u, 50u})
+      AppendVMovU32(&code, reg, 0);
+    code.push_back(EncodeVopc(0xc4, InlineU32(3), corner));
+    code.push_back(EncodeSop1(program.mesh ? 0x3c : 0x24, 12, 106));
+  }
+  for (u32 i = 0; i < products; i++)
+    product(program.variant == 2 ? products - 1 - i : i);
+  const bool swap = program.variant == 2;
+  switch (program.math) {
+  case PositionMath::MulAdd:
+    code.push_back(swap ? EncodeVop2(0x03, 50, Vgpr(32), 42)
+                        : EncodeVop2(0x03, 50, Vgpr(42), 32));
+    break;
+  case PositionMath::MulSub:
+    AppendVMovLiteral(&code, 41, 0x3f000000u);
+    code.push_back(EncodeVop2(0x08, 41, Vgpr(32), 41));
+    code.push_back(EncodeVop2(0x04, 50, Vgpr(42), 41));
+    break;
+  default:
+    code.push_back(swap ? EncodeVop2(0x03, 50, Vgpr(43), 42)
+                        : EncodeVop2(0x03, 50, Vgpr(42), 43));
+    if (products == 3)
+      code.push_back(EncodeVop2(0x03, 50, Vgpr(50), 44));
+    break;
+  }
+  if (program.masked)
+    code.push_back(EncodeSop1(program.mesh ? 0x03 : 0x04, 126, 12));
+  code.push_back(EncodeExp0(0x0c, 0xf));
+  code.push_back(EncodeExp1(22, 23, 50, 28));
+  if (program.variant != 0) {
+    const u32 second = products > 1 ? 43u : 32u;
+    code.push_back(EncodeVop1(0x01, 52, Vgpr(42)));
+    code.push_back(EncodeVop1(0x01, 53, Vgpr(second)));
+    code.push_back(EncodeVop1(0x01, 54, Vgpr(50)));
+    if (program.variant == 2) {
+      code.push_back(EncodeVop2(0x03, 52, Vgpr(52), 53));
+      code.push_back(EncodeVop2(0x04, 53, Vgpr(50), 42));
+    }
+    if (program.variant == 3) {
+      code.push_back(EncodeVop2(0x08, 52, Vgpr(42), 50));
+      code.push_back(EncodeVop2(0x03, 52, Vgpr(52), second));
+      code.push_back(EncodeVop2(0x08, 53, Vgpr(second), 33));
+      code.push_back(EncodeVop2(0x03, 53, Vgpr(53), 42));
+    }
+    code.push_back(EncodeExp0(0x20, 0xf, false));
+    code.push_back(EncodeExp1(52, 28, 53, 54));
+  }
+  AppendEnd(&code);
+  return code;
+}
+
+std::vector<u32>
+CompilePosition(const char *name, const PositionProgram &program,
+                const ShaderRecompiler::Spirv::Profile &profile) {
+  using namespace ShaderRecompiler;
+  const auto code = MakePositionCode(program);
+  ShaderVertexInputInfo vertex{};
+  CompileOptions options;
+  options.stage = program.mesh ? ShaderType::Mesh : ShaderType::Vertex;
+  if (program.mesh) {
+    vertex.logical_stage = ShaderType::Mesh;
+    vertex.wave_size = 32;
+    auto &mesh = vertex.mesh;
+    mesh.input_primitive =
+        static_cast<u32>(Prospero::PrimitiveType::kPointList);
+    mesh.output_primitive_size = 3;
+    mesh.primitives_per_group = 1;
+    mesh.vertices_per_group = 3;
+    mesh.max_vertices = 32;
+    mesh.max_primitives = 1;
+    mesh.fast_launch = true;
+    mesh.wave_size = 32;
+    mesh.host_subgroup_size = 32;
+    mesh.threads_num[0] = 32;
+    mesh.threads_num[1] = mesh.threads_num[2] = 1;
+    options.wave_size = 32;
+  }
+  options.profile = &profile;
+  options.input_info.vertex = &vertex;
+  auto translated = TranslateProgram(code, options);
+  auto compiled =
+      CompileProgram(std::move(translated), options, {},
+                     IR::PushData::GraphicsWindow(
+                         program.mesh, false, 0, profile.mesh_layer_windows));
+  ValidateSpirv(name, compiled.spirv);
+  Require(name, "bindings", compiled.program.bindings.descriptor_mask == 0,
+          "the position program binds descriptors");
+  return compiled.spirv;
+}
+
+// Removes the Invariant decorations, under which some drivers keep the
+// position's arithmetic exact without being told to.
+std::vector<u32> WithoutInvariant(std::span<const u32> spirv) {
+  std::vector<u32> out(spirv.begin(), spirv.begin() + 5);
+  for (size_t at = 5; at < spirv.size(); at += spirv[at] >> 16u) {
+    const auto words = spirv.subspan(at, spirv[at] >> 16u);
+    const auto op = static_cast<spv::Op>(words[0] & 0xffffu);
+    if ((op == spv::OpDecorate && words[2] == spv::DecorationInvariant) ||
+        (op == spv::OpMemberDecorate && words[3] == spv::DecorationInvariant))
+      continue;
+    out.insert(out.end(), words.begin(), words.end());
+  }
+  return out;
+}
+
 class VulkanHarness {
 public:
   VulkanHarness() { Init(); }
@@ -25013,6 +25199,359 @@ public:
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(
                 direct_offset, allocation_size) == 0,
             "scalar walk allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A depth pre-pass and a colour pass testing depth EQUAL draw the same
+  // triangles with different programs. Both compute the depth with the same
+  // guest multiplies and adds, so the colour pass must cover every pixel, and
+  // the depth must be the one the guest computes, rounding after every step.
+  // That must not rest on Invariant: it promises equal results for equal
+  // expressions, not that a driver rounds every step.
+  void CheckDepthEqualPositions() {
+    constexpr const char *name = "DepthEqualPositions";
+    constexpr u32 size = 64;
+    constexpr u32 triangles = size * size;
+    const auto fragment_spirv = [] {
+      using ShaderRecompiler::Spirv::Builder;
+      Builder b;
+      const auto void_type = b.Type(spv::OpTypeVoid);
+      const auto float_type = b.Type(spv::OpTypeFloat, 32);
+      const auto vec4_type = b.Type(spv::OpTypeVector, float_type, 4);
+      const auto in_color = b.DefineGlobalVariable(
+          b.Type(spv::OpTypePointer, spv::StorageClassInput, vec4_type),
+          spv::StorageClassInput);
+      const auto out_color = b.DefineGlobalVariable(
+          b.Type(spv::OpTypePointer, spv::StorageClassOutput, vec4_type),
+          spv::StorageClassOutput);
+      const auto main = b.AllocateId();
+      const auto color = b.AllocateId();
+      b.RequireCapability(spv::CapabilityShader);
+      b.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+      b.AddEntryPoint(spv::ExecutionModelFragment, main, "main",
+                      {in_color, out_color});
+      b.AddExecutionMode(main, spv::ExecutionModeOriginUpperLeft);
+      b.AddAnnotation(spv::OpDecorate, in_color, spv::DecorationLocation, 0);
+      b.AddAnnotation(spv::OpDecorate, in_color, spv::DecorationFlat);
+      b.AddAnnotation(spv::OpDecorate, out_color, spv::DecorationLocation, 0);
+      b.AddFunction(spv::OpFunction, void_type, main,
+                    spv::FunctionControlMaskNone,
+                    b.Type(spv::OpTypeFunction, void_type));
+      b.AddFunction(spv::OpLabel, b.AllocateId());
+      b.AddFunction(spv::OpLoad, vec4_type, color, in_color);
+      b.AddFunction(spv::OpStore, out_color, color);
+      b.AddFunction(spv::OpReturn);
+      b.AddFunction(spv::OpFunctionEnd);
+      return b.Build();
+    }();
+    ValidateSpirv(name, fragment_spirv);
+    const auto make_image = [&](vk::Format format, vk::ImageUsageFlags usage) {
+      Image ret;
+      ret.format = format;
+      ret.width = size;
+      ret.height = size;
+      vk::ImageCreateInfo info{};
+      info.imageType = vk::ImageType::e2D;
+      info.format = format;
+      info.extent = vk::Extent3D{size, size, 1};
+      info.mipLevels = 1;
+      info.arrayLayers = 1;
+      info.samples = vk::SampleCountFlagBits::e1;
+      info.tiling = vk::ImageTiling::eOptimal;
+      info.usage = usage | vk::ImageUsageFlagBits::eTransferSrc;
+      RequireVk(name, "image", m_device.createImage(&info, nullptr, &ret.image),
+                "vkCreateImage");
+      vk::MemoryRequirements req{};
+      m_device.getImageMemoryRequirements(ret.image, &req);
+      u32 type = 0;
+      Require(name, "image",
+              FindMemoryType(req.memoryTypeBits,
+                             vk::MemoryPropertyFlagBits::eDeviceLocal, &type),
+              "no device-local memory for the target");
+      vk::MemoryAllocateInfo alloc{};
+      alloc.allocationSize = req.size;
+      alloc.memoryTypeIndex = type;
+      RequireVk(name, "image",
+                m_device.allocateMemory(&alloc, nullptr, &ret.memory),
+                "vkAllocateMemory");
+      RequireVk(name, "image",
+                m_device.bindImageMemory(ret.image, ret.memory, 0),
+                "vkBindImageMemory");
+      return ret;
+    };
+    Image target = make_image(vk::Format::eR32G32B32A32Sfloat,
+                              vk::ImageUsageFlagBits::eColorAttachment);
+    Image depth = make_image(vk::Format::eD32Sfloat,
+                             vk::ImageUsageFlagBits::eDepthStencilAttachment);
+    const auto aspect_of = [&](const Image &image) {
+      return image.format == depth.format ? vk::ImageAspectFlagBits::eDepth
+                                          : vk::ImageAspectFlagBits::eColor;
+    };
+    std::array<vk::ImageView, 2> views;
+    for (u32 i = 0; i < 2; i++) {
+      const Image &image = i == 0 ? target : depth;
+      vk::ImageViewCreateInfo info{};
+      info.image = image.image;
+      info.viewType = vk::ImageViewType::e2D;
+      info.format = image.format;
+      info.subresourceRange = {aspect_of(image), 0, 1, 0, 1};
+      RequireVk(name, "view",
+                m_device.createImageView(&info, nullptr, &views[i]),
+                "vkCreateImageView");
+    }
+    vk::PushConstantRange push_range{};
+    push_range.stageFlags =
+        vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eMeshEXT;
+    push_range.size = ShaderRecompiler::IR::NativePushConstantSize;
+    vk::PipelineLayoutCreateInfo layout_info{};
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &push_range;
+    vk::PipelineLayout pipeline_layout = nullptr;
+    RequireVk(
+        name, "layout",
+        m_device.createPipelineLayout(&layout_info, nullptr, &pipeline_layout),
+        "vkCreatePipelineLayout");
+    const auto fragment_module = CreateShaderModule(name, fragment_spirv);
+    // The colour pass has a pixel stage; the depth pass has none.
+    const auto make_pipeline = [&](const std::vector<u32> &spirv, bool mesh,
+                                   bool colour, vk::CompareOp compare) {
+      const auto module = CreateShaderModule(name, spirv);
+      vk::PipelineShaderStageCreateInfo stages[2] = {};
+      stages[0].stage = mesh ? vk::ShaderStageFlagBits::eMeshEXT
+                             : vk::ShaderStageFlagBits::eVertex;
+      stages[0].module = module;
+      stages[0].pName = "main";
+      stages[1].stage = vk::ShaderStageFlagBits::eFragment;
+      stages[1].module = fragment_module;
+      stages[1].pName = "main";
+      vk::PipelineVertexInputStateCreateInfo vertex_input{};
+      vk::PipelineInputAssemblyStateCreateInfo assembly{};
+      assembly.topology = vk::PrimitiveTopology::eTriangleList;
+      vk::Viewport viewport{
+          0.0f, 0.0f, static_cast<float>(size), static_cast<float>(size),
+          0.0f, 1.0f};
+      vk::Rect2D scissor{{0, 0}, {size, size}};
+      vk::PipelineViewportStateCreateInfo viewport_state{};
+      viewport_state.viewportCount = 1;
+      viewport_state.pViewports = &viewport;
+      viewport_state.scissorCount = 1;
+      viewport_state.pScissors = &scissor;
+      vk::PipelineRasterizationStateCreateInfo raster{};
+      raster.polygonMode = vk::PolygonMode::eFill;
+      raster.cullMode = vk::CullModeFlagBits::eNone;
+      raster.lineWidth = 1.0f;
+      vk::PipelineMultisampleStateCreateInfo multisample{};
+      multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
+      vk::PipelineDepthStencilStateCreateInfo depth_state{};
+      depth_state.depthTestEnable = true;
+      depth_state.depthWriteEnable = !colour;
+      depth_state.depthCompareOp = compare;
+      vk::PipelineColorBlendAttachmentState blend{};
+      blend.colorWriteMask =
+          vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+      vk::PipelineColorBlendStateCreateInfo color_blend{};
+      color_blend.attachmentCount = colour ? 1 : 0;
+      color_blend.pAttachments = &blend;
+      vk::PipelineRenderingCreateInfo rendering{};
+      rendering.colorAttachmentCount = colour ? 1 : 0;
+      rendering.pColorAttachmentFormats = &target.format;
+      rendering.depthAttachmentFormat = depth.format;
+      vk::GraphicsPipelineCreateInfo info{};
+      info.pNext = &rendering;
+      info.stageCount = colour ? 2 : 1;
+      info.pStages = stages;
+      info.pVertexInputState = mesh ? nullptr : &vertex_input;
+      info.pInputAssemblyState = mesh ? nullptr : &assembly;
+      info.pViewportState = &viewport_state;
+      info.pRasterizationState = &raster;
+      info.pMultisampleState = &multisample;
+      info.pDepthStencilState = &depth_state;
+      info.pColorBlendState = &color_blend;
+      info.layout = pipeline_layout;
+      vk::Pipeline pipeline = nullptr;
+      RequireVk(name, "pipeline",
+                m_device.createGraphicsPipelines(nullptr, 1, &info, nullptr,
+                                                 &pipeline),
+                "vkCreateGraphicsPipelines");
+      m_device.destroyShaderModule(module, nullptr);
+      return pipeline;
+    };
+    // Draws the passes, then reads the depth and the colour's second component.
+    const auto draw = [&](vk::Pipeline first, vk::Pipeline second, bool mesh,
+                          std::vector<u32> *depths, std::vector<u32> *colours) {
+      auto depth_staging = CreateHostBuffer(
+          name, triangles * 4u, vk::BufferUsageFlagBits::eTransferDst, {});
+      auto colour_staging = CreateHostBuffer(
+          name, triangles * 16u, vk::BufferUsageFlagBits::eTransferDst, {});
+      vk::CommandBuffer cmd = BeginCommands(name, "draw");
+      for (const Image *image : {&target, &depth}) {
+        vk::ImageMemoryBarrier barrier{};
+        barrier.dstAccessMask =
+            vk::AccessFlagBits::eColorAttachmentWrite |
+            vk::AccessFlagBits::eDepthStencilAttachmentRead |
+            vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+        barrier.oldLayout = vk::ImageLayout::eUndefined;
+        barrier.newLayout = vk::ImageLayout::eGeneral;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image->image;
+        barrier.subresourceRange = {aspect_of(*image), 0, 1, 0, 1};
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+                            vk::PipelineStageFlagBits::eAllGraphics, {}, 0,
+                            nullptr, 0, nullptr, 1, &barrier);
+      }
+      vk::MemoryBarrier order{};
+      order.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+      order.dstAccessMask =
+          vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+      for (u32 pass = 0; pass < 2; pass++) {
+        vk::RenderingAttachmentInfo color{};
+        color.imageView = views[0];
+        color.imageLayout = vk::ImageLayout::eGeneral;
+        color.loadOp = vk::AttachmentLoadOp::eClear;
+        color.storeOp = vk::AttachmentStoreOp::eStore;
+        vk::RenderingAttachmentInfo depth_attachment{};
+        depth_attachment.imageView = views[1];
+        depth_attachment.imageLayout = vk::ImageLayout::eGeneral;
+        depth_attachment.loadOp = pass == 0 ? vk::AttachmentLoadOp::eClear
+                                            : vk::AttachmentLoadOp::eLoad;
+        depth_attachment.storeOp = vk::AttachmentStoreOp::eStore;
+        depth_attachment.clearValue.depthStencil.depth = 1.0f;
+        vk::RenderingInfo rendering{};
+        rendering.renderArea.extent = vk::Extent2D{size, size};
+        rendering.layerCount = 1;
+        rendering.colorAttachmentCount = pass;
+        rendering.pColorAttachments = &color;
+        rendering.pDepthAttachment = &depth_attachment;
+        cmd.beginRendering(rendering);
+        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                         pass == 0 ? first : second);
+        ShaderRecompiler::IR::PushData push_data{};
+        cmd.pushConstants(pipeline_layout, push_range.stageFlags, 0,
+                          sizeof(push_data), push_data.dwords.data());
+        if (mesh)
+          cmd.drawMeshTasksEXT(1, triangles, 1);
+        else
+          cmd.draw(3, triangles, 0, 0);
+        cmd.endRendering();
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                            vk::PipelineStageFlagBits::eAllCommands, {}, 1,
+                            &order, 0, nullptr, 0, nullptr);
+      }
+      vk::BufferImageCopy copy{};
+      copy.imageExtent = vk::Extent3D{size, size, 1};
+      copy.imageSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1};
+      cmd.copyImageToBuffer(depth.image, vk::ImageLayout::eGeneral,
+                            depth_staging.buffer, 1, &copy);
+      copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+      cmd.copyImageToBuffer(target.image, vk::ImageLayout::eGeneral,
+                            colour_staging.buffer, 1, &copy);
+      EndSubmitAndFree(name, "draw", cmd);
+      *depths = ReadBuffer(name, depth_staging, triangles);
+      *colours = ReadBuffer(name, colour_staging, triangles * 4u);
+      DestroyBuffer(&depth_staging);
+      DestroyBuffer(&colour_staging);
+    };
+    const auto &profile = Maintenance8Profile;
+    std::string wrong;
+    for (const bool mesh : {false, true}) {
+      for (const auto math :
+           {PositionMath::MulAdd, PositionMath::MulSub,
+            PositionMath::TwoProducts, PositionMath::ThreeProducts}) {
+        // The guest's depth, and how many triangles any fusing changes.
+        std::vector<u32> expected(triangles);
+        u32 sensitive = 0;
+        for (u32 i = 0; i < triangles; i++) {
+          std::array<float, 6> f;
+          for (u32 k = 0; k < 6; k++)
+            f[k] = std::bit_cast<float>(PositionFactorBits(i, k));
+          volatile float p0 = f[0] * f[1], p1 = f[2] * f[3], p2 = f[4] * f[5];
+          volatile float half = f[2] * 0.5f;
+          volatile float value = 0.0f, fused = 0.0f;
+          switch (math) {
+          case PositionMath::MulAdd:
+            value = p0 + f[2];
+            fused = std::fma(f[0], f[1], f[2]);
+            break;
+          case PositionMath::MulSub:
+            value = p0 - half;
+            fused = std::fma(f[0], f[1], -half);
+            break;
+          case PositionMath::TwoProducts:
+            value = p0 + p1;
+            fused = std::fma(f[0], f[1], p1);
+            break;
+          case PositionMath::ThreeProducts:
+            value = p0 + p1;
+            value = value + p2;
+            fused = std::fma(f[2], f[3], p0);
+            fused = std::fma(f[4], f[5], fused);
+            break;
+          }
+          expected[i] = std::bit_cast<u32>(static_cast<float>(value));
+          sensitive += static_cast<float>(value) != static_cast<float>(fused);
+        }
+        Require(name, "inputs", sensitive > triangles / 8,
+                "too few triangles whose depth depends on fusing");
+        for (const u32 variant : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
+          const bool masked = variant >= 4;
+          for (const bool invariant : {true, false}) {
+            const auto spirv = [&](u32 which) {
+              auto compiled = CompilePosition(
+                  name, {math, which % 4, mesh, masked}, profile);
+              return invariant ? compiled : WithoutInvariant(compiled);
+            };
+            const auto prepass =
+                make_pipeline(spirv(0), mesh, false, vk::CompareOp::eAlways);
+            // Variant 0 has no colour to export: the colour pass's own depth
+            // is compared for the others.
+            u32 lost = 0, depth_wrong = 0, other_wrong = 0;
+            std::vector<u32> depths, colours;
+            if (variant % 4 != 0) {
+              const auto main_spirv = spirv(variant);
+              const auto colour =
+                  make_pipeline(main_spirv, mesh, true, vk::CompareOp::eEqual);
+              const auto own = make_pipeline(main_spirv, mesh, false,
+                                             vk::CompareOp::eAlways);
+              draw(own, colour, mesh, &depths, &colours);
+              for (u32 i = 0; i < triangles; i++) {
+                other_wrong += depths[i] != expected[i];
+                Require(name, "own depth",
+                        std::bit_cast<float>(colours[i * 4 + 1]) == 1.0f,
+                        "a program fails the EQUAL test against its own depth");
+              }
+              draw(prepass, colour, mesh, &depths, &colours);
+              for (u32 i = 0; i < triangles; i++)
+                lost += std::bit_cast<float>(colours[i * 4 + 1]) != 1.0f;
+              m_device.destroyPipeline(colour, nullptr);
+              m_device.destroyPipeline(own, nullptr);
+            } else {
+              draw(prepass, prepass, mesh, &depths, &colours);
+            }
+            for (u32 i = 0; i < triangles; i++)
+              depth_wrong += depths[i] != expected[i];
+            m_device.destroyPipeline(prepass, nullptr);
+            if (lost + depth_wrong + other_wrong != 0) {
+              wrong += std::string(mesh ? " mesh" : " vertex") + " math " +
+                       std::to_string(static_cast<u32>(math)) + " variant " +
+                       std::to_string(variant) +
+                       (invariant ? "" : " without Invariant") + ": lost " +
+                       std::to_string(lost) + ", depth not the guest's " +
+                       std::to_string(depth_wrong) + "/" +
+                       std::to_string(other_wrong) + ";";
+            }
+          }
+        }
+      }
+    }
+    for (const auto view : views)
+      m_device.destroyImageView(view, nullptr);
+    m_device.destroyShaderModule(fragment_module, nullptr);
+    m_device.destroyPipelineLayout(pipeline_layout, nullptr);
+    DestroyImage(&depth);
+    DestroyImage(&target);
+    Require(name, "depth EQUAL pass", wrong.empty(), wrong);
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -81106,6 +81645,11 @@ int main(int argc, char **argv) {
     vulkan.CheckStencilPlaneStorage();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--depth-equal-positions-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckDepthEqualPositions();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--native-depth-htile-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckNativeDepthHtile();
@@ -81548,6 +82092,7 @@ int main(int argc, char **argv) {
   vulkan.CheckLargeSparseImageUpload();
   vulkan.CheckUnifiedTextureCacheFlow();
   vulkan.CheckNativeDepthHtile();
+  vulkan.CheckDepthEqualPositions();
   vulkan.CheckSelectionFeedback();
   vulkan.CheckBindlessSlotImageReuse();
   vulkan.CheckBindlessIntegerTexels();
