@@ -1646,6 +1646,101 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size, bool by_addres
 	return id;
 }
 
+BufferId BufferCache::MoveBuffer(BufferId id, bool own_memory) {
+	const auto begin = m_slot_buffers[id].CpuAddress();
+	const auto size  = m_slot_buffers[id].Size();
+	const auto moved = m_slot_buffers.insert(
+	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, begin,
+	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, size,
+	    m_slot_buffers[id].IsHostReadable(), MemoryReclaim::Rule::DeviceOrNull,
+	    own_memory ? Buffer::Placement::OwnMemory : Buffer::Placement::ExistingBlock);
+	auto& buffer = m_slot_buffers[moved];
+	auto& source = m_slot_buffers[id];
+	if (!buffer.Handle() || buffer.MemoryBlock() == source.MemoryBlock()) {
+		m_slot_buffers.erase(moved);
+		return {};
+	}
+	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
+	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", begin, size);
+	buffer.stream_score = source.stream_score;
+	buffer.bda_use      = source.bda_use;
+	buffer.bda_use_tick = source.bda_use_tick;
+	buffer.bda_new      = source.bda_new;
+	// The range had a buffer all along: an access reported from before the move was made
+	// (NoteBdaAccess).
+	const auto registered_tick    = source.registered_tick;
+	const auto registered_watched = source.registered_watched;
+	JoinOverlap(moved, id, false);
+	// The contents arrive by a GPU copy recorded now.
+	NoteOpenWrite(buffer, moved);
+	Register(moved);
+	buffer.registered_tick    = registered_tick;
+	buffer.registered_watched = registered_watched;
+	return moved;
+}
+
+void BufferCache::CompactBlocks() {
+	if (m_gc_tick < m_compaction_due) {
+		return;
+	}
+	m_compaction_due = m_gc_tick + BlockCompaction::IdleFrames;
+	const auto usage = m_graphics.GameBufferUsage();
+	if (usage.Unused() <= BlockCompaction::MinUnused) {
+		return;
+	}
+	std::vector<BlockCompaction::Item> items;
+	uint64_t                           pooled = 0;
+	items.reserve(m_buffers.size());
+	for (const auto& [address, id]: m_buffers) {
+		const auto& buffer = m_slot_buffers[id];
+		if (buffer.MemoryBlock() != 0) {
+			pooled += buffer.Size();
+			items.push_back({.block      = buffer.MemoryBlock(),
+			                 .block_size = buffer.MemoryBlockSize(),
+			                 .bytes      = buffer.Size(),
+			                 .index      = id.index,
+			                 .type       = buffer.MemoryType()});
+		}
+	}
+	if (!BlockCompaction::Worthwhile(usage, pooled)) {
+		return;
+	}
+	const auto start = std::chrono::steady_clock::now();
+	const auto plan  = BlockCompaction::NextStep(items);
+	bool       left  = false;
+	bool       stuck = false;
+	for (const auto index: plan.items) {
+		const auto& source = m_slot_buffers[BufferId {index}];
+		if (source.bda_watch_tick != 0 && m_gc_tick - source.bda_watch_tick <= BdaWatchTicks) {
+			// The collector retires it soon, or its next access ends the watch.
+			continue;
+		}
+		// Memory of its own is new memory. A move into a gap of another block needs none, so it
+		// goes on without room in the budget, where a freed block counts most.
+		const auto size = source.Size();
+		const auto heap = m_graphics.SampleMemoryHeaps().device;
+		const bool own =
+		    size >= BlockCompaction::OwnMemoryBytes &&
+		    (heap.budget == 0 || heap.usage + size + BlockCompaction::BudgetRoom <= heap.budget);
+		if (!MoveBuffer(BufferId {index}, own)) {
+			stuck = true;
+			continue;
+		}
+		left = true;
+		BlockCompaction::g_moved_buffers.fetch_add(1, std::memory_order_relaxed);
+		BlockCompaction::g_moved_bytes.fetch_add(size, std::memory_order_relaxed);
+	}
+	if (left) {
+		m_compaction_due = m_gc_tick + BlockCompaction::StepFrames;
+	} else if (stuck) {
+		// No gap elsewhere takes what is left in the block.
+		m_compaction_due = m_gc_tick + BlockCompaction::RetryFrames;
+	}
+	BlockCompaction::NoteStep(std::chrono::duration_cast<std::chrono::microseconds>(
+	                              std::chrono::steady_clock::now() - start)
+	                              .count());
+}
+
 bool BufferCache::UploadCpuModified(Buffer& buffer, uint64_t vaddr, uint64_t size,
                                     bool is_written) {
 	std::vector<vk::BufferCopy> copies;

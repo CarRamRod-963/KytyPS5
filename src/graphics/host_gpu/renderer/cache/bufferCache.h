@@ -225,6 +225,9 @@ public:
 	void                   NoteBdaOrderingPoint(uint64_t epoch = BdaSyncQueue::AllEpochs);
 	void                   TakeBdaSync(BdaSyncDue& due);
 	void               RunGarbageCollector();
+	// Once a frame, between command lists: moves buffers out of a nearly empty memory block when
+	// the game buffer blocks hold much unused memory (BlockCompaction).
+	void               CompactBlocks();
 	// Derives the collection marks from the current device memory budget.
 	void UpdateGcMarks();
 	// Times reads of host-readable device memory against GPU copies (--in-place-readbacks Auto),
@@ -312,6 +315,9 @@ private:
 	[[nodiscard]] OverlapResult ResolveOverlaps(uint64_t vaddr, uint64_t size);
 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size, bool by_address);
+	// Creates the buffer again, with its contents: in another existing block of its memory type, or
+	// with memory of its own. Returns no buffer, and keeps the old one, when that has no room.
+	BufferId               MoveBuffer(BufferId id, bool own_memory);
 	void                   Register(BufferId id);
 	void Unregister(BufferId id);
 	template <bool insert>
@@ -551,6 +557,7 @@ private:
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;
+	uint64_t m_compaction_due     = 0; // The collection from which CompactBlocks looks again.
 	// Collections of a dirty buffer that left GPU-dirty bytes behind and were deferred.
 	uint64_t m_gc_deferred = 0;
 	// Shaders read the page table (SynchronizeBda ran), so collection watches buffers first.

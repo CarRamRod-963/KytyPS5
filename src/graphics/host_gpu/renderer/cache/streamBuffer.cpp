@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/emulatorConfig.h"
 #include "common/gpuTiming.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -80,7 +81,7 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
                uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_readable,
-               MemoryReclaim::Rule rule)
+               MemoryReclaim::Rule rule, Placement placement)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
@@ -99,6 +100,13 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
 	                                     ? VkMemoryPropertyFlags {}
 	                                     : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	const bool moved               = placement != Placement::Any;
+	if (moved) {
+		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		allocation_info.flags |= placement == Placement::OwnMemory
+		                             ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT
+		                             : VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+	}
 	const bool want_mapping        = host_readable && usage == MemoryUsage::DeviceLocal;
 	if (want_mapping) {
 		allocation_info.flags |=
@@ -114,23 +122,26 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	const bool device_side = usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Stream;
 	const auto memory_class =
 	    device_side ? MemoryPriority::Class::Pinned : MemoryPriority::Class::Cache;
+	// Without compaction game buffers share the pool of the other pinned allocations.
+	const bool game_buffer =
+	    usage == MemoryUsage::DeviceLocal && cpu_address != 0 && Config::BlockCompactionEnabled();
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
 	auto              pooled_info   = allocation_info;
 	const auto        allocate      = [&] {
 		uint32_t memory_type = UINT32_MAX;
-		if (device_side && graphics.memory_priority_enabled &&
+		if (device_side && (graphics.memory_priority_enabled || game_buffer) &&
 		    vmaFindMemoryTypeIndexForBufferInfo(graphics.allocator, native_info, &allocation_info,
 		                                        &memory_type) != VK_SUCCESS) {
 			memory_type = UINT32_MAX;
 		}
 		pooled_info = allocation_info;
 		graphics.PreparePriorityAllocation(pooled_info, memory_class,
-		                                   device_side ? memory_type : UINT32_MAX);
+		                                   device_side ? memory_type : UINT32_MAX, game_buffer);
 		auto result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, native_info,
 		                                                      &pooled_info, &native_buffer,
 		                                                      &m_allocation, &allocation_result));
-		if (result != vk::Result::eSuccess && pooled_info.pool != nullptr) {
+		if (result != vk::Result::eSuccess && pooled_info.pool != nullptr && !moved) {
 			// The pool could not grow; the default pools may still have room.
 			pooled_info.pool = nullptr;
 			result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, native_info,
@@ -140,7 +151,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		return result;
 	};
 	auto result = allocate();
-	if (result != vk::Result::eSuccess && want_mapping) {
+	if (result != vk::Result::eSuccess && want_mapping && !moved) {
 		// No mappable device-local memory, or no budget left in it: an ordinary device buffer.
 		allocation_info.flags &=
 		    ~(VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
@@ -151,7 +162,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		result = allocate();
 	}
 	if (result != vk::Result::eSuccess) {
-		if (rule != MemoryReclaim::Rule::Any) {
+		if (rule != MemoryReclaim::Rule::Any || moved) {
 			return;
 		}
 		graphics.LogMemoryBudget();
@@ -160,6 +171,19 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	if (device_side) {
 		m_memory =
 		    graphics.TrackAllocation(m_allocation, memory_class, pooled_info.pool != nullptr);
+	}
+
+	if (game_buffer && pooled_info.pool != nullptr) {
+		VmaAllocationInfo2 info {};
+		vmaGetAllocationInfo2(graphics.allocator, m_allocation, &info);
+		const auto type =
+		    graphics.physical_device_memory_properties.memoryTypes[info.allocationInfo.memoryType];
+		if (info.dedicatedMemory == VK_FALSE &&
+		    (type.propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+			m_memory_block      = reinterpret_cast<uint64_t>(info.allocationInfo.deviceMemory);
+			m_memory_block_size = info.blockSize;
+			m_memory_type       = info.allocationInfo.memoryType;
+		}
 	}
 
 	m_buffer = native_buffer;

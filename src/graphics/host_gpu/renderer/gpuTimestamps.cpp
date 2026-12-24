@@ -406,6 +406,17 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			              ", HTile ranges written as expanded %" PRIu64 " (%" PRIu64 " MiB)",
 			              htile.writes, htile.bytes >> 20u);
 			line += htile_counts;
+			// Game buffers moved out of nearly empty memory blocks.
+			char moved_counts[160];
+			std::snprintf(moved_counts, sizeof(moved_counts),
+			              ", game buffers moved to empty a block %" PRIu64 " (%" PRIu64
+			              " MiB, longest step %.1f ms)",
+			              BlockCompaction::g_moved_buffers.load(std::memory_order_relaxed),
+			              BlockCompaction::g_moved_bytes.load(std::memory_order_relaxed) >> 20u,
+			              static_cast<double>(
+			                  BlockCompaction::g_longest_step.load(std::memory_order_relaxed)) /
+			                  1000.0);
+			line += moved_counts;
 			// Color targets whose memory the guest CPU wrote, and the clears their stale
 			// descriptors then neither expanded in guest memory nor applied.
 			const auto owners = MetadataOwnership::Read();

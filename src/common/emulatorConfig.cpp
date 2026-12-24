@@ -309,6 +309,10 @@ bool SelectionFeedbackEnabled() {
 	return g_config->selection_feedback;
 }
 
+bool BlockCompactionEnabled() {
+	return g_config->block_compaction;
+}
+
 bool GpuCheckpointsEnabled() {
 	return g_config->gpu_checkpoints;
 }

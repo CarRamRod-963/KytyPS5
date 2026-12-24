@@ -52,12 +52,19 @@ enum class BdaUse : uint8_t { Unread, Read, Probed };
 
 class Buffer {
 public:
+	// Where a game buffer that replaces another one goes, to empty the memory block that one
+	// shares (BufferCache::MoveBuffer).
+	enum class Placement : uint8_t { Any, ExistingBlock, OwnMemory };
+
 	// A host-readable device buffer is placed in device-local memory the host can map (resizable
 	// BAR) when the device has such memory and budget for it, and stays persistently mapped; it
 	// falls back to ordinary device-local memory otherwise (IsHostReadable() tells which).
+	// With a `placement` other than Any it goes there, in memory of the asked kind, or the buffer
+	// is left without a handle, whatever `rule` says.
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
-	       bool host_readable = false, MemoryReclaim::Rule rule = MemoryReclaim::Rule::Any);
+	       bool host_readable = false, MemoryReclaim::Rule rule = MemoryReclaim::Rule::Any,
+	       Placement placement = Placement::Any);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -82,6 +89,11 @@ public:
 		EXIT_IF(m_device_address == 0);
 		return m_device_address;
 	}
+	// The device-memory block the buffer shares with other game buffers; 0 without one (memory of
+	// its own, system memory, or not a game buffer).
+	[[nodiscard]] uint64_t           MemoryBlock() const noexcept { return m_memory_block; }
+	[[nodiscard]] uint64_t           MemoryBlockSize() const noexcept { return m_memory_block_size; }
+	[[nodiscard]] uint32_t           MemoryType() const noexcept { return m_memory_type; }
 	[[nodiscard]] uint64_t           Offset(uint64_t address) const noexcept {
 		return address - m_cpu_address;
 	}
@@ -146,6 +158,9 @@ private:
 	vk::Buffer                    m_buffer     = nullptr;
 	VmaAllocation                 m_allocation = nullptr;
 	MemoryPriority::Object*       m_memory         = nullptr;
+	uint64_t                      m_memory_block      = 0;
+	uint64_t                      m_memory_block_size = 0;
+	uint32_t                      m_memory_type       = 0;
 	uint64_t                      m_size;
 	uint32_t                      m_directory_handle = UINT32_MAX;
 	bool                          m_coherent = false;

@@ -152,6 +152,8 @@ struct ConfigOptions {
 	bool power_throttling_opt_out = true;
 	// GPU-selected texture tables bind long unselected candidates as null descriptors.
 	bool                   selection_feedback              = true;
+	// Game buffers move out of nearly empty blocks of device memory, so that those can be freed.
+	bool                   block_compaction                = true;
 	// VK_NV_device_diagnostic_checkpoints markers before each draw and dispatch, so that a lost
 	// device names the last commands the GPU reached.
 	bool                   gpu_checkpoints                 = false;
@@ -328,6 +330,7 @@ bool     GpuCoreReservationEnabled();
 bool                  GpuThreadPriorityEnabled();
 bool                  PowerThrottlingOptOutEnabled();
 bool     SelectionFeedbackEnabled();
+bool     BlockCompactionEnabled();
 bool     GpuCheckpointsEnabled();
 bool     LazyBdaSyncEnabled();
 bool                  GpuIdleSubmitEnabled();

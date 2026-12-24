@@ -304,7 +304,10 @@ static void PrintUsage() {
 	::printf(
 	    "  --no-selection-feedback             Bind every candidate texture of GPU-selected\n"
 	    "                                       descriptor tables, also the ones the shaders\n"
-	    "                                       have not selected for a while.\n");
+	    "                                       have not selected for a while.\n"
+	    "  --no-block-compaction               Leave game buffers in the block of device\n"
+	    "                                       memory they were created in, also when it is\n"
+	    "                                       nearly empty otherwise.\n");
 	::printf(
 	    "  --gpu-checkpoints                    Record a GPU checkpoint before each draw and\n"
 	    "                                       dispatch: a lost device names the last commands\n"
@@ -530,6 +533,7 @@ static constexpr Flag FLAGS[] = {
     {"--no-over-limit-collection", &ConfigOptions::over_limit_collection, false},
     {"--skip-overwritten-textures", &ConfigOptions::skip_overwritten_textures},
     {"--no-skip-overwritten-textures", &ConfigOptions::skip_overwritten_textures, false},
+    {"--no-block-compaction", &ConfigOptions::block_compaction, false},
     {"--gpu-checkpoints", &ConfigOptions::gpu_checkpoints},
     {"--no-gpu-checkpoints", &ConfigOptions::gpu_checkpoints, false},
     {"--lazy-bda-sync", &ConfigOptions::lazy_bda_sync},

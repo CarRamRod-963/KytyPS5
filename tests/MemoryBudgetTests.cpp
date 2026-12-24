@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/blockCompaction.h"
 #include "graphics/host_gpu/memoryBudget.h"
 #include "graphics/host_gpu/memoryReclaim.h"
 
@@ -5,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
@@ -345,12 +347,89 @@ void TestReclaim() {
 
 } // namespace
 
+// Which game buffers move so that a nearly empty memory block can be freed.
+void TestBlockCompaction() {
+  namespace Compaction = Libs::Graphics::BlockCompaction;
+  using Compaction::Item;
+  using Compaction::NextStep;
+  using Compaction::Worthwhile;
+  constexpr uint64_t block = 64 * MiB;
+  Check(!Worthwhile({block * 3, block, 3}, block),
+        "two unused blocks are kept as room");
+  Check(Worthwhile({block * 4, block, 4}, block), "three unused blocks");
+  Check(!Worthwhile({block * 23, block * 20, 23}, block * 20),
+        "a quarter of a large pool may stay unused");
+  Check(!Worthwhile({block, block * 2, 1}, 0),
+        "more allocated than the blocks hold");
+
+  Check(NextStep({}).items.empty(), "nothing to move");
+  // Block 7 holds 2 MiB, block 8 half its size, block 9 most of it.
+  std::vector<Item> items{{8, block, 32 * MiB, 1},
+                          {7, block, MiB, 2},
+                          {9, block, 50 * MiB, 3},
+                          {7, block, MiB, 4}};
+  auto plan = NextStep(items);
+  Check(plan.block == 7 && plan.items == std::vector<uint32_t>({2, 4}) &&
+            plan.bytes == 2 * MiB,
+        "the emptiest block is emptied");
+  // A small block with little in it is still where the allocator goes first.
+  Check(NextStep(std::vector<Item>{{7, 8 * MiB, MiB, 1},
+                                   {8, block, 2 * MiB, 2},
+                                   {9, block, 60 * MiB, 3}})
+                .block == 8,
+        "the block with the most free memory, not the fewest bytes");
+  Check(NextStep(std::vector<Item>{{7, block, MiB, 1}}).items.empty(),
+        "a single block has nowhere to go");
+  Check(NextStep(std::vector<Item>{{7, block, 40 * MiB, 1},
+                                   {8, block, 42 * MiB, 2},
+                                   {9, block, 42 * MiB, 3},
+                                   {10, block, 42 * MiB, 4},
+                                   {11, block, 42 * MiB, 5}})
+            .items.empty(),
+        "a block more than half full stays");
+  Check(NextStep(std::vector<Item>{{7, block, 20 * MiB, 1},
+                                   {8, block, 30 * MiB, 2}})
+            .items.empty(),
+        "the other blocks lack room for twice the contents");
+
+  // Blocks of another memory type offer no room; each type is judged alone.
+  Check(NextStep(std::vector<Item>{{7, block, MiB, 1, 1},
+                                   {8, block, 2 * MiB, 2, 4}})
+            .items.empty(),
+        "no room in the block's memory type");
+  Check(NextStep(std::vector<Item>{{7, block, MiB, 1, 1},
+                                   {8, block, 2 * MiB, 2, 4},
+                                   {9, block, 50 * MiB, 3, 4}})
+                .block == 8,
+        "the memory type with room");
+
+  // One step moves a bounded amount, but always at least one buffer.
+  items = {{8, 512 * MiB, 480 * MiB, 0}, {9, 512 * MiB, 480 * MiB, 0}};
+  for (uint32_t i = 1; i <= 200; i++) {
+    items.push_back({7, block, MiB / 32, i});
+  }
+  Check(NextStep(items).items.size() == Compaction::StepBuffers,
+        "buffers of a step");
+  items.resize(2);
+  for (uint32_t i = 1; i <= 3; i++) {
+    items.push_back({7, block, 9 * MiB, i});
+  }
+  plan = NextStep(items);
+  Check(plan.items == std::vector<uint32_t>({1}) && plan.bytes == 9 * MiB,
+        "bytes of a step");
+  items.resize(2);
+  items.push_back({7, block, 20 * MiB, 5});
+  Check(NextStep(items).items == std::vector<uint32_t>({5}),
+        "a buffer larger than a step moves alone");
+}
+
 int main() {
   TestReclaim();
   TestLimit();
   TestMarks();
   TestMonitor();
   TestLostAccessReport();
+  TestBlockCompaction();
   std::printf("MemoryBudgetTests: all tests passed\n");
   return 0;
 }

@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/blockCompaction.h"
 #include "graphics/host_gpu/commandLog.h"
 #include "graphics/host_gpu/deviceAddressDirectory.h"
 #include "graphics/host_gpu/memoryBudget.h"
@@ -229,8 +230,13 @@ struct GraphicContext {
 	// PreparePriorityAllocation fills `info` for an allocation of the class whose memory type is
 	// `memory_type` (UINT32_MAX when unknown: the default pools); TrackAllocation registers the
 	// allocation's memory object, UntrackAllocation must run before the allocation is freed.
+	// Game buffers get pools of their own: their blocks hold nothing but buffers the cache can
+	// move, so that it can empty one (BlockCompaction).
 	void PreparePriorityAllocation(VmaAllocationCreateInfo& info,
-	                               MemoryPriority::Class memory_class, uint32_t memory_type);
+	                               MemoryPriority::Class memory_class, uint32_t memory_type,
+	                               bool game_buffer = false);
+	// The device-local memory of the game buffer pools.
+	[[nodiscard]] BlockCompaction::Usage GameBufferUsage();
 	[[nodiscard]] MemoryPriority::Object*
 	     TrackAllocation(VmaAllocation allocation, MemoryPriority::Class memory_class, bool pooled);
 	void UntrackAllocation(MemoryPriority::Object* object, MemoryPriority::Class memory_class);
@@ -277,6 +283,7 @@ struct GraphicContext {
 	MemoryPriority::Tracker                  memory_priority;
 	std::mutex                               priority_pools_mutex;
 	std::array<VmaPool, VK_MAX_MEMORY_TYPES> priority_pools {};
+	std::array<VmaPool, VK_MAX_MEMORY_TYPES> game_buffer_pools {};
 
 	uint32_t screen_width  = 0;
 	uint32_t screen_height = 0;

@@ -316,6 +316,18 @@ struct BufferCacheTestAccess {
     cache.ServeGuestReadbacks({&request, 1});
   }
 
+  static BufferId MoveBuffer(BufferCache &cache, BufferId id, bool own_memory) {
+    return cache.MoveBuffer(id, own_memory);
+  }
+
+  static void DeleteBuffer(BufferCache &cache, uint64_t address) {
+    const auto id = cache.m_buffers.at(address);
+    const auto &buffer = cache.m_slot_buffers[id];
+    cache.m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(),
+                                                   buffer.Size());
+    cache.DeleteBuffer(id);
+  }
+
   static void SetGarbageCollectionThresholds(BufferCache &cache,
                                              uint64_t trigger,
                                              uint64_t critical) {
@@ -10471,6 +10483,201 @@ public:
             LibKernel::Memory::KernelReleaseDirectMemory(direct, 2 * page) == 0,
         "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // BufferCache::CompactBlocks: many game buffers fill several memory blocks,
+  // most of them go away, and the rest move together with their contents until
+  // the blocks they leave are freed.
+  void CheckBlockCompaction() {
+    constexpr const char *name = "BlockCompaction";
+    constexpr uint64_t size = 512u << 10u;
+    constexpr uint64_t count = 640;
+    constexpr uint64_t keep = 16; // Every 16th buffer stays.
+    // The last part of the range is one buffer, too large to look for a gap.
+    constexpr uint64_t large_size = 16 * size;
+    constexpr uint64_t small_count = count - 16;
+    static_assert(large_size >= BlockCompaction::OwnMemoryBytes);
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), count * size,
+                page, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(
+                    &mapped, count * size, 0x3, 0, direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      context.MapMemory(base, count * size);
+      constexpr auto never = std::numeric_limits<uint64_t>::max();
+      BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, never,
+                                                            never);
+      const auto large = base + small_count * size;
+      for (uint64_t i = 0; i < small_count; i++) {
+        (void)cache.FindBuffer(base + i * size, size);
+      }
+      const auto large_id = cache.FindBuffer(large, large_size);
+      Require(name, "large buffer",
+              cache.GetBuffer(large_id).MemoryBlock() != 0,
+              "the large buffer did not share a block");
+      // Moves fill what room the last block has and are refused then, instead
+      // of adding a block or leaving the pool; a refused move changes nothing.
+      const auto full = m_runtime_context.GameBufferUsage();
+      for (uint64_t i = 0;; i++) {
+        Require(name, "gaps", i < small_count, "full blocks took every move");
+        const auto address = base + i * size;
+        const auto id = cache.FindBuffer(address, size);
+        const bool readable = cache.GetBuffer(id).IsHostReadable();
+        const auto moved = BufferCacheTestAccess::MoveBuffer(cache, id, false);
+        const auto now = cache.FindBuffer(address, size);
+        Require(name, "no new block",
+                m_runtime_context.GameBufferUsage().block_count ==
+                    full.block_count,
+                "a move into the shared blocks added one");
+        Require(name, "moved buffer", now == (moved ? moved : id),
+                "the range lost its buffer");
+        if (!moved) {
+          break;
+        }
+        Require(name, "same kind of memory",
+                cache.GetBuffer(now).MemoryBlock() != 0 &&
+                    cache.GetBuffer(now).IsHostReadable() == readable,
+                "a moved buffer left the shared blocks or the host's window");
+      }
+      for (uint64_t i = 0; i < small_count; i++) {
+        if (i % keep == 0) {
+          // Contents only the GPU holds.
+          auto [buffer, offset] =
+              cache.ObtainBuffer(base + i * size, size, true, false);
+          buffer->Fill(offset, size, 0x5107ac00u + static_cast<uint32_t>(i));
+        } else {
+          BufferCacheTestAccess::DeleteBuffer(cache, base + i * size);
+        }
+      }
+      scheduler.Finish();
+      // Guest stores no buffer has taken yet: the moved buffers must.
+      constexpr uint64_t stored = 5 * keep;
+      const auto stored_address = base + stored * size;
+      // Without a resizable BAR only the first buffers fit the host's window,
+      // and one may have got memory of its own when that was full.
+      std::vector<bool> host_readable;
+      std::vector<bool> shared;
+      for (uint64_t i = 0; i < small_count; i += keep) {
+        const auto &buffer =
+            cache.GetBuffer(cache.FindBuffer(base + i * size, size));
+        host_readable.push_back(buffer.IsHostReadable());
+        shared.push_back(buffer.MemoryBlock() != 0);
+      }
+      BufferCacheTestAccess::ReadBack(cache, stored_address, size);
+      cache.InvalidateMemory(stored_address, 4);
+      *reinterpret_cast<uint32_t *>(stored_address) = 0x57023eu;
+      const auto before = m_runtime_context.GameBufferUsage();
+      Require(name, "scattered", before.block_count >= 4,
+              "the buffers did not fill several blocks");
+      for (uint32_t i = 0; i < 200; i++) {
+        cache.RunGarbageCollector();
+        cache.CompactBlocks();
+        scheduler.Finish();
+      }
+      // The page table maps every range to its buffer's new place.
+      auto entries =
+          CreateHostBuffer(name, sizeof(vk::DeviceAddress),
+                           vk::BufferUsageFlagBits::eTransferDst, {});
+      for (uint64_t i = 0; i < small_count; i += keep) {
+        const auto address = base + i * size;
+        const auto &buffer = cache.GetBuffer(cache.FindBuffer(address, size));
+        auto command = scheduler.Current().Handle();
+        const vk::MemoryBarrier written{
+            .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                vk::PipelineStageFlagBits::eTransfer, {}, 1,
+                                &written, 0, nullptr, 0, nullptr);
+        const vk::BufferCopy copy{BufferCache::PageIndex(address) *
+                                      sizeof(vk::DeviceAddress),
+                                  0, entries.size};
+        command.copyBuffer(cache.GetBdaPageTableBuffer()->Handle(),
+                           entries.buffer, 1, &copy);
+        const vk::MemoryBarrier copied{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eHostRead};
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                vk::PipelineStageFlagBits::eHost, {}, 1,
+                                &copied, 0, nullptr, 0, nullptr);
+        scheduler.Finish();
+        const auto words = ReadBuffer(name, entries, 2);
+        const auto entry = words[0] | (uint64_t{words[1]} << 32u);
+        Require(name, "page table",
+                (entry & ~uint64_t{BufferCache::BdaWatchBit}) ==
+                    buffer.BufferDeviceAddress(),
+                "the page table does not map a moved buffer");
+        Require(name, "host readable",
+                buffer.IsHostReadable() == host_readable[i / keep],
+                "a move changed whether the host reads the buffer in place");
+        Require(name, "shared", (buffer.MemoryBlock() != 0) == shared[i / keep],
+                "a small buffer left the shared blocks");
+      }
+      DestroyBuffer(&entries);
+      const auto after = m_runtime_context.GameBufferUsage();
+      std::printf("[gpu]     %s: %u blocks (%llu MiB) -> %u (%llu MiB)\n", name,
+                  before.block_count,
+                  static_cast<unsigned long long>(before.blocks >> 20u),
+                  after.block_count,
+                  static_cast<unsigned long long>(after.blocks >> 20u));
+      Require(name, "freed",
+              after.blocks + 128 * BlockCompaction::MiB <= before.blocks &&
+                  after.Unused() <= BlockCompaction::MinUnused &&
+                  before.Unused() > 2 * BlockCompaction::MinUnused &&
+                  after.allocations == before.allocations,
+              "the nearly empty blocks were not freed");
+      const auto kept_id = cache.FindBuffer(large, large_size);
+      const auto large_own =
+          cache.GetBuffer(kept_id).MemoryBlock() == 0
+              ? kept_id
+              : BufferCacheTestAccess::MoveBuffer(cache, kept_id, true);
+      Require(name, "own memory",
+              large_own && cache.GetBuffer(large_own).MemoryBlock() == 0,
+              "the large buffer still keeps a block");
+      (void)cache.ObtainBuffer(stored_address, size, true, false);
+      // The host reads the first one right after its move: not before the copy.
+      BufferCacheTestAccess::InPlaceLimit(cache) = size;
+      Require(name, "own memory move",
+              static_cast<bool>(BufferCacheTestAccess::MoveBuffer(
+                  cache, cache.FindBuffer(base, size), true)),
+              "no memory of its own for a small buffer");
+      for (uint64_t i = 0; i < small_count; i += keep) {
+        BufferCacheTestAccess::ReadBack(cache, base + i * size, size);
+        const auto *words = reinterpret_cast<const uint32_t *>(base + i * size);
+        const uint32_t first = i == stored ? 1u : 0u;
+        Require(name, "guest store", first == 0 || words[0] == 0x57023eu,
+                "a moved buffer lost a guest store");
+        Require(name, "contents",
+                std::all_of(words + first, words + size / sizeof(uint32_t),
+                            [&](uint32_t word) {
+                              return word ==
+                                     0x5107ac00u + static_cast<uint32_t>(i);
+                            }),
+                "a moved buffer lost the bytes the GPU wrote");
+      }
+      std::printf("[gpu]     %-32s ok\n", name);
+      context.UnmapMemory(base, count * size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, count * size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(
+                    direct, count * size) == 0,
+            "guest allocation release failed");
   }
 
   // Lazy BDA synchronization (BufferCache::SetLazyBdaSync): a buffer only
@@ -42617,6 +42824,8 @@ private:
 
     VmaAllocatorCreateInfo allocator_info{};
     allocator_info.instance = m_instance;
+    allocator_info.preferredLargeHeapBlockSize =
+        MemoryBudget::AllocatorBlockSize;
     allocator_info.physicalDevice = m_physical_device;
     allocator_info.device = m_device;
     allocator_info.pVulkanFunctions = &functions;
@@ -83634,6 +83843,7 @@ int main(int argc, char **argv) {
     vulkan.CheckFaultRecordsOverflow();
     vulkan.CheckBdaWatchedEviction();
     vulkan.CheckBdaAgeCollection();
+    vulkan.CheckBlockCompaction();
     vulkan.CheckLazyBdaSync();
     RunCase(&vulkan, BvhWatchedPageLoads());
     return 0;
@@ -83654,6 +83864,7 @@ int main(int argc, char **argv) {
     vulkan.CheckBufferCacheDirtyGarbageCollection();
     vulkan.CheckBdaWatchedEviction();
     vulkan.CheckBdaAgeCollection();
+    vulkan.CheckBlockCompaction();
     vulkan.CheckLazyBdaSync();
     return 0;
   }
@@ -83945,6 +84156,7 @@ int main(int argc, char **argv) {
   vulkan.CheckFaultRecordsOverflow();
   vulkan.CheckBdaWatchedEviction();
   vulkan.CheckBdaAgeCollection();
+  vulkan.CheckBlockCompaction();
   vulkan.CheckLazyBdaSync();
   vulkan.CheckBatchedUploads();
   vulkan.CheckScatteredUploads();

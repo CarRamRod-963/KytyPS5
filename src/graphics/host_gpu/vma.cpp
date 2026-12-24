@@ -74,10 +74,12 @@ void GraphicContext::DestroyAllocator() {
 		return;
 	}
 	DestroyRecycledImages();
-	for (auto& pool: priority_pools) {
-		if (pool != nullptr) {
-			vmaDestroyPool(allocator, pool);
-			pool = nullptr;
+	for (auto* pools: {&priority_pools, &game_buffer_pools}) {
+		for (auto& pool: *pools) {
+			if (pool != nullptr) {
+				vmaDestroyPool(allocator, pool);
+				pool = nullptr;
+			}
 		}
 	}
 	vmaDestroyAllocator(allocator);
@@ -120,8 +122,8 @@ uint64_t GraphicContext::TrimRecycledImages(uint64_t bytes) {
 
 void GraphicContext::PreparePriorityAllocation(VmaAllocationCreateInfo& info,
                                                MemoryPriority::Class    memory_class,
-                                               uint32_t                 memory_type) {
-	if (!memory_priority_enabled) {
+                                               uint32_t memory_type, bool game_buffer) {
+	if (!memory_priority_enabled && !game_buffer) {
 		return;
 	}
 	// Only dedicated allocations use it; the others take the priority of their block.
@@ -130,7 +132,7 @@ void GraphicContext::PreparePriorityAllocation(VmaAllocationCreateInfo& info,
 		return;
 	}
 	std::scoped_lock lock(priority_pools_mutex);
-	auto&            pool = priority_pools[memory_type];
+	auto& pool = game_buffer ? game_buffer_pools[memory_type] : priority_pools[memory_type];
 	if (pool == nullptr) {
 		VmaPoolCreateInfo pool_info {};
 		pool_info.memoryTypeIndex = memory_type;
@@ -144,6 +146,24 @@ void GraphicContext::PreparePriorityAllocation(VmaAllocationCreateInfo& info,
 		}
 	}
 	info.pool = pool;
+}
+
+BlockCompaction::Usage GraphicContext::GameBufferUsage() {
+	BlockCompaction::Usage usage {};
+	std::scoped_lock       lock(priority_pools_mutex);
+	for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; type++) {
+		if (game_buffer_pools[type] == nullptr ||
+		    !(physical_device_memory_properties.memoryTypes[type].propertyFlags &
+		      vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+			continue;
+		}
+		VmaStatistics statistics {};
+		vmaGetPoolStatistics(allocator, game_buffer_pools[type], &statistics);
+		usage.blocks += statistics.blockBytes;
+		usage.allocations += statistics.allocationBytes;
+		usage.block_count += statistics.blockCount;
+	}
+	return usage;
 }
 
 MemoryPriority::Object* GraphicContext::TrackAllocation(VmaAllocation         allocation,

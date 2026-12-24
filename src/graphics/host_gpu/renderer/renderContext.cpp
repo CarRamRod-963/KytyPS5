@@ -447,6 +447,9 @@ void RenderContext::RunGarbageCollector() {
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();
 	m_buffer_cache.RunGarbageCollector();
+	if (Config::BlockCompactionEnabled()) {
+		m_buffer_cache.CompactBlocks();
+	}
 	if (m_ray_tracing) {
 		m_ray_tracing->RunGarbageCollector();
 	}
