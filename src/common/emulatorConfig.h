@@ -47,6 +47,7 @@ enum class InPlaceReadbacks { Auto, On, Off };
 enum class MeshLayerWindows { Auto, On, Off };
 // --memory-reclaim: free images the frame has not used when device memory has no room for a game
 // buffer (Buffers) or for any image or game buffer (Failure), before it would go to host memory.
+// Nothing happens while the driver finds memory.
 enum class MemoryReclaim { Off, Buffers, Failure };
 
 using Keymap = std::vector<std::string>;
@@ -172,7 +173,7 @@ struct ConfigOptions {
 	bool                   emulate_wave64                  = false;
 	MaximalReconvergence   maximal_reconvergence           = MaximalReconvergence::Auto;
 	InPlaceReadbacks       in_place_readbacks              = InPlaceReadbacks::Auto;
-	MemoryReclaim          memory_reclaim                  = MemoryReclaim::Off;
+	MemoryReclaim          memory_reclaim                  = MemoryReclaim::Failure;
 	// VK_EXT_memory_priority and VK_EXT_pageable_device_local_memory where available.
 	bool                   pageable_memory                 = true;
 	// The texture cache frees images at once while usage is above the device memory limit.

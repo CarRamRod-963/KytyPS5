@@ -272,7 +272,7 @@ static void PrintUsage() {
 	    "                                       device memory left, free images the frame has\n"
 	    "                                       not used before a game buffer (Buffers) or any\n"
 	    "                                       allocation (Failure) goes to system memory.\n"
-	    "                                       Default: Off.\n"
+	    "                                       Default: Failure.\n"
 	    "  --no-pageable-memory                 Do not use Vulkan's memory priorities and\n"
 	    "                                       pageable device memory.\n"
 	    "  --no-over-limit-collection           Do not free textures at once while device memory\n"

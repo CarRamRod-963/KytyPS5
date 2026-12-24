@@ -352,6 +352,23 @@ TEST(EmulatorConfig, NarrowReadbacksFollowGuestThreadCopiesUnlessChosen) {
 	EXPECT_FALSE(Config::NarrowReadbacks(options));
 }
 
+TEST(EmulatorConfig, MemoryReclaimRunsAfterRefusedAllocationsUnlessTurnedOff) {
+	EXPECT_EXIT(
+	    {
+		    Config::Initialize();
+		    Config::Load(Config::ConfigOptions {});
+		    const bool default_ok = Config::GetMemoryReclaim() == Config::MemoryReclaim::Failure &&
+		                            Config::PageableMemoryEnabled() &&
+		                            Config::OverLimitCollectionEnabled();
+		    Config::ConfigOptions options;
+		    options.memory_reclaim = Config::MemoryReclaim::Off;
+		    Config::Load(options);
+		    const bool off_ok = Config::GetMemoryReclaim() == Config::MemoryReclaim::Off;
+		    std::_Exit(default_ok && off_ok ? 0 : 1);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
+
 TEST(StringUtils, PathRoundTripsUtf8) {
 	constexpr std::string_view Utf8 = "dir/\xc3\xa9-\xe6\x97\xa5.bin";
 	EXPECT_EQ(Common::PathToString(Common::PathFromUtf8(Utf8)), Utf8);

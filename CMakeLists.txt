@@ -1190,6 +1190,8 @@ if(BUILD_TESTING)
 	add_test(NAME emulator_memory_reclaim_cli
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --memory-reclaim failure
 	                 --no-pageable-memory --no-over-limit-collection)
+	add_test(NAME emulator_memory_reclaim_off
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --memory-reclaim off)
 	add_test(NAME emulator_memory_reclaim_invalid
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --memory-reclaim budget)
 	set_tests_properties(emulator_memory_reclaim_invalid PROPERTIES WILL_FAIL TRUE)
