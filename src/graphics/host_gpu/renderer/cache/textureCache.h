@@ -442,6 +442,12 @@ private:
 	// Copies the texels of the copy's source into it again if the source was written natively
 	// since, or the copy lost them. A copy whose source went away becomes an ordinary image.
 	void RefreshTextureCopy(ImageId copy);
+	// An image that took the texels of another image of the same color metadata continues that
+	// image's history of it (Image::metadata_read_sequence): a clear code read before the texels
+	// were written is stale for them in either image. Without it the lookup that made the copy
+	// applied the code to it (Saros' half-resolution shadow mask, copied for a new extent while
+	// the dynamic resolution steps: the character was lit without its shadow for one frame).
+	static void InheritColorMetadata(Image& image, const Image& source);
 	// A texture request of another layout over `cached` reads the bytes `cached` reads: guest
 	// memory's, which no GPU write to the image replaced. Both can be images at once.
 	[[nodiscard]] static bool SharesGuestBytes(BindingType binding, const Image& cached);

@@ -1541,6 +1541,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 		             static_cast<uint32_t>(view.layer));
 	} else {
 		CopyImage(expanded_id, source_id);
+		InheritColorMetadata(m_slot_images[expanded_id], m_slot_images[source_id]);
 	}
 	FreeImage(source_id);
 	return expanded_id;
@@ -1632,6 +1633,7 @@ void TextureCache::RefreshTextureCopy(ImageId copy_id) {
 	// The texels are the source's: the copy is never downloaded nor counted as holding them.
 	target.ClearGpuModified();
 	target.copied_write_sequence = source.native_write_sequence;
+	InheritColorMetadata(target, source);
 	if (again) {
 		ExtentReport::Add(ExtentReport::Count::TextureCopyRefreshed);
 	}
@@ -1830,6 +1832,20 @@ TextureCache::WrittenBackMetadata
 TextureCache::WrittenBackMetadata::Of(const Image& image) noexcept {
 	return {image.native_write_sequence, image.metadata_read_sequence,
 	        image.metadata_write_sequence, image.unexpanded_clear};
+}
+
+void TextureCache::InheritColorMetadata(Image& image, const Image& source) {
+	const auto& metadata = image.info.metadata;
+	if ((metadata.kind != ImageMetadataKind::Dcc && metadata.kind != ImageMetadataKind::Cmask) ||
+	    metadata.kind != source.info.metadata.kind ||
+	    metadata.range.address != source.info.metadata.range.address) {
+		return;
+	}
+	image.native_write_sequence =
+	    std::max(image.native_write_sequence, source.native_write_sequence);
+	image.metadata_read_sequence  = source.metadata_read_sequence;
+	image.metadata_write_sequence = source.metadata_write_sequence;
+	image.unexpanded_clear        = source.unexpanded_clear;
 }
 
 void TextureCache::NoteWrittenBack(const GuestRange& range, uint64_t tick,

@@ -29077,6 +29077,66 @@ public:
                       std::vector<u32>{0u},
               "a clear written after the write-back was not applied");
 
+      // While the resolution steps, a narrower texture of the same surface
+      // reads a copy of the rendered image. The key is as stale for the copy
+      // (Saros' shadow mask was wiped in it for one frame), and a new clear
+      // reaches it.
+      auto narrow = descriptor;
+      narrow.fields[2] = 0x000fc00eu; // 60 texels wide
+      const auto bind_as = [&](const ShaderTextureResource &fields) {
+        std::copy_n(fields.fields, 8, value.dwords.begin());
+        return bind();
+      };
+      const auto paint = [&](ImageId id) {
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, painted);
+        cache.MarkGpuWritten(id);
+      };
+      paint(third);
+      const auto copy = bind_as(narrow);
+      Require(name, "copy beside",
+              copy != third && cache.GetImage(copy).backing.extent ==
+                                   vk::Extent3D{60, 64, 1},
+              "a narrower texture did not get a copy of its extent");
+      Require(name, "copy kept",
+              ReadCachedTexel(name, context, copy, {59, 63, 0}) ==
+                      std::vector<u32>{painted_bits} &&
+                  bind() == copy &&
+                  ReadCachedTexel(name, context, copy, {59, 63, 0}) ==
+                      std::vector<u32>{painted_bits},
+              "a copy of the rendered image applied the stale clear key");
+      WriteMetadata(context, dcc_address, page, 0);
+      Require(name, "new clear of the copy",
+              bind() == copy &&
+                  ReadCachedTexel(name, context, copy, {59, 63, 0}) ==
+                      std::vector<u32>{0u},
+              "a clear written after the copy was not applied to it");
+
+      // A wider texture takes a rendered narrower image over: the same.
+      RenderExecutorTestAccess::ResetBindings(executor);
+      TextureCacheTestAccess::ConfigureGarbageCollection(
+          cache, std::array{third, copy}, 100, UINT64_MAX);
+      TextureCacheTestAccess::CollectOverLimit(cache, 1ull << 40u, 0);
+      const auto freed_tick = scheduler.CurrentTick();
+      scheduler.Finish();
+      scheduler.WaitPriorityOperations(freed_tick);
+      Require(name, "both freed",
+              !TextureCacheTestAccess::Contains(cache, third) &&
+                  !TextureCacheTestAccess::Contains(cache, copy),
+              "the collection did not free the image and its copy");
+      WriteMetadata(context, dcc_address, page, 0);
+      const auto slim = bind_as(narrow);
+      paint(slim);
+      const auto grown = bind_as(descriptor);
+      Require(name, "taken over",
+              grown != slim &&
+                  !TextureCacheTestAccess::Contains(cache, slim) &&
+                  ReadCachedTexel(name, context, grown, {59, 63, 0}) ==
+                      std::vector<u32>{painted_bits},
+              "an image that took a rendered one over applied the stale clear "
+              "key");
+
       RenderExecutorTestAccess::ResetBindings(executor);
       context.UnmapMemory(base, 2 * page);
       scheduler.Finish();
