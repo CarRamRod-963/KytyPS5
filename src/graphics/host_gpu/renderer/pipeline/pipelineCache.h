@@ -117,6 +117,18 @@ struct DrawRenderState {
 	}
 };
 
+// Receives what a precompile build translates, on the thread that builds: the program once it is
+// translated, then its module. Neither is called for a program that cannot be built.
+class TranslationSink {
+public:
+	virtual ~TranslationSink() = default;
+
+	virtual void Translated(const ShaderRecompiler::IR::Program& program)       = 0;
+	virtual void Compiled(const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	                      const ShaderRecompiler::IR::CompiledShaderInfo&     program,
+	                      std::span<const uint32_t> spirv, uint64_t spirv_hash) = 0;
+};
+
 // The owning renderer serializes access, including saves while the GPU is running.
 class PipelineCache {
 public:
@@ -183,6 +195,15 @@ public:
 		uint64_t missed  = 0;
 	};
 	[[nodiscard]] ProgramPreparationCounts GetProgramPreparationCounts() const;
+	// What the background builds translated for programs no preparation covers (pipeline lists):
+	// once StartProgramPreparation ran, the first use of such a program takes it as well.
+	struct KeptTranslationCounts {
+		uint64_t kept    = 0; // modules
+		uint64_t dropped = 0; // modules nobody had needed when the memory limit was reached
+		uint64_t taken   = 0; // modules taken at a first use
+		uint64_t plans   = 0; // programs whose resource plan was taken at their first use
+	};
+	[[nodiscard]] KeptTranslationCounts GetKeptTranslationCounts() const;
 	// The process is about to end on purpose: running precompile builds are recorded as
 	// interrupted (PrecompileAttempts::Interrupt), not as builds that ended the process, and
 	// builds that have not reached their driver call stop there.
@@ -258,6 +279,9 @@ private:
 
 	// Waits until the program preparation has no queued or running translation (tests).
 	void WaitForProgramPreparation();
+
+	// The SPIR-V words kept for first uses (tests).
+	void SetKeptTranslationLimit(size_t words);
 
 	// The helpers' jobs (tests); null when the lookahead is off.
 	[[nodiscard]] ResourceLookahead* Lookahead() const;
@@ -566,7 +590,7 @@ private:
 	void        SetCreatedCode(std::unique_ptr<ShaderCodeStore> store);
 	void        ReleasePrecompiledStages();
 	static bool TranslateRecordedStage(GraphicContext& graphics, const GraphicsStageRecord& record,
-	                                   PrecompiledStage& out);
+	                                   PrecompiledStage& out, TranslationSink* sink = nullptr);
 	PrecompileOutcome
 	PrecompileGraphicsPipeline(const GraphicsPipelineRecord&                               record,
 	                           std::span<const std::shared_ptr<const GraphicsStageRecord>> stages,
@@ -618,6 +642,7 @@ CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeli
 // With `code_only`, the record's specialization is ignored and the module is built for
 // ShaderRecompiler::IR::CodeOnlySpecialization of the translated program (a created shader that
 // no dispatch has specialized yet).
+// `sink` (optional) receives the translation before the pipeline is built.
 // `mode` is Precompile, Unoptimized for a program whose optimized build timed out, or
 // RebuildStale (reports Provided when `previous` provides the pipeline). Once `cancel` is set,
 // the build stops before its next driver call (and reports TimedOut).
@@ -627,7 +652,8 @@ PrecompileOutcome PrecompileComputeProgram(GraphicContext& graphics, vk::Pipelin
                                            PipelineBuildMode mode = PipelineBuildMode::Precompile,
                                            const std::atomic<bool>*            cancel   = nullptr,
                                            std::shared_ptr<DriverCacheHistory> history  = {},
-                                           const PreviousDriverCache&          previous = {});
+                                           const PreviousDriverCache&          previous = {},
+                                           TranslationSink*                    sink     = nullptr);
 
 } // namespace Libs::Graphics
 

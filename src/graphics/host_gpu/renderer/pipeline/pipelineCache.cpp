@@ -40,6 +40,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fmt/format.h>
 #include <fstream>
 #include <iterator>
@@ -564,6 +565,34 @@ struct PipelineCache::ProgramCache {
 		std::vector<ShaderRecompiler::IR::PushData::Window> push_data_windows;
 	};
 
+	// Programs the precompile translated for its background builds, kept for the program's first
+	// use: Get then takes the resource plan and the module of the specialization it is about to
+	// compile instead of translating the shader once more on the GPU thread. Modules nobody needed
+	// are dropped, oldest first, once max_words of SPIR-V are held.
+	struct Translations {
+		struct Module {
+			ShaderRecompiler::IR::PushData::Window push_data;
+			Permutation                            permutation; // its handle has no id yet
+			size_t                                 words = 0;
+		};
+		struct Program {
+			// Null once Get has taken them.
+			std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> plan;
+			std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> lookahead_plan;
+			std::deque<Module>                                  modules; // oldest first
+		};
+		// Set once the recorded programs to prepare are known (StartPreparation).
+		std::atomic<bool>                                       enabled {false};
+		std::mutex                                              mutex;
+		std::unordered_map<ProgramKey, Program, ProgramKeyHash> programs;
+		// The program of each held module, oldest module first; modules taken since leave a stale
+		// entry behind.
+		std::deque<ProgramKey> order;
+		size_t                 words     = 0;
+		size_t                 max_words = size_t {32} << 20u;
+		KeptTranslationCounts  counts;
+	};
+
 	// The records of one program key, in the order they were first added (one of the two lists).
 	struct PreparationJob {
 		ProgramKey                                               key;
@@ -740,6 +769,152 @@ struct PipelineCache::ProgramCache {
 		return true;
 	}
 
+	// Hands what one background build translates to the program cache (Translations).
+	class TranslationKeeper final: public TranslationSink {
+	public:
+		template <typename Record>
+		TranslationKeeper(ProgramCache& cache, const Record& record)
+		    : m_cache(cache), m_push_data(record.push_data) {
+			// The renderer's own thread, which runs a queued build, has translated the program.
+			if (!cache.translations.enabled.load(std::memory_order_acquire) ||
+			    PipelineCompileQueue::RunsExpedited()) {
+				return;
+			}
+			if constexpr (std::is_same_v<Record, ComputeProgramRecord>) {
+				ShaderComputeInputInfo input {};
+				m_keeps = cache.PreparationKey(record, m_key, input);
+			} else {
+				ShaderVertexInputInfo vertex {};
+				ShaderPixelInputInfo  pixel {};
+				m_keeps = cache.PreparationKey(record, m_key, vertex, pixel);
+			}
+			// Prepared programs have their plan and modules already.
+			m_keeps = m_keeps &&
+			          (cache.preparation == nullptr || !cache.preparation->slots.contains(m_key));
+		}
+
+		void Translated(const ShaderRecompiler::IR::Program& program) override {
+			if (!m_keeps) return;
+			{
+				auto&           state = m_cache.translations;
+				std::lock_guard lock(state.mutex);
+				if (state.programs.contains(m_key)) return;
+			}
+			m_plan = std::make_unique<ShaderRecompiler::IR::ResourcePlan>(
+			    ShaderRecompiler::IR::ExtractResourcePlan(
+			        program, ShaderRecompiler::IR::SrtWalkerLoads::Reader));
+			if (m_cache.lookahead != nullptr && SlotOf(program.stage) != LookaheadSlot::None &&
+			    m_plan->srt_code != nullptr) {
+				m_lookahead_plan = std::make_unique<ShaderRecompiler::IR::ResourcePlan>(
+				    ShaderRecompiler::IR::ExtractResourcePlan(
+				        program, ShaderRecompiler::IR::SrtWalkerLoads::Reader,
+				        ShaderRecompiler::IR::SrtWalkerCompilation::Deferred));
+			}
+		}
+
+		void Compiled(const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+		              const ShaderRecompiler::IR::CompiledShaderInfo&     program,
+		              std::span<const uint32_t> spirv, uint64_t spirv_hash) override {
+			if (!m_keeps) return;
+			const auto module = CompileSPV(spirv, m_cache.graphics.device);
+			if (module == nullptr) return;
+			m_cache.KeepTranslation(
+			    m_key, std::move(m_plan), std::move(m_lookahead_plan),
+			    {.push_data   = m_push_data,
+			     .permutation = {.specialization = specialization,
+			                     .program        = program,
+			                     .handle         = {.module = module, .spirv_hash = spirv_hash},
+			                     .spirv_hash     = spirv_hash},
+			     .words       = spirv.size()});
+		}
+
+	private:
+		ProgramCache&                                       m_cache;
+		ShaderRecompiler::IR::PushData::Window              m_push_data;
+		ProgramKey                                          m_key;
+		bool                                                m_keeps = false;
+		std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> m_plan;
+		std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> m_lookahead_plan;
+	};
+
+	void KeepTranslation(const ProgramKey&                                   key,
+	                     std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> plan,
+	                     std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> lookahead_plan,
+	                     Translations::Module                                module) {
+		auto&           state = translations;
+		std::lock_guard lock(state.mutex);
+		const auto [found, added] = state.programs.try_emplace(key);
+		auto& program             = found->second;
+		if (added) {
+			program.plan           = std::move(plan);
+			program.lookahead_plan = std::move(lookahead_plan);
+		}
+		state.words += module.words;
+		state.counts.kept++;
+		program.modules.push_back(std::move(module));
+		state.order.push_back(key);
+		while (state.words > state.max_words) {
+			const auto oldest = state.programs.find(state.order.front());
+			state.order.pop_front();
+			if (oldest == state.programs.end() || oldest->second.modules.empty()) continue;
+			auto& modules = oldest->second.modules;
+			state.words -= modules.front().words;
+			state.counts.dropped++;
+			graphics.device.destroyShaderModule(modules.front().permutation.handle.module, nullptr);
+			modules.pop_front();
+			if (modules.empty()) state.programs.erase(oldest);
+		}
+	}
+
+	// Gives a program at its first use the resource plan a background build extracted; the use
+	// then specializes it and finds its module as for a program without that permutation.
+	auto AdoptTranslatedPlan(ShaderType stage, const ShaderParams& params) {
+		std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> plan;
+		std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> lookahead_plan;
+		{
+			auto&           state = translations;
+			std::lock_guard lock(state.mutex);
+			const auto      found = state.programs.find(lookup_key);
+			if (found == state.programs.end() || found->second.plan == nullptr) {
+				return programs.end();
+			}
+			plan           = std::move(found->second.plan);
+			lookahead_plan = std::move(found->second.lookahead_plan);
+			state.counts.plans++;
+		}
+		const auto entry = programs.try_emplace(lookup_key, std::move(*plan), nullptr).first;
+		NoteGraphicsShaderUse(stage, params.code);
+		if (lookahead_plan != nullptr && lookahead != nullptr) {
+			entry->second.lookahead = std::make_shared<LookaheadPlan>(
+			    walker_queue.Submit(std::move(lookahead_plan)), next_lookahead_helper++);
+		}
+		return entry;
+	}
+
+	// The module a background build made for exactly this permutation of the current program.
+	std::optional<Permutation>
+	TakeTranslated(const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	               ShaderRecompiler::IR::PushData::Window              push_data) {
+		auto& state = translations;
+		if (!state.enabled.load(std::memory_order_relaxed)) return std::nullopt;
+		std::lock_guard lock(state.mutex);
+		const auto      found = state.programs.find(lookup_key);
+		if (found == state.programs.end()) return std::nullopt;
+		auto&      modules = found->second.modules;
+		const auto module  = std::ranges::find_if(modules, [&](const auto& candidate) {
+			return candidate.push_data == push_data &&
+			       candidate.permutation.specialization == specialization;
+		});
+		if (module == modules.end()) return std::nullopt;
+		std::optional<Permutation> permutation(std::move(module->permutation));
+		state.words -= module->words;
+		state.counts.taken++;
+		modules.erase(module);
+		if (modules.empty()) state.programs.erase(found);
+		permutation->handle.id = ++next_shader_id;
+		return permutation;
+	}
+
 	// Every record of the job's program; null when none of them translates any more.
 	std::unique_ptr<PreparedProgram> Prepare(const PreparationJob& job) const {
 		auto prepared = std::make_unique<PreparedProgram>();
@@ -823,7 +998,10 @@ struct PipelineCache::ProgramCache {
 					job_for(FirstSeenPosition(i, records.size()), key).stages.push_back(records[i]);
 			}
 		}
-		if (ordered.empty()) return;
+		if (ordered.empty()) {
+			translations.enabled.store(true, std::memory_order_release);
+			return;
+		}
 		std::ranges::stable_sort(ordered, {}, [](const auto& item) { return item.first; });
 		auto state = std::make_unique<Preparation>();
 		state->jobs.reserve(ordered.size());
@@ -835,6 +1013,7 @@ struct PipelineCache::ProgramCache {
 		state->counts.queued = state->jobs.size();
 		state->started       = std::chrono::steady_clock::now();
 		preparation          = std::move(state);
+		translations.enabled.store(true, std::memory_order_release);
 		for (uint32_t i = 0; i < thread_count; i++) {
 			preparation->threads.emplace_back([this] { PreparationWorker(); });
 		}
@@ -1177,6 +1356,9 @@ struct PipelineCache::ProgramCache {
 		if (entry == programs.end() && preparation != nullptr) {
 			entry = AdoptPrepared(stage, params, input_info);
 		}
+		if (entry == programs.end() && translations.enabled.load(std::memory_order_relaxed)) {
+			entry = AdoptTranslatedPlan(stage, params);
+		}
 		const auto bind = [&](const Permutation& permutation) {
 			input_info.stage = {.program   = &permutation.program,
 			                    .resources = &entry->second.resources,
@@ -1250,6 +1432,8 @@ struct PipelineCache::ProgramCache {
 		}
 		auto* current = entry == programs.end() ? &source : entry->second.call_source.get();
 		ShaderRecompiler::TranslateResult translated;
+		// Another permutation of a known program needs the translation only when no background
+		// build made its module (below).
 		if (current != nullptr) {
 			if (!current->calls.empty()) {
 				if (entry == programs.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
@@ -1258,8 +1442,6 @@ struct PipelineCache::ProgramCache {
 			} else {
 				translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
 			}
-		} else {
-			translated = ShaderRecompiler::TranslateProgram(params.code, options);
 		}
 		if (entry == programs.end()) {
 			NoteGraphicsShaderUse(stage, params.code);
@@ -1366,9 +1548,17 @@ struct PipelineCache::ProgramCache {
 				ShaderRecompiler::IR::AdoptServingBuffers(entry->second.resource_plan,
 				                                          specialization, it->specialization);
 		}
-		entry->second.permutations.push_back(CompilePermutation(
-		    stage_name, options, std::move(translated), std::move(specialization), push_data,
-		    entry->second.FunctionCode()));
+		auto made = entry->second.call_source == nullptr ? TakeTranslated(specialization, push_data)
+		                                                 : std::nullopt;
+		if (!made.has_value()) {
+			if (current == nullptr) {
+				translated = ShaderRecompiler::TranslateProgram(params.code, options);
+			}
+			made = CompilePermutation(stage_name, options, std::move(translated),
+			                          std::move(specialization), push_data,
+			                          entry->second.FunctionCode());
+		}
+		entry->second.permutations.push_back(std::move(*made));
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			if (manifest != nullptr && !entry->second.call_source) {
 				auto& added = entry->second.permutations.back();
@@ -1507,6 +1697,12 @@ struct PipelineCache::ProgramCache {
 				}
 			}
 		}
+		for (const auto& [key, program]: translations.programs) {
+			(void)key;
+			for (const auto& module: program.modules) {
+				graphics.device.destroyShaderModule(module.permutation.handle.module, nullptr);
+			}
+		}
 		for (const auto& [key, entry]: programs) {
 			(void)key;
 			for (const auto& permutation: entry.permutations) {
@@ -1559,6 +1755,7 @@ struct PipelineCache::ProgramCache {
 	std::chrono::steady_clock::time_point         next_lookahead_report {};
 	// Programs translated ahead of their first use (StartPreparation); null without.
 	std::unique_ptr<Preparation> preparation;
+	Translations                 translations;
 	// Compiles the lookahead plans' walkers. Last, so its thread stops before the entries holding
 	// its jobs are destroyed.
 	SrtWalkerCompileQueue walker_queue;
@@ -1569,7 +1766,8 @@ PrecompileOutcome PrecompileComputeProgram(GraphicContext& graphics, vk::Pipelin
                                            bool code_only, PipelineBuildMode mode,
                                            const std::atomic<bool>*            cancel,
                                            std::shared_ptr<DriverCacheHistory> history,
-                                           const PreviousDriverCache&          previous) {
+                                           const PreviousDriverCache&          previous,
+                                           TranslationSink*                    sink) {
 	const auto cancelled = [cancel] { return cancel != nullptr && cancel->load(); };
 	EXIT_IF(mode != PipelineBuildMode::Precompile && mode != PipelineBuildMode::Unoptimized &&
 	        mode != PipelineBuildMode::RebuildStale);
@@ -1595,19 +1793,24 @@ PrecompileOutcome PrecompileComputeProgram(GraphicContext& graphics, vk::Pipelin
 	options.input_info.compute = &input;
 	options.wave_size          = input.wave_size;
 
+	std::optional<ShaderRecompiler::IR::ResourceSpecialization> specialization;
+
 	const auto compile = [&]() -> std::optional<ShaderRecompiler::CompileResult> {
 		auto source = ShaderRecompiler::PrepareShaderSource(*record.code, options);
 		if (!source.calls.empty() || source.unsupported_call_pc != UINT32_MAX) {
 			return std::nullopt;
 		}
-		auto       translated = ShaderRecompiler::TranslateProgram(source.decoded, options);
-		const auto specialization =
-		    code_only ? ShaderRecompiler::IR::CodeOnlySpecialization(translated.program)
-		              : std::optional(record.specialization);
+		auto translated = ShaderRecompiler::TranslateProgram(source.decoded, options);
+		specialization  = code_only
+		                      ? ShaderRecompiler::IR::CodeOnlySpecialization(translated.program)
+		                      : std::optional(record.specialization);
 		// A recompiler change may give the shader other resources than the record was made for.
 		if (!specialization.has_value() ||
 		    !ShaderRecompiler::IR::SpecializationApplies(translated.program, *specialization)) {
 			return std::nullopt;
+		}
+		if (sink != nullptr) {
+			sink->Translated(translated.program);
 		}
 		return ShaderRecompiler::CompileProgram(std::move(translated), options, *specialization,
 		                                        record.push_data);
@@ -1640,6 +1843,9 @@ PrecompileOutcome PrecompileComputeProgram(GraphicContext& graphics, vk::Pipelin
 		return PrecompileOutcome::Skipped;
 	}
 	const auto                             program = std::move(result->program).TakeCompiledInfo();
+	if (sink != nullptr) {
+		sink->Compiled(*specialization, program, result->spirv, module_hash);
+	}
 	ShaderRecompiler::IR::ResourceSnapshot resources;
 	const ShaderProgram                    handle {.module = module, .spirv_hash = module_hash};
 	input.stage = {.program = &program, .resources = &resources, .handle = &handle};
@@ -1682,8 +1888,8 @@ struct PipelineCache::PrecompiledStage {
 // cannot be rebuilt from its record (calls, a specialization this recompiler no longer derives,
 // or code it cannot translate).
 bool PipelineCache::TranslateRecordedStage(GraphicContext&            graphics,
-                                           const GraphicsStageRecord& record,
-                                           PrecompiledStage&          out) {
+                                           const GraphicsStageRecord& record, PrecompiledStage& out,
+                                           TranslationSink* sink) {
 	static std::atomic<uint64_t>     next_id {0};
 	const auto                       profile = HostShaderProfile(graphics);
 	ShaderRecompiler::CompileOptions options;
@@ -1737,6 +1943,9 @@ bool PipelineCache::TranslateRecordedStage(GraphicContext&            graphics,
 		                                                 record.specialization)) {
 			return false;
 		}
+		if (sink != nullptr) {
+			sink->Translated(translated.program);
+		}
 		result = ShaderRecompiler::CompileProgram(std::move(translated), options,
 		                                          record.specialization, record.push_data);
 	} catch (const Common::RecoverableFatal& fatal) {
@@ -1757,6 +1966,9 @@ bool PipelineCache::TranslateRecordedStage(GraphicContext&            graphics,
 	              .module = out.module,
 	              .spirv_hash =
 	                  XXH3_64bits(result->spirv.data(), result->spirv.size() * sizeof(uint32_t))};
+	if (sink != nullptr) {
+		sink->Compiled(record.specialization, *out.program, result->spirv, out.handle.spirv_hash);
+	}
 	return true;
 }
 
@@ -1782,7 +1994,8 @@ PrecompileOutcome PipelineCache::PrecompileGraphicsPipeline(
 		std::lock_guard lock(memo->mutex);
 		if (!memo->done) {
 			memo->done   = true;
-			memo->failed = !TranslateRecordedStage(m_graphics, *stage, *memo);
+			ProgramCache::TranslationKeeper keeper(*m_program_cache, *stage);
+			memo->failed = !TranslateRecordedStage(m_graphics, *stage, *memo, &keeper);
 		}
 		if (memo->failed) {
 			return PrecompileOutcome::Skipped;
@@ -1923,6 +2136,16 @@ PipelineCache::ProgramPreparationCounts PipelineCache::GetProgramPreparationCoun
 	if (m_program_cache->preparation == nullptr) return {};
 	std::lock_guard lock(m_program_cache->preparation->mutex);
 	return m_program_cache->preparation->counts;
+}
+
+PipelineCache::KeptTranslationCounts PipelineCache::GetKeptTranslationCounts() const {
+	std::lock_guard lock(m_program_cache->translations.mutex);
+	return m_program_cache->translations.counts;
+}
+
+void PipelineCache::SetKeptTranslationLimit(size_t words) {
+	std::lock_guard lock(m_program_cache->translations.mutex);
+	m_program_cache->translations.max_words = words;
 }
 
 void PipelineCache::WaitForProgramPreparation() {
@@ -2556,10 +2779,14 @@ void PipelineCache::EnqueuePrecompile(std::shared_ptr<const ComputeProgramRecord
 	    fmt::format("{} CS {:016x}", code_only ? "created" : "recorded", record->shader_hash);
 	(void)EnqueuePrecompileJob(
 	    key, std::move(label),
-	    [graphics = &m_graphics, target = CurrentBuildTarget(), record = std::move(record),
+	    [graphics = &m_graphics, programs = m_program_cache.get(), target = CurrentBuildTarget(),
+	     record = std::move(record),
 	     code_only](PipelineBuildMode mode, const std::atomic<bool>& cancel) {
+		    // The translation is kept before the driver call, which may outlive the cache.
+		    ProgramCache::TranslationKeeper keeper(*programs, *record);
 		    return PrecompileComputeProgram(*graphics, target.cache, *record, nullptr, code_only,
-		                                    mode, &cancel, target.history, target.previous);
+		                                    mode, &cancel, target.history, target.previous,
+		                                    &keeper);
 	    },
 	    code_only ? PrecompileCreatedOrder + position : position);
 }
@@ -3221,6 +3448,14 @@ void PipelineCache::LogCoverage() {
 		                 "turn",
 		                 counts.prepared, counts.queued, counts.failed, counts.adopted,
 		                 counts.waited, counts.missed);
+	}
+	{
+		const auto counts = GetKeptTranslationCounts();
+		if (counts.kept != 0) {
+			PipelineCacheLog("Programs the background builds translated: {} programs and {} of {} "
+			                 "modules taken at their first use ({} dropped unused)",
+			                 counts.plans, counts.taken, counts.kept, counts.dropped);
+		}
 	}
 	if (programs.compute_recorded != 0) {
 		PipelineCacheLog("Compute programs this session: {} of {} recorded were predicted",

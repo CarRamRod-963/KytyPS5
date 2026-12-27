@@ -1058,6 +1058,17 @@ struct PipelineCacheTestAccess {
     cache.WaitForProgramPreparation();
   }
 
+  // Queues the manifest's programs on one precompile thread and waits for them.
+  static void PrecompileManifest(PipelineCache &cache) {
+    cache.m_precompile_queue = std::make_unique<ProgramPrecompileQueue>(1);
+    cache.QueuePrecompile(1);
+    cache.m_precompile_queue->WaitIdle();
+  }
+
+  static void SetKeptTranslationLimit(PipelineCache &cache, size_t words) {
+    cache.SetKeptTranslationLimit(words);
+  }
+
   static void WaitForBackgroundBuilds(PipelineCache &cache) {
     cache.m_compile_queue->WaitIdle();
   }
@@ -38520,6 +38531,8 @@ public:
             PipelineCacheTestAccess::AttachPersistence(
                 boot, std::make_unique<ProgramManifest>(),
                 fresh_driver_cache());
+            // Without records, so the boot build's translations are kept.
+            boot.StartProgramPreparation(2);
             (void)PipelineCacheTestAccess::AttachPipelineManifest(
                 boot, std::move(boot_replay));
             PipelineCacheTestAccess::AttachHistory(
@@ -38537,6 +38550,10 @@ public:
                               boot_counts.cached + boot_counts.compiled == 1,
                     "the boot build of a recorded graphics pipeline did not "
                     "follow the cache's coverage");
+            Require(name, "graphics kept translations",
+                    boot.GetKeptTranslationCounts().kept ==
+                        (covered ? 0 : stages.size()),
+                    "the boot build did not keep its stages' translations");
             Require(name, "graphics boot coverage",
                     PipelineCacheTestAccess::CoveredBuild(boot) == 6 &&
                         !PipelineCacheTestAccess::CoverageRunOpen(boot),
@@ -74091,6 +74108,67 @@ void CheckComputePrecompile(VulkanHarness &vulkan) {
             static_cast<bool>(cache.GetComputeProgram(other, other_input)) &&
                 cache.GetProgramPreparationCounts().adopted == 1,
             "a program without a record was not translated at its first use");
+  }
+
+  // A background build of a program no preparation covers keeps what it
+  // translates for the program's first use: the resource plan, and the module
+  // for exactly the specialization it was built for.
+  for (const bool prepares : {true, false}) {
+    PipelineCache cache(graphics, nullptr);
+    auto manifest = std::make_unique<ProgramManifest>();
+    auto *manifest_view = manifest.get();
+    PipelineCacheTestAccess::AttachPersistence(cache, std::move(manifest),
+                                               new_driver_cache());
+    cache.StartProgramPreparation(prepares ? 2 : 0);
+    (void)manifest_view->Add(*record);
+    PipelineCacheTestAccess::PrecompileManifest(cache);
+    auto counts = cache.GetKeptTranslationCounts();
+    Require(name, "kept translation", counts.kept == (prepares ? 1 : 0),
+            "the background build's translation was not kept as configured");
+    auto other = regs;
+    other.cs_user_sgpr.value[3] =
+        (other.cs_user_sgpr.value[3] & ~(0x7fu << 12u)) |
+        (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 12u);
+    ShaderComputeInputInfo other_input{};
+    const auto other_program = cache.GetComputeProgram(other, other_input);
+    counts = cache.GetKeptTranslationCounts();
+    Require(name, "another specialization",
+            static_cast<bool>(other_program) &&
+                other_program.spirv_hash != record->spirv_hash &&
+                counts.plans == (prepares ? 1 : 0) && counts.taken == 0,
+            "another specialization took the kept module or not the plan");
+    ShaderComputeInputInfo input{};
+    const auto program = cache.GetComputeProgram(regs, input);
+    counts = cache.GetKeptTranslationCounts();
+    Require(name, "kept module taken",
+            program.spirv_hash == record->spirv_hash &&
+                program.record_key == record->Key() &&
+                program.id != other_program.id && program.id != 0 &&
+                counts.taken == (prepares ? 1 : 0),
+            "the first use did not take the kept module");
+    Require(name, "kept module pipeline",
+            cache.GetComputePipeline(input).pipeline != nullptr,
+            "no pipeline for the kept module");
+  }
+
+  // Past the limit the oldest kept module goes; its first use translates.
+  {
+    PipelineCache cache(graphics, nullptr);
+    auto manifest = std::make_unique<ProgramManifest>();
+    auto *manifest_view = manifest.get();
+    PipelineCacheTestAccess::AttachPersistence(cache, std::move(manifest),
+                                               new_driver_cache());
+    cache.StartProgramPreparation(2);
+    PipelineCacheTestAccess::SetKeptTranslationLimit(cache, 1);
+    (void)manifest_view->Add(*record);
+    PipelineCacheTestAccess::PrecompileManifest(cache);
+    ShaderComputeInputInfo input{};
+    const auto program = cache.GetComputeProgram(regs, input);
+    const auto counts = cache.GetKeptTranslationCounts();
+    Require(name, "kept translation limit",
+            counts.kept == 1 && counts.dropped == 1 && counts.taken == 0 &&
+                counts.plans == 0 && program.spirv_hash == record->spirv_hash,
+            "a module past the limit was kept, or its program did not build");
   }
   std::printf("[gpu]     %-32s ok%s\n", name,
               probes ? "" : " (no driver-cache probes)");
