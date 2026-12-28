@@ -54,6 +54,7 @@ private:
 	IR::U32                ReadScalarCode(uint32_t code);
 	IR::U32                ApplyBitSourceModifiers(const Decoder::Operand& operand, IR::U32 value);
 	IR::Value              ReadOperand(const Decoder::Operand& operand, IR::Type type);
+	IR::U32                WaveLane();
 	IR::U1                 ThreadBit(const std::array<IR::U32, 2>& mask);
 	void                   WriteRawExec(const std::array<IR::U32, 2>& mask);
 	void                   WriteRawU32(const Decoder::Operand& operand, IR::U32 value);

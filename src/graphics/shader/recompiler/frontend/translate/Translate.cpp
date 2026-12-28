@@ -623,6 +623,17 @@ void Translator::WriteRawExec(const std::array<IR::U32, 2>& mask) {
 	if (program.wave_size == 64u) ir.SetExecHi(lanes[1]);
 }
 
+// The lane's number in its guest wave. The subgroup of a lane-local program is half its wave (and
+// the masks in its scalar registers are the subgroup's, see ThreadBit).
+IR::U32 Translator::WaveLane() {
+	if (!program.lane_local) return IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
+	const auto index =
+	    IR::U32(ir.Emit(IR::ValueOpcode::GetBuiltin,
+	                    {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationIndex)),
+	                     IR::Value(0u)}));
+	return ir.BitwiseAnd(index, IR::U32(IR::Value(63u)));
+}
+
 IR::U1 Translator::ThreadBit(const std::array<IR::U32, 2>& mask) {
 	const auto lane = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
 	const auto word = program.wave_size == 64u
@@ -1032,7 +1043,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	if (options.stage == ShaderType::Compute && options.wave_size == 64u &&
 	    options.input_info.compute->host_subgroup_size == 32u &&
 	    g_lane_local.load(std::memory_order_relaxed)) {
-		result.lane_local = IsWaveLaneLocal(decoded);
+		uint32_t group_threads = 1;
+		for (const auto axis: options.input_info.compute->threads_num) {
+			group_threads *= std::max<uint32_t>(axis, 1u);
+		}
+		result.lane_local = IsWaveLaneLocal(decoded, group_threads);
 	}
 	result.shader_hash         = options.shader_hash;
 	result.user_data_base      = options.user_data_base;

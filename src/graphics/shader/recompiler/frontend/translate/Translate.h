@@ -42,7 +42,8 @@ void SetLaneLocalTranslation(bool enabled);
 // A wave64 program whose results in each lane depend on no lane outside its 32-lane half
 // (LaneLocal.cpp): on a host with 32-wide subgroups it runs one GCN lane per invocation, each
 // subgroup a half wave, instead of two lanes per invocation. `reason`: why not.
-bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason = nullptr);
+bool IsWaveLaneLocal(const Decoder::Program& program, uint32_t group_threads,
+                     std::string* reason = nullptr);
 
 // What makes a wave64 program lane-local (LaneLocal.cpp), for a 64-thread group whose two halves
 // cooperate (`cooperative`): the lane reads the wave runs through workgroup memory and the
@@ -55,7 +56,7 @@ struct LaneLocalProof {
 		return !exchange_reads.empty() || !wave_branches.empty();
 	}
 };
-bool ProveWaveLaneLocal(const Decoder::Program& program, bool cooperative, LaneLocalProof& proof,
-                        std::string* reason = nullptr);
+bool ProveWaveLaneLocal(const Decoder::Program& program, uint32_t group_threads, bool cooperative,
+                        LaneLocalProof& proof, std::string* reason = nullptr);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

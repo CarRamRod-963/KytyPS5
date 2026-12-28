@@ -345,7 +345,7 @@ void Translator::V_BCNT_U32_B32(const Decoder::Instruction& inst) {
 }
 
 void Translator::V_MBCNT_U32_B32(const Decoder::Instruction& inst, bool low) {
-	const auto lane  = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
+	const auto lane  = WaveLane();
 	const auto local = ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)));
 	const auto below = RightMask32(local);
 	const auto high_lane =
