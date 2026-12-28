@@ -461,18 +461,23 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
 	                            ConstantU32(state, bits == 8u ? 0xffu : 0xffffu));
 }
 
+// The address in the host binding of the first of `dwords` consecutive guest DWORDs. The host
+// prefix must not wrap an out-of-range guest address into the buffer: addresses it would take one
+// of the DWORDs past 32 bits with are bounded to one that is out of every buffer's range.
+uint32_t AddBindingPrefix(EmitterState& state, uint32_t address, uint32_t prefix, uint32_t dwords) {
+	const auto last = ConstantU32(state, UINT32_MAX - (dwords - 1u) * 4u);
+	return EmitAddU32(
+	    state, EmitUMin32(state, address, Binary(state, spv::OpISub, TypeU32(state), last, prefix)),
+	    prefix);
+}
+
 uint32_t ByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                      const MemoryResourceAccess* access = nullptr) {
 	if (mem.kind == IR::ResourceKind::Buffer) {
 		const auto resource = ctx.state.program.info.buffers.at(mem.resource).descriptor_index;
 		auto       prefix   = access != nullptr ? access->byte_offset : 0u;
 		if (prefix == 0u) prefix = ctx.state.memory_byte_offsets[resource];
-		const auto address = Binary(ctx.state, spv::OpIAdd, TypeU32(ctx.state),
-		                            BufferByteAddress(ctx, inst, mem, access), prefix);
-		// The host binding prefix must not wrap an out-of-range guest address into the buffer.
-		return Select(ctx.state, TypeU32(ctx.state),
-		              Binary(ctx.state, spv::OpUGreaterThanEqual, TypeBool(ctx.state), address, prefix),
-		              address, ConstantU32(ctx.state, UINT32_MAX));
+		return AddBindingPrefix(ctx.state, BufferByteAddress(ctx, inst, mem, access), prefix, 1u);
 	}
 	if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds) {
 		if (mem.offset == 0u) {
@@ -1677,6 +1682,25 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	auto&      state  = ctx.state;
 	const auto scalar = [&] {
 		std::array<uint32_t, 4> values {};
+		const bool swizzled = (StorageBufferPackedStride(state, mem) & (1u << 14u)) != 0u;
+		// (A coherent pair keeps its two addresses: its single load compares them.)
+		if (components > 1u && !swizzled && !mem.IsCoherentBufferPairLoad(inst.GetOpcode())) {
+			// Consecutive DWORDs index from the first one's address.
+			const auto first =
+			    Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+			           AddBindingPrefix(state, BufferByteAddress(ctx, inst, mem, &resource),
+			                            resource.byte_offset, components),
+			           ConstantU32(state, 2));
+			for (uint32_t component = 0; component < components; component++) {
+				const auto index  = component == 0u
+				                        ? first
+				                        : EmitAddU32(state, first, ConstantU32(state, component));
+				values[component] = EmitValueOrZeroIfCondition(
+				    state, EmitStorageElementInBounds(state, resource, index),
+				    [&]() { return LoadWordInBounds(ctx, resource, index); });
+			}
+			return ConstructU32Composite(state, components, values);
+		}
 		for (uint32_t component = 0; component < components; component++) {
 			values[component] =
 			    LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource);

@@ -14737,17 +14737,18 @@ void TestNewShaderRecompilerSpirvSizeBaselines() {
       EncodeSopp(0x01),
   };
   const auto wide_result = compile("wide-buffer", wide_buffer,
-                                   {.words = 807,
-                                    .instructions = 211,
+                                   {.words = 688,
+                                    .instructions = 165,
+                                    .ext_inst_imports = 1,
                                     .runtime_arrays = 1,
                                     .variables = 2,
-                                    .loads = 9,
+                                    .loads = 6,
                                     .stores = 4,
-                                    .phis = 5,
-                                    .labels = 34,
-                                    .selection_merges = 10,
-                                    .branches = 23,
-                                    .conditional_branches = 10});
+                                    .phis = 4,
+                                    .labels = 19,
+                                    .selection_merges = 8,
+                                    .branches = 10,
+                                    .conditional_branches = 8});
   Check((wide_result.decoded_dump.find("BUFFER_LOAD_DWORDX4") != std::string::npos),
         "wide buffer size fixture no longer decodes its x4 load");
   Check((wide_result.decoded_dump.find("BUFFER_STORE_DWORDX4") != std::string::npos),

@@ -56786,7 +56786,10 @@ TestCase RobustBufferWrappedAddresses(u32 prefix) {
   auto &code = test.code;
   for (const auto [opcode, dst, offset] :
        {std::array{0x0cu, 0u, 0xfffffffcu}, std::array{0x0au, 1u, 0xfffffffeu},
-        std::array{0x08u, 2u, 0xffffffffu}}) {
+        std::array{0x08u, 2u, 0xffffffffu},
+        // The later DWORDs of a wide load do not wrap back into the view.
+        std::array{0x0du, 3u, 0xfffffffcu},
+        std::array{0x0eu, 5u, 0xfffffff8u}}) {
     AppendVMovLiteral(&code, 20, offset);
     code.insert(code.end(), {EncodeMubuf0(opcode), EncodeMubuf1(dst, 0, 20)});
   }
@@ -56794,43 +56797,43 @@ TestCase RobustBufferWrappedAddresses(u32 prefix) {
   AppendSMovLiteral(&code, 30, 0xfffffffcu);
   code.insert(code.end(), {EncodeSmem0(0x08u, 24), EncodeSmem1(0, 32),
                            EncodeSmem0(0x08u, 25), EncodeSmem1(0, 30)});
-  AppendVMovLiteral(&code, 8, 0x5a5a5a5au);
+  AppendVMovLiteral(&code, 9, 0x5a5a5a5au);
   for (const auto [opcode, offset] :
        {std::array{0x1cu, 0xfffffffcu}, std::array{0x1au, 0xfffffffeu},
         std::array{0x18u, 0xffffffffu}}) {
     AppendVMovLiteral(&code, 20, offset);
-    code.insert(code.end(), {EncodeMubuf0(opcode), EncodeMubuf1(8, 0, 20)});
+    code.insert(code.end(), {EncodeMubuf0(opcode), EncodeMubuf1(9, 0, 20)});
   }
-  for (u32 i = 0; i < 3; ++i)
+  for (u32 i = 0; i < 9; ++i)
     AppendStoreVgpr(&code, i, i);
   for (u32 i = 0; i < 2; ++i)
-    AppendStoreSgpr(&code, 24 + i, 3 + i);
+    AppendStoreSgpr(&code, 24 + i, 9 + i);
   AppendEnd(&code);
 
-  // Outputs fill dwords 0-4 and guest bytes start at dword 16, so a 32-bit wrap
-  // would land on dword 15 or 16.
+  // Outputs fill dwords 0-10 and guest bytes start at dword 16, so a 32-bit
+  // wrap would land on dword 15 or 16.
   test.initial.resize(24);
   for (u32 i = 0; i < test.initial.size(); ++i)
     test.initial[i] = 0x01010101u * (i + 1);
   test.expected = test.initial;
-  std::fill_n(test.expected.begin(), 5, 0u);
+  std::fill_n(test.expected.begin(), 11, 0u);
   test.user_data = MakeStructuredStorageBufferData(0, 16);
   test.user_data[32] = 0xfffffffcu;
   test.user_data[50] = 32;
   test.user_data[51] = test.user_data[3];
   test.has_user_data = true;
   test.storage_buffer_offsets = {prefix};
-  test.storage_buffer_ranges = {{64, 16 + prefix}, {0, 32}};
+  test.storage_buffer_ranges = {{64, 16 + prefix}, {0, 48}};
   test.compute_info.threads_num[0] = test.compute_info.threads_num[1] =
       test.compute_info.threads_num[2] = 1;
   test.compute_info.wave_size = 32;
   test.has_compute_info = true;
   test.profile = &RobustBufferProfile;
-  test.opcodes = {O::V_MOV_B32,          O::S_MOV_B32,
-                  O::BUFFER_LOAD_DWORD,  O::BUFFER_LOAD_USHORT,
-                  O::BUFFER_LOAD_UBYTE,  O::S_BUFFER_LOAD_DWORD,
-                  O::BUFFER_STORE_DWORD, O::BUFFER_STORE_SHORT,
-                  O::BUFFER_STORE_BYTE,  O::S_ENDPGM};
+  test.opcodes = {
+      O::V_MOV_B32,           O::S_MOV_B32,           O::BUFFER_LOAD_DWORD,
+      O::BUFFER_LOAD_USHORT,  O::BUFFER_LOAD_UBYTE,   O::BUFFER_LOAD_DWORDX2,
+      O::BUFFER_LOAD_DWORDX4, O::S_BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD,
+      O::BUFFER_STORE_SHORT,  O::BUFFER_STORE_BYTE,   O::S_ENDPGM};
   return test;
 }
 
