@@ -209,6 +209,9 @@ struct ConfigOptions {
 	// of 32 lanes as a guest wave (--no-wave32-lane-groups: one wave per subgroup, diagnostic).
 	bool                   wave32_lane_groups              = true;
 	bool                   mesh_outputs_at_entry           = true;
+	// On GPUs with 32-lane subgroups, wave64 compute shaders whose lanes do not depend on the other
+	// half of their wave run one lane per invocation (--no-lane-local-wave64: two, as the others).
+	bool lane_local_wave64 = true;
 	// On AMD GPUs with 16-bit float controls, floats convert to halves natively, rounding to
 	// nearest even (--no-native-half-rte: integer arithmetic, for an A/B test).
 	bool                   native_half_rte                 = true;
@@ -352,6 +355,7 @@ bool                  RequiredLaneWidthsEnabled();
 bool                  SubgroupScopeFencesEnabled();
 bool                  MeshLayerInBlockEnabled();
 bool                  Wave32LaneGroupsEnabled();
+bool                  LaneLocalWave64Enabled();
 bool                  MeshOutputsAtEntryEnabled();
 bool                  NativeHalfRteEnabled();
 MeshLayerWindows      GetMeshLayerWindows();

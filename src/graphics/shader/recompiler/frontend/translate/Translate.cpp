@@ -4,11 +4,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <unordered_map>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
+
+static std::atomic<bool> g_lane_local {true};
+
+void SetLaneLocalTranslation(bool enabled) {
+	g_lane_local.store(enabled, std::memory_order_relaxed);
+}
 
 static IR::DppMoveFlags DppFlags(const Decoder::Operand& operand) {
 	return {
@@ -1022,6 +1029,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	IR::Program result;
 	result.stage               = options.stage;
 	result.wave_size           = options.wave_size;
+	if (options.stage == ShaderType::Compute && options.wave_size == 64u &&
+	    options.input_info.compute->host_subgroup_size == 32u &&
+	    g_lane_local.load(std::memory_order_relaxed)) {
+		result.lane_local = IsWaveLaneLocal(decoded);
+	}
 	result.shader_hash         = options.shader_hash;
 	result.user_data_base      = options.user_data_base;
 	result.user_data_count     = options.user_data_count;
@@ -1181,8 +1193,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			total_threads = std::max(workgroup->threads_num[0], 1u) *
 			                std::max(workgroup->threads_num[1], 1u) *
 			                std::max(workgroup->threads_num[2], 1u);
-			const bool split_wave =
-			    options.wave_size == 64u && workgroup->host_subgroup_size == 32u;
+			const bool split_wave = options.wave_size == 64u &&
+			                        workgroup->host_subgroup_size == 32u && !result.lane_local;
 			result.whole_wave_workgroup =
 			    total_threads % options.wave_size != 0u && (split_wave || reads_other_lanes);
 			if (result.whole_wave_workgroup) {

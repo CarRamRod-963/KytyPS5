@@ -399,6 +399,10 @@ bool SubgroupScopeFencesEnabled() {
 	return g_config->subgroup_scope_fences;
 }
 
+bool LaneLocalWave64Enabled() {
+	return g_config->lane_local_wave64;
+}
+
 bool Wave32LaneGroupsEnabled() {
 	return g_config->wave32_lane_groups;
 }

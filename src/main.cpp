@@ -162,6 +162,11 @@ static void PrintUsage() {
 	    "                                       subgroup also where the subgroup holds more\n"
 	    "                                       than 32 lanes (AMD vertex and pixel shaders;\n"
 	    "                                       diagnostic). Default: off.\n");
+	::printf(
+	    "  --no-lane-local-wave64               On GPUs with 32-lane subgroups, run two lanes of\n"
+	    "                                       every wave64 compute shader per invocation, also\n"
+	    "                                       where its lanes are independent (diagnostic).\n"
+	    "                                       Default: off.\n");
 	::printf("  --no-mesh-layer-block                On AMD GPUs, declare a mesh shader's Layer\n"
 	         "                                       output as its own array, which AMD's\n"
 	         "                                       compiler crashes on (diagnostic).\n"
@@ -472,6 +477,7 @@ static constexpr Flag FLAGS[] = {
     {"--no-subgroup-scope-fences", &ConfigOptions::subgroup_scope_fences, false},
     {"--no-mesh-layer-block", &ConfigOptions::mesh_layer_in_block, false},
     {"--no-wave32-lane-groups", &ConfigOptions::wave32_lane_groups, false},
+    {"--no-lane-local-wave64", &ConfigOptions::lane_local_wave64, false},
     {"--no-mesh-outputs-at-entry", &ConfigOptions::mesh_outputs_at_entry, false},
     {"--no-native-half-rte", &ConfigOptions::native_half_rte, false},
     {"--quad-helper-reads", &ConfigOptions::quad_helper_reads},

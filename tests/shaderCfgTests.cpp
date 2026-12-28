@@ -14923,6 +14923,8 @@ int main() {
   // module before the driver simplification; CheckSpirvBinaryValidates still
   // validates the simplified form.
   ShaderRecompiler::Spirv::SetDriverSimplifyMinWords(UINT32_MAX);
+  // ... and the two-lane translation of wave64 compute programs.
+  ShaderRecompiler::Frontend::SetLaneLocalTranslation(false);
   TestRayTracingInstructions();
   TestShaderBufferResourceSize();
   TestNativeShaderResourceDependencies();
