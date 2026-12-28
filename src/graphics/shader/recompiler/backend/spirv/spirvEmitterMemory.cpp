@@ -39,6 +39,10 @@ uint32_t EmitDsMaskedLaneRead(EmitterState& state, uint32_t source, uint32_t tar
 	const auto shuffled = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), shuffled,
 	                          ConstantU32(state, spv::ScopeSubgroup), source, target);
+	if (state.program.stage == ShaderType::Compute && exec == ConstantBool(state, true)) {
+		// EXEC is known to hold every lane of the wave: each source lane is active.
+		return shuffled;
+	}
 	const auto source_exec = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeBool(state), source_exec,
 	                          ConstantU32(state, spv::ScopeSubgroup), exec, target);
