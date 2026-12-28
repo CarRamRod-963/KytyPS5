@@ -1921,6 +1921,11 @@ bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
 	return address + m_slot_buffers[id].Size() > vaddr;
 }
 
+bool BufferCache::IsRegionInOneBuffer(uint64_t vaddr, uint64_t size) const {
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	return owner != nullptr && *owner && m_slot_buffers[*owner].IsInBounds(vaddr, size);
+}
+
 void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) {
 	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
 		if ((keys & (1u << slot)) != 0) {

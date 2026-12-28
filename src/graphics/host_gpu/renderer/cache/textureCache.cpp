@@ -929,6 +929,8 @@ bool Publish(TextureCache& cache, Image& image) {
 	    });
 	image.ClearGpuModified();
 	image.MarkBufferModified();
+	// The buffer holds newer bytes than any write-back stored there.
+	cache.ForgetWrittenBack(image.info.data.address, image.info.data.size, false);
 	return true;
 }
 
@@ -3234,6 +3236,13 @@ void TextureCache::DownloadStencil(Image& association, Buffer& destination,
 	              association.info.resources.levels);
 }
 
+bool TextureCache::IsTextureMemory(const ImageInfo& info) noexcept {
+	return !info.HasMetadata() && !info.IsDepth() &&
+	       (info.tile_mode == Prospero::TileMode::kStandard256B ||
+	        info.tile_mode == Prospero::TileMode::kStandard4KB ||
+	        info.tile_mode == Prospero::TileMode::kStandard64KB);
+}
+
 bool TextureCache::DownloadImageMemory(ImageId id, bool held, MemoryReclaim::Rule rule) {
 	auto& image = m_slot_images[id];
 	if (image.displaced || !image.SafeToDownload() ||
@@ -3257,6 +3266,24 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool held, MemoryReclaim::Rul
 		        std::max({range.size, image.info.LinearSize(), depth_bytes}))) {
 			return false;
 		}
+	}
+	// Texture streaming writes the levels of a compressed texture through a raw view of its blocks.
+	// Until a shader samples the texture the raw image alone holds them; then they go through the
+	// buffer cache into the compressed image (BcAlias::Resolve). A write-back stores them in guest
+	// memory and leaves a buffer over that memory as it was, with what an earlier texture had
+	// there: the compressed image, read from that buffer, showed the earlier texture (Saros' round
+	// energy orbs turned into squares and rocks showed other surfaces once memory was short enough
+	// for the collector to write images back). So the blocks go where the texture will be read
+	// from. Without a buffer over it the memory is read from the guest, and the write-back does.
+	if (held && !image.depth_id && image.HoldsCurrentContents() && IsTextureMemory(image.info) &&
+	    m_buffer_cache.IsRegionRegistered(range.address, range.size) &&
+	    !MemorySharedWithOtherContents(id)) {
+		// Memory reclaim runs inside an allocation: no buffer may be created there.
+		if (rule != MemoryReclaim::Rule::Any &&
+		    !m_buffer_cache.IsRegionInOneBuffer(range.address, range.size)) {
+			return false;
+		}
+		return BcAlias::Publish(*this, image);
 	}
 	auto download =
 	    m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)

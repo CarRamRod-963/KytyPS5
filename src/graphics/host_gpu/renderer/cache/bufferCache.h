@@ -139,6 +139,8 @@ public:
 	                bool src_gds);
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
+	// Whether one cached buffer holds the whole range.
+	[[nodiscard]] bool IsRegionInOneBuffer(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	// Reads back the GPU-dirty bytes inside the (address, size) ranges, each dirty interval

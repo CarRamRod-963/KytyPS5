@@ -17951,6 +17951,211 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Texture streaming writes a BC array through a raw view of its blocks. The
+  // collector retires that raw image before anything samples the array, while a
+  // buffer over the memory still holds what an earlier texture had there: the
+  // array created next has to show the streamed blocks. Without a buffer they
+  // go through guest memory, and blocks that go into a buffer later are newer
+  // than the write-back that stored the first ones.
+  void CheckRawBlockWriteBack() {
+    constexpr const char *name = "RawBlockWriteBack";
+    constexpr uintptr_t base = 0x000000020f000000ull;
+    constexpr uint64_t allocation_size = 0x200000;
+    constexpr uint64_t stride = 0x80000;
+    constexpr uint32_t width = 128;
+    // The raw view has no levels for the array's 2x2 and 1x1 texel mips.
+    constexpr uint32_t levels = 6;
+    constexpr uint32_t texture_levels = 8;
+    constexpr uint32_t layers = 4;
+    constexpr uint32_t old_word = 0x77777777u;
+    EnsureRuntimeContext();
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &direct_offset) == 0,
+            "raw-block direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "raw-block fixed mapping failed");
+    std::memset(mapped, 0x5a, allocation_size);
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    {
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      auto &buffers = context.GetBufferCache();
+
+      const auto describe = [&](uint64_t address, bool raw, bool bc4) {
+        const uint32_t block = bc4 ? 8 : 16;
+        const uint32_t texels = raw ? width / 4 : width;
+        auto desc = MakeLinearDesc(
+            address, 0,
+            raw   ? (bc4 ? vk::Format::eR16G16B16A16Uint
+                         : vk::Format::eR32G32B32A32Uint)
+            : bc4 ? vk::Format::eBc4UnormBlock
+                  : vk::Format::eBc7UnormBlock,
+            raw   ? (bc4 ? Prospero::BufferFormat::k16_16_16_16UInt
+                         : Prospero::BufferFormat::k32_32_32_32UInt)
+            : bc4 ? Prospero::BufferFormat::kBc4UNorm
+                  : Prospero::BufferFormat::kBc7UNorm,
+            Prospero::ImageType::kColor2D, {texels, texels, 1}, layers, block,
+            1);
+        desc.info.resources.levels = raw ? levels : texture_levels;
+        desc.info.tile_mode = Prospero::TileMode::kStandard4KB;
+        desc.info.UpdateSize();
+        desc.view_info.type = vk::ImageViewType::e2DArray;
+        desc.view_info.layer_count = layers;
+        desc.view_info.level_count = raw ? 1 : texture_levels;
+        if (raw) {
+          desc.type = BindingType::Storage;
+          desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        }
+        return desc;
+      };
+      // The shader's writes: every level of the raw image holds `word`.
+      const auto stream = [&](uint64_t address, bool bc4, uint32_t word) {
+        auto raw = describe(address, true, bc4);
+        const auto id = cache.FindImage(raw);
+        (void)cache.FindTexture(id, raw);
+        vk::ClearValue clear{};
+        std::fill_n(clear.color.uint32.data(), 4, word);
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eColor, 0, levels, 0, layers}, clear);
+        cache.MarkGpuWritten(id);
+        return id;
+      };
+      const auto retire = [&](const char *step, ImageId id) {
+        TextureCacheTestAccess::ConfigureGarbageCollection(
+            cache, std::array{id}, 100, UINT64_MAX);
+        Require(name, step,
+                TextureCacheTestAccess::CollectOverLimit(cache, 64ull << 20u,
+                                                         0) == 1 &&
+                    !TextureCacheTestAccess::Contains(cache, id),
+                "the collection did not retire the raw image");
+        const auto tick = scheduler.CurrentTick();
+        scheduler.Finish();
+        scheduler.WaitPriorityOperations(tick);
+      };
+      // The first block of every level and layer of an image.
+      const auto expect = [&](const char *step, ImageId id, bool raw, bool bc4,
+                              uint32_t word, const char *message) {
+        const uint32_t block_words = bc4 ? 2 : 4;
+        const uint32_t texels = raw ? 1 : 4;
+        std::vector<vk::BufferImageCopy> copies;
+        for (uint32_t level = 0; level < levels; level++) {
+          for (uint32_t layer = 0; layer < layers; layer++) {
+            vk::BufferImageCopy copy{};
+            copy.bufferOffset = copies.size() * block_words * 4u;
+            copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, level,
+                                     layer, 1};
+            copy.imageExtent = vk::Extent3D{texels, texels, 1};
+            copies.push_back(copy);
+          }
+        }
+        const auto words = copies.size() * block_words;
+        auto readback = CreateHostBuffer(name, words * 4u,
+                                         vk::BufferUsageFlagBits::eTransferDst,
+                                         std::vector<u32>(words));
+        cache.GetImage(id).Download(copies, readback.buffer, 0, readback.size);
+        vk::MemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        scheduler.Current().Handle().pipelineBarrier(
+            vk::PipelineStageFlagBits::eTransfer,
+            vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
+            nullptr);
+        scheduler.Finish();
+        // The raw image's 16-bit channels keep the low half of the word.
+        const auto stored =
+            bc4 ? (word & 0xffffu) | (word & 0xffffu) << 16u : word;
+        Require(name, step,
+                ReadBuffer(name, readback, words) ==
+                    std::vector<u32>(words, stored),
+                message);
+        DestroyBuffer(&readback);
+      };
+
+      for (const bool bc4 : {false, true}) {
+        const uint64_t address = base + (bc4 ? stride : 0);
+        auto texture = describe(address, false, bc4);
+        Require(name, "fixture",
+                texture.info.data.size <= stride &&
+                    texture.info.data.size ==
+                        describe(address, true, bc4).info.data.size,
+                "the BC array does not fit its memory or the raw image covers "
+                "another range");
+        const auto [buffer, offset] =
+            buffers.ObtainBuffer(address, texture.info.data.size, true, false);
+        buffer->Fill(offset, texture.info.data.size, old_word);
+        retire("buffer with an earlier texture",
+               stream(address, bc4, 0x00001234u));
+        for (int again = 0; again < 2; again++) {
+          const auto id = cache.FindImage(texture);
+          (void)cache.FindTexture(id, texture);
+          expect("buffer with an earlier texture", id, false, bc4, 0x00001234u,
+                 "the BC array shows the earlier texture instead of the blocks "
+                 "streamed through the raw image");
+          TextureCacheTestAccess::DeleteImage(cache, id);
+        }
+      }
+
+      const uint64_t address = base + 2 * stride;
+      auto texture = describe(address, false, false);
+      retire("no buffer", stream(address, false, 0x11112222u));
+      const auto *first_block = reinterpret_cast<const uint32_t *>(
+          address + texture.info.mip_layout[0].offset);
+      Require(name, "no buffer",
+              *first_block == 0x11112222u &&
+                  !buffers.IsRegionRegistered(address, texture.info.data.size),
+              "without a buffer the blocks were not stored in guest memory");
+      auto id = cache.FindImage(texture);
+      (void)cache.FindTexture(id, texture);
+      expect("no buffer", id, false, false, 0x11112222u,
+             "the BC array lost blocks stored in guest memory");
+      // Written back once more, then streamed again while a buffer holds the
+      // memory: the blocks go into the buffer, newer than the write-back.
+      TextureCacheTestAccess::DeleteImage(cache, id);
+      retire("written back again", stream(address, false, 0x22223333u));
+      Require(name, "written back again", *first_block == 0x22223333u,
+              "the second write-back did not land in guest memory");
+      (void)buffers.ObtainBuffer(address, texture.info.data.size, false, false);
+      retire("streamed over a buffer", stream(address, false, 0x33334444u));
+      auto raw = describe(address, true, false);
+      id = cache.FindImage(raw);
+      (void)cache.FindTexture(id, raw);
+      expect("streamed over a buffer", id, true, false, 0x33334444u,
+             "the raw image took an older write-back's bytes instead of the "
+             "blocks that went into the buffer after it");
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "raw-block fixed mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "raw-block direct-memory release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // Over the device memory limit the collector deletes images unused for a few
   // frames, oldest first, until usage is back under the limit: those guest
   // memory holds first, then GPU-written ones after writing them back. Images
@@ -82581,6 +82786,7 @@ int main(int argc, char **argv) {
     vulkan.CheckUnusedLayoutHold();
     vulkan.CheckOverLimitCollection();
     vulkan.CheckWrittenBackBufferCopy();
+    vulkan.CheckRawBlockWriteBack();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--transient-alias-only") == 0) {
@@ -82590,6 +82796,7 @@ int main(int argc, char **argv) {
     vulkan.CheckUnusedLayoutHold();
     vulkan.CheckOverLimitCollection();
     vulkan.CheckWrittenBackBufferCopy();
+    vulkan.CheckRawBlockWriteBack();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-offset-only") == 0) {

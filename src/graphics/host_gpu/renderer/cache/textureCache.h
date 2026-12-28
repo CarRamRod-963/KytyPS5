@@ -512,9 +512,14 @@ private:
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
+	// Whether the image has the tiling of streamed textures (render targets have their own) and
+	// no metadata whose history a write-back record would have to keep.
+	[[nodiscard]] static bool IsTextureMemory(const ImageInfo& info) noexcept;
 	// Writes a GPU-written image back into its memory when its copy completes. With
 	// `held`, guest accesses to that memory wait until it landed (the image is about to be freed,
-	// so nothing else watches the memory: a guest store before the copy lands would be lost).
+	// so nothing else watches the memory: a guest store before the copy lands would be lost), and
+	// a texture (IsTextureMemory) goes into the buffers that cache its memory instead, if any do:
+	// the image created over it next is read from them.
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool held = false,
 	                                       MemoryReclaim::Rule rule = MemoryReclaim::Rule::Any);
 	// Whether a maybe-dirty image is CPU-dirty, from its unwatched edge pages.
