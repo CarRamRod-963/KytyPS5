@@ -2493,12 +2493,15 @@ constexpr auto PrecompileBuildBudget = std::chrono::seconds {300};
 // The renderer waits this long at most for a running precompile build of a program it needs,
 // then builds the pipeline itself.
 constexpr auto PrecompileExpediteWait = std::chrono::seconds {30};
-// Precompile order: recorded and listed programs and pipelines by their FirstSeenPosition (below
-// 2^32), then the created shaders without a record by theirs.
-constexpr uint64_t PrecompileCreatedOrder = uint64_t {1} << 32u;
+// Precompile order, each class by its FirstSeenPosition (below 2^32): recorded and listed
+// programs and pipelines whose shaders the guest has created and is about to use
+// (CreatedShaderBuilds), the other recorded and listed ones, then the created shaders without a
+// record.
+constexpr uint64_t PrecompileRecordedOrder = uint64_t {1} << 32u;
+constexpr uint64_t PrecompileCodeOnlyOrder = uint64_t {1} << 33u;
 // A background rebuild builds the pipelines the cache it replaces still provides after all others
 // (PrecompileOutcome::Provided): their order is raised by this much.
-constexpr uint64_t PrecompileProvidedOrder = uint64_t {1} << 33u;
+constexpr uint64_t PrecompileProvidedOrder = uint64_t {1} << 34u;
 // The precompile keeps its boot threads while recorded or listed builds were queued this
 // recently: the guest creates its shaders during the boot, and the list resolves as it does.
 constexpr auto PrecompileBootQuiet = std::chrono::seconds {120};
@@ -2529,7 +2532,18 @@ void PipelineCache::SetCreatedCode(std::unique_ptr<ShaderCodeStore> store) {
 	ShaderSetCreatedCodeSink([this](const ShaderCreatedCode& shader) {
 		static constexpr std::array<const char*, 9> Names = {"CS",  "PS",  "GS",  "HS", "GSF",
 		                                                     "HSF", "GSB", "HSB", "FS"};
-		if (!m_created_code->Add(shader.binary_type, shader.code)) {
+		const bool added = m_created_code->Add(shader.binary_type, shader.code);
+		{
+			std::lock_guard lock(m_list_mutex);
+			for (const auto& build: m_created_builds.OnCreated(shader.code)) {
+				if (m_precompile_queue != nullptr &&
+				    m_precompile_queue->MoveForward(build.key, build.position,
+				                                    PrecompileProvidedOrder)) {
+					m_created_moved.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		}
+		if (!added) {
 			return;
 		}
 		{
@@ -2656,7 +2670,7 @@ void PipelineCache::EnqueuePrecompileJob(uint64_t key, std::string label, Precom
 		return;
 	}
 	progress.Accepted();
-	if (order < PrecompileCreatedOrder) {
+	if (order < PrecompileCodeOnlyOrder) {
 		m_last_recorded_enqueue.store(std::chrono::steady_clock::now().time_since_epoch().count(),
 		                              std::memory_order_relaxed);
 	}
@@ -2752,7 +2766,7 @@ void PipelineCache::UpdatePrecompileThreads() {
 	const auto last_recorded = std::chrono::steady_clock::time_point(
 	    std::chrono::steady_clock::duration(m_last_recorded_enqueue.load()));
 	const bool booting =
-	    !m_game_rendering && (m_precompile_queue->QueuedBelow(PrecompileCreatedOrder) != 0 ||
+	    !m_game_rendering && (m_precompile_queue->QueuedBelow(PrecompileCodeOnlyOrder) != 0 ||
 	                          now - last_recorded < PrecompileBootQuiet);
 	const auto threads = booting ? m_precompile_queue->ThreadCount() : m_precompile_steady_threads;
 	if (threads != m_precompile_queue->ActiveThreads()) {
@@ -2774,9 +2788,18 @@ void PipelineCache::EndPrecompileForExit() {
 	}
 }
 
+uint64_t PipelineCache::RecordedOrder(uint64_t key, uint64_t position,
+                                      std::span<const ShaderCodeId> shaders) {
+	const bool created = m_created_builds.Add({.key = key, .position = position}, shaders);
+	return created ? position : PrecompileRecordedOrder + position;
+}
+
 void PipelineCache::EnqueuePrecompile(std::shared_ptr<const ComputeProgramRecord> record,
                                       bool code_only, uint64_t position) {
-	const auto key = record->Key();
+	const auto key   = record->Key();
+	const auto code  = ShaderCodeId::Of(*record->code);
+	const auto order = code_only ? PrecompileCodeOnlyOrder + position
+	                             : RecordedOrder(key, position, std::span(&code, 1));
 	auto       label =
 	    fmt::format("{} CS {:016x}", code_only ? "created" : "recorded", record->shader_hash);
 	(void)EnqueuePrecompileJob(
@@ -2790,13 +2813,21 @@ void PipelineCache::EnqueuePrecompile(std::shared_ptr<const ComputeProgramRecord
 		                                    mode, &cancel, target.history, target.previous,
 		                                    &keeper);
 	    },
-	    code_only ? PrecompileCreatedOrder + position : position);
+	    order);
 }
 
 void PipelineCache::EnqueuePrecompile(
     std::shared_ptr<const GraphicsPipelineRecord>           record,
     std::vector<std::shared_ptr<const GraphicsStageRecord>> stages, uint64_t position) {
-	const auto key = record->Key();
+	const auto                key = record->Key();
+	std::vector<ShaderCodeId> shaders;
+	for (const auto& stage: stages) {
+		shaders.push_back(stage->code_id);
+		if (stage->back_code_id) {
+			shaders.push_back(stage->back_code_id);
+		}
+	}
+	const auto order = RecordedOrder(key, position, shaders);
 	auto       label =
 	    fmt::format("pipeline {:016x} (VS {:016x} PS {:016x})", key, stages.front()->shader_hash,
 	                record->pixel_stage != 0 ? stages.back()->shader_hash : 0);
@@ -2806,7 +2837,7 @@ void PipelineCache::EnqueuePrecompile(
 	     stages = std::move(stages)](PipelineBuildMode mode, const std::atomic<bool>& cancel) {
 		    return PrecompileGraphicsPipeline(*record, stages, mode, target, &cancel);
 	    },
-	    position);
+	    order);
 }
 
 void PipelineCache::QueueResolved(PipelineListResolver::Resolved resolved) {
@@ -3136,12 +3167,16 @@ void PipelineCache::LogPrecompileStats(const char* when) {
 	const auto counts = m_precompile_progress.Get();
 	PipelineCacheLog(
 	    "Precompile {}: {} pipelines already in the driver cache, {} compiled ({} s of "
-	    "driver time), {} skipped, {} timed out{}",
+	    "driver time), {} skipped, {} timed out{}{}",
 	    when, counts.cached, counts.compiled, counts.compile_ms / 1000u, counts.skipped,
 	    counts.timed_out,
 	    counts.provided != 0
 	        ? fmt::format(" ({} were built after the others: the replaced cache provided them)",
 	                      counts.provided)
+	        : std::string {},
+	    m_created_moved.load() != 0
+	        ? fmt::format("; {} went first when the game created their shaders",
+	                      m_created_moved.load())
 	        : std::string {});
 }
 

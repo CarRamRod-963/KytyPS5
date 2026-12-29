@@ -57,6 +57,21 @@ uint64_t PipelineCompileQueue::Enqueue(Job job, uint64_t order) {
 	return ticket;
 }
 
+bool PipelineCompileQueue::MoveForward(uint64_t ticket, uint64_t order, uint64_t limit) {
+	auto&           state = *m_state;
+	std::lock_guard lock(state.mutex);
+	const auto      found = state.job_orders.find(ticket);
+	if (found == state.job_orders.end() || found->second <= order || found->second >= limit) {
+		return false;
+	}
+	auto job = state.jobs.extract({found->second, ticket});
+	EXIT_IF(job.empty());
+	job.key().first = order;
+	state.jobs.insert(std::move(job));
+	found->second = order;
+	return true;
+}
+
 void PipelineCompileQueue::TakeCompleted(std::vector<Completion>& out) {
 	auto&           state = *m_state;
 	std::lock_guard lock(state.mutex);

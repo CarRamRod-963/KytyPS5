@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/pipeline/createdShaderBuilds.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestFormat.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineListTool.h"
@@ -6,6 +7,7 @@
 #include "graphics/shader/shaderProgramSize.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1221,6 +1223,25 @@ void TestProgramWords() {
   Check(resolved.pipelines.size() == 1 &&
             *resolved.pipelines[0].pixel_stage->code == *program,
         "a created binary resolves the stage that names its program words");
+
+  Libs::Graphics::CreatedShaderBuilds builds;
+  const std::array<ShaderCodeId, 2> both{vs.code_id, ps.code_id};
+  Check(!builds.Add({.key = 5, .position = 50}, both),
+        "a build waits for shaders the guest has not created");
+  Check(builds.OnCreated(*vs.code).empty(), "one shader of two is not enough");
+  Check(builds.OnCreated(binary) ==
+            std::vector<Libs::Graphics::CreatedShaderBuilds::Build>{{5, 50}},
+        "the last shader, named by its program words, makes the build ready");
+  Check(builds.OnCreated(binary).empty(), "a build is ready once");
+  Check(builds.Add({.key = 6, .position = 1}, both),
+        "a build whose shaders exist is ready at once");
+  const std::array<ShaderCodeId, 3> twice{ShaderCodeId::Of(*Code(71, 9)),
+                                          ShaderCodeId::Of(*Code(71, 9)),
+                                          vs.code_id};
+  Check(!builds.Add({.key = 7, .position = 2}, twice) &&
+            !builds.Add({.key = 8, .position = 3}, std::span(twice).first(1)) &&
+            builds.OnCreated(*Code(71, 9)).size() == 2,
+        "one shader readies every build that waits for it alone");
 
   const auto path = TempPath("program.v5.created");
   ShaderCodeStore store(path);

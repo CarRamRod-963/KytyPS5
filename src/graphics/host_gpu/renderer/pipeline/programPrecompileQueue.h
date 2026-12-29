@@ -203,6 +203,15 @@ public:
 		return true;
 	}
 
+	// Moves a key's queued job to `order` if that lets it start earlier, unless its order is
+	// `limit` or more (PipelineCompileQueue::MoveForward).
+	bool MoveForward(uint64_t key, uint64_t order, uint64_t limit = UINT64_MAX) {
+		std::lock_guard lock(m_mutex);
+		const auto      entry = m_tickets.find(key);
+		return !m_stopped && entry != m_tickets.end() && entry->second != 0 &&
+		       m_queue.MoveForward(entry->second, order, limit);
+	}
+
 	// Returns once the program's job has finished: runs it on the calling thread if it has not
 	// started, waits for it if it is running. Returns at once for a key without a job.
 	void Expedite(uint64_t key) { (void)Expedite(key, std::chrono::milliseconds::max()); }

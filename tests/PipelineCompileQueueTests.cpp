@@ -232,6 +232,44 @@ void TestOrder() {
 	Check(queue.QueuedBelow(~uint64_t {0}) == 0, "nothing is queued after the jobs ran");
 }
 
+void TestMoveForward() {
+	PipelineCompileQueue queue(1, [](uint64_t) {});
+	Gate                 started;
+	Gate                 release;
+	std::vector<int>     ran;
+	const auto           running = queue.Enqueue([&] {
+        started.Release();
+        release.Wait();
+        return uint64_t {0};
+	});
+	started.Wait();
+	std::vector<uint64_t> tickets;
+	for (int id = 0; id < 5; id++) {
+		tickets.push_back(queue.Enqueue(
+		    [&, id] {
+			    ran.push_back(id);
+			    return uint64_t {0};
+		    },
+		    100 + static_cast<uint64_t>(id)));
+	}
+	Check(queue.MoveForward(tickets[3], 7), "a queued job moves ahead");
+	Check(!queue.MoveForward(tickets[1], 101) && !queue.MoveForward(tickets[1], 200),
+	      "a job never moves back");
+	Check(!queue.MoveForward(tickets[4], 1, 104) && queue.MoveForward(tickets[4], 9, 105),
+	      "a job at the limit stays where it is");
+	Check(!queue.MoveForward(running, 0) && !queue.MoveForward(999, 0),
+	      "a running or unknown job does not move");
+	Check(queue.QueuedBelow(100) == 2, "moved jobs are counted by their new order");
+	// A moved job can still be expedited.
+	Check(queue.Expedite(tickets[4], std::chrono::milliseconds {0}) ==
+	              PipelineCompileQueue::Expedited::Ran &&
+	          ran == std::vector<int> {4},
+	      "a moved job is found by its ticket");
+	release.Release();
+	queue.WaitIdle();
+	Check(ran == std::vector<int> {4, 3, 0, 1, 2}, "the others start in their old order");
+}
+
 void TestActiveThreads() {
 	PipelineCompileQueue queue(4, [](uint64_t) {}, {.low_priority = true});
 	Check(queue.ThreadCount() == 4 && queue.ActiveThreads() == 4, "all workers start active");
@@ -340,6 +378,7 @@ int main() {
 	TestStop();
 	TestExpedite();
 	TestOrder();
+	TestMoveForward();
 	TestActiveThreads();
 	TestAbandon();
 	std::printf("PipelineCompileQueueTests: all tests passed\n");

@@ -7,6 +7,7 @@
 #include "common/shaderProgress.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/pipeline/createdShaderBuilds.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheHistory.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheRebuild.h"
 #include "graphics/host_gpu/renderer/pipeline/pendingDrawPolicy.h"
@@ -411,6 +412,10 @@ private:
 	std::mutex                            m_list_mutex;
 	std::unique_ptr<PipelineListResolver> m_list_resolver;
 	bool                                  m_list_open = false;
+	// The queued recorded and listed builds by the shaders they need (also under m_list_mutex):
+	// once the guest has created those, a build goes before the others.
+	CreatedShaderBuilds m_created_builds;
+	std::atomic<size_t> m_created_moved {0};
 	// Keys the imported list predicts (compute program and graphics pipeline records).
 	std::unordered_set<uint64_t> m_list_keys;
 	// Of those, the ones whose builds finished into the driver cache: by this session or, for the
@@ -554,7 +559,8 @@ private:
 	void QueuePrecompile(uint32_t thread_count, bool with_created = true,
 	                     bool with_recorded = true);
 	// `position` is the record's FirstSeenPosition: recorded and listed builds run in that order,
-	// before the created shaders (code_only).
+	// those whose shaders the guest has created first, and all of them before the created shaders
+	// without a record (code_only). Called with m_list_mutex held.
 	void EnqueuePrecompile(std::shared_ptr<const ComputeProgramRecord> record, bool code_only,
 	                       uint64_t position);
 	void EnqueuePrecompile(std::shared_ptr<const GraphicsPipelineRecord>           record,
@@ -576,6 +582,8 @@ private:
 	// ago) and the game is not rendering steadily, else the steady thread count.
 	void        UpdatePrecompileThreads();
 	void        QueueResolved(PipelineListResolver::Resolved resolved);
+	// The order of a recorded or listed build at `position` that needs `shaders`.
+	uint64_t RecordedOrder(uint64_t key, uint64_t position, std::span<const ShaderCodeId> shaders);
 	void        ImportPipelineList();
 	// Moves the precompile queue out (null when none), so that created shaders stop queueing
 	// into it.

@@ -59,6 +59,10 @@ public:
 	// Returns the ticket that the job's completion carries. Jobs with a lower `order` start
 	// first. Not allowed after Stop.
 	uint64_t Enqueue(Job job, uint64_t order = 0);
+	// Moves a queued job to `order` if that lets it start earlier, unless its order is `limit` or
+	// more. Returns whether it moved the job; one that runs, has finished or is unknown it does
+	// not.
+	bool MoveForward(uint64_t ticket, uint64_t order, uint64_t limit = UINT64_MAX);
 	// Appends the results finished since the last call, in completion order.
 	void TakeCompleted(std::vector<Completion>& out);
 	// Jobs queued, running, or finished and not collected yet.
