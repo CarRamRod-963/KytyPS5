@@ -59457,7 +59457,8 @@ TestCase BufferStoreFormatXyzResource8UintWritesOneByte() {
   return test;
 }
 
-TestCase BufferStoreFormatXAddTidUsesLaneIndex() {
+// Every lane of a group of 64 stores to the record of its number in the wave.
+template <u32 wave_size = 32> TestCase BufferStoreFormatXAddTidUsesLaneIndex() {
   using O = ShaderOpcode;
 
   std::vector<u32> code;
@@ -59467,23 +59468,26 @@ TestCase BufferStoreFormatXAddTidUsesLaneIndex() {
   AppendEnd(&code);
 
   TestCase test;
-  test.name = "BufferStoreFormatXAddTidUsesLaneIndex";
+  test.name = wave_size == 32 ? "BufferStoreFormatXAddTidUsesLaneIndex"
+                              : "BufferStoreFormatXAddTidWave64";
   test.code = code;
   test.initial = std::vector<u32>(64, 0);
   test.expected = std::vector<u32>(64, 0);
-  std::fill_n(test.expected.begin(), 32, 0x12345678u);
+  std::fill_n(test.expected.begin(), wave_size, 0x12345678u);
   test.opcodes = {O::V_MOV_B32, O::BUFFER_STORE_FORMAT_X, O::S_ENDPGM};
   test.compute_info.threads_num[0] = 64;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
   test.compute_info.thread_ids_num = 0;
-  test.compute_info.wave_size = 32;
+  test.compute_info.wave_size = wave_size;
   test.has_compute_info = true;
   test.user_data = MakeStructuredStorageBufferData(4, 64, true);
   test.has_user_data = true;
-  test.required_spirv = {"BuiltIn SubgroupLocalInvocationId"};
-  test.forbidden_spirv = {"BuiltIn LocalInvocationId",
-                          "OpGroupNonUniformBallot"};
+  if (wave_size == 32) {
+    test.required_spirv = {"BuiltIn SubgroupLocalInvocationId"};
+    test.forbidden_spirv = {"BuiltIn LocalInvocationId",
+                            "OpGroupNonUniformBallot"};
+  }
   return test;
 }
 
@@ -73398,7 +73402,8 @@ std::vector<TestCase> MakeCases() {
   AddCase(BufferStoreFormatXyzwResource323232UintWritesThreeDwords);
   AddCase(BufferStoreFormatXyResource32UintWritesOneDword);
   AddCase(BufferStoreFormatXyzResource8UintWritesOneByte);
-  AddCase(BufferStoreFormatXAddTidUsesLaneIndex);
+  AddCase(BufferStoreFormatXAddTidUsesLaneIndex<32>);
+  AddCase(BufferStoreFormatXAddTidUsesLaneIndex<64>);
   AddCase(BufferStoreFormatXDropsOutOfRangeRecord);
   AddCase(TBufferLoadVariants);
   AddCase([] { return TBufferCapturedZeroStrideOob(); });
@@ -82374,7 +82379,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, BufferLoadDwordx4SnapshotsOverlappingAddress());
     RunCase(&vulkan, BufferLoadDwordx4ZeroesOnlyOutOfBoundsTail());
     RunCase(&vulkan, BufferLoadDwordIdxenUsesDescriptorStride());
-    RunCase(&vulkan, BufferStoreFormatXAddTidUsesLaneIndex());
+    RunCase(&vulkan, BufferStoreFormatXAddTidUsesLaneIndex<32>());
     RunCase(&vulkan, FlatVirtualAddressRebasesGuestAllocation());
     RunCase(&vulkan, BufferLoadDwordx4GpuSelectedPageSplitWatched());
     return 0;
