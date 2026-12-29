@@ -25,9 +25,14 @@ enum class PendingDrawBlocker : uint8_t {
 	LinearTarget,
 	// The draw clears depth or stencil (DB_RENDER_CONTROL); the clear would be lost.
 	DepthStencilClear,
+	// The draw has no depth target. Such draws make pictures that later ones only read, often
+	// once: page tables of virtual textures, color lookup tables, interface pictures. Left out,
+	// they are missing until the guest happens to draw them again, long after the pipeline is
+	// ready. What is drawn into a scene comes again with the next frame.
+	NoDepthTarget,
 };
 inline constexpr size_t PendingDrawBlockerCount =
-    static_cast<size_t>(PendingDrawBlocker::DepthStencilClear) + 1u;
+    static_cast<size_t>(PendingDrawBlocker::NoDepthTarget) + 1u;
 
 struct PendingDrawDescription {
 	bool skip_enabled        = false;
@@ -37,6 +42,7 @@ struct PendingDrawDescription {
 	bool linear_color_target = false;
 	bool linear_depth_write  = false;
 	bool depth_stencil_clear = false;
+	bool no_depth_target     = false;
 };
 
 [[nodiscard]] constexpr PendingDrawBlocker
@@ -59,6 +65,9 @@ PendingDrawSkipBlocker(const PendingDrawDescription& draw) {
 	if (draw.depth_stencil_clear) {
 		return PendingDrawBlocker::DepthStencilClear;
 	}
+	if (draw.no_depth_target) {
+		return PendingDrawBlocker::NoDepthTarget;
+	}
 	return PendingDrawBlocker::None;
 }
 
@@ -71,6 +80,7 @@ PendingDrawSkipBlocker(const PendingDrawDescription& draw) {
 		case PendingDrawBlocker::QueryActive: return "inside a query";
 		case PendingDrawBlocker::LinearTarget: return "linear render target";
 		case PendingDrawBlocker::DepthStencilClear: return "depth/stencil clear";
+		case PendingDrawBlocker::NoDepthTarget: return "no depth target";
 	}
 	return "unknown";
 }

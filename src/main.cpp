@@ -230,9 +230,10 @@ static void PrintUsage() {
 	    "                                       in the background.\n");
 	::printf(
 	    "  --no-skip-pending-draws              Wait for the pipeline of every draw. By default a\n"
-	    "                                       draw that only changes the picture is left out\n"
-	    "                                       while its pipeline builds in the background (at\n"
-	    "                                       most 2 s per pipeline).\n");
+	    "                                       draw into a scene (with a depth target) that\n"
+	    "                                       only changes the picture is left out while its\n"
+	    "                                       pipeline builds in the background (at most 2 s\n"
+	    "                                       per pipeline).\n");
 	::printf(
 	    "  --precompile-pipelines               Build the compute and graphics pipelines recorded\n"
 	    "                                       in earlier sessions, and those of compute shaders\n"

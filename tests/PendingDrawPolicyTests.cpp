@@ -57,6 +57,11 @@ void TestBlockers() {
   Check(PendingDrawSkipBlocker(draw) == PendingDrawBlocker::DepthStencilClear,
         "a depth/stencil clear draw waits");
 
+  draw = PictureOnly();
+  draw.no_depth_target = true;
+  Check(PendingDrawSkipBlocker(draw) == PendingDrawBlocker::NoDepthTarget,
+        "a draw without a depth target waits");
+
   // The option gates everything, even a draw that would be safe to skip.
   draw = {.compute = true, .writes_memory = true};
   Check(PendingDrawSkipBlocker(draw) == PendingDrawBlocker::Disabled,

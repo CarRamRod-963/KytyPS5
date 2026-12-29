@@ -38659,10 +38659,11 @@ public:
       // passed, the draw waits for its pipeline.
       {
         static const auto skip_pixels = [] {
-          std::array<std::vector<u32>, 6> result;
-          constexpr std::array<u32, 6> colors{0x3e800000u, 0x3f000000u,
+          std::array<std::vector<u32>, 7> result;
+          constexpr std::array<u32, 7> colors{0x3e800000u, 0x3f000000u,
                                               0x3f400000u, 0x3e000000u,
-                                              0x3e200000u, 0x3e600000u};
+                                              0x3e200000u, 0x3e600000u,
+                                              0x3f200000u};
           for (uint32_t index = 0; index < result.size(); index++) {
             auto &code = result[index];
             AppendVMovLiteral(&code, 0, colors[index]);
@@ -38735,6 +38736,19 @@ public:
                 PipelineCacheTestAccess::SetSkipPendingDraws(
                     pipelines, true, std::chrono::hours(1)),
                 "the pipeline cache has no background compile queue");
+        // A picture without a depth target may be drawn only once.
+        Require(name, "pending draw without a depth target",
+                drawn(draw_pixel(6), 0x3f200000u) &&
+                    PipelineCacheTestAccess::PendingBuilds(pipelines) == 0 &&
+                    PipelineCacheTestAccess::DrawStops(
+                        pipelines, PendingDrawBlocker::NoDepthTarget) == 1,
+                "a draw without a depth target was left out");
+        stencil_target.z_info.htile_acceleration = false;
+        registers.SetDepthRenderTarget(stencil_target);
+        registers.SetRenderControl({});
+        registers.SetDepthControl(
+            {.z_enable = true,
+             .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
         Require(name, "pending draw skipped",
                 untouched(draw_pixel(1)) &&
                     PipelineCacheTestAccess::PendingBuilds(pipelines) == 1,
@@ -38841,6 +38855,7 @@ public:
                 "a draw past the skip window did not wait for its pipeline");
         (void)PipelineCacheTestAccess::SetSkipPendingDraws(
             pipelines, false, PendingDrawSkipWindow);
+        registers.SetDepthControl({});
 
         // Graphics precompile: the pipeline of the last draw, rebuilt from its
         // records alone in a fresh driver cache, which then holds it: the

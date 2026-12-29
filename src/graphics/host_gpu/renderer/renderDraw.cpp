@@ -1158,6 +1158,8 @@ static PendingDrawDescription DescribePendingDraw(const DrawRenderState&        
 	if (depth.image_id) {
 		draw.linear_depth_write  = !depth.desc.info.IsTiled() && depth.AttachmentWriteAspects();
 		draw.depth_stencil_clear = depth.depth_clear_enable || depth.stencil_clear_enable;
+	} else {
+		draw.no_depth_target = true;
 	}
 	return draw;
 }
