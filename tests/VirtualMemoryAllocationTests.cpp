@@ -1975,13 +1975,47 @@ void TestClampRangeSkipsStateLock() {
 	const auto  base =
 	    MapNamedFlexible(test, 2 * SceKernelPageSize, SceKernelProtCpuRw, "clamp_range_unlocked");
 	uint64_t   clamped   = 0;
-	const bool unblocked = RunDuringParkedMap(test, std::chrono::seconds(5), [&](uint64_t) {
+        uint64_t mapped = 0;
+        const bool unblocked = RunDuringParkedMap(test, std::chrono::seconds(5), [&](uint64_t) {
 		clamped = ClampRangeSize(base + 0x100, 2 * SceKernelPageSize - 0x200);
+                mapped = MappedRangeSize(base + 0x100,
+                                         2 * SceKernelPageSize - 0x200);
 	});
 	CheckOk(test, KernelMunmap(base, 2 * SceKernelPageSize), "KernelMunmap");
 	Check(test, unblocked, "clamping a backed range waited for a state change");
-	Check(test, clamped == 2 * SceKernelPageSize - 0x200, "a backed range was clamped");
-	std::printf("[host]    %-48s ok\n", test);
+        Check(test,
+              clamped == 2 * SceKernelPageSize - 0x200 && mapped == clamped,
+              "a backed range was clamped");
+        std::printf("[host]    %-48s ok\n", test);
+}
+
+// The walk over the ranges must not run while a mapping changes them: it sees
+// the parked mapping, which may fill the hole behind the page, or not at all.
+void TestRangeSizesWaitForStateChanges() {
+  using namespace Libs::LibKernel::Memory;
+  const char *test = "RangeSizesWaitForStateChanges";
+  const auto base = MapPageBeforeHole(test, "range_sizes_wait");
+  uint64_t size = 0;
+  uint64_t parked = 0;
+  for (const bool clamp : {true, false}) {
+    const bool finished = RunDuringParkedMap(
+        test, std::chrono::milliseconds(100), [&](uint64_t address) {
+          parked = address;
+          size = clamp ? ClampRangeSize(base, 2 * SceKernelPageSize)
+                       : MappedRangeSize(base, 2 * SceKernelPageSize);
+        });
+    Check(test, !finished,
+          clamp ? "ClampRangeSize walked the ranges inside a state change"
+                : "MappedRangeSize walked the ranges inside a state change");
+    Check(test,
+          size == (parked == base + SceKernelPageSize ? 2u : 1u) *
+                      SceKernelPageSize,
+          "a range walk did not see the finished mapping");
+  }
+  Check(test, MappedRangeSize(base, 2 * SceKernelPageSize) == SceKernelPageSize,
+        "a mapped range did not stop at its hole");
+  CheckOk(test, KernelMunmap(base, SceKernelPageSize), "KernelMunmap");
+  std::printf("[host]    %-48s ok\n", test);
 }
 
 void TestTrackerProtectSharesBackingReads() {
@@ -7558,6 +7592,7 @@ int main(int argc, char** argv) {
 		RunTest(TestQueriesWaitForStateChanges);
 		RunTest(TestTrackerProtectSharesBackingReads);
 		RunTest(TestClampRangeSkipsStateLock);
+	RunTest(TestRangeSizesWaitForStateChanges);
 		RunTest(TestCompareBackingMatchesRead);
 		RunTest(TestSparseBackingReadPreservesResidency);
 		RunTest(TestCopySparseMemoryMappings);
@@ -7635,6 +7670,7 @@ int main(int argc, char** argv) {
 	RunTest(TestQueriesWaitForStateChanges);
 	RunTest(TestTrackerProtectSharesBackingReads);
 	RunTest(TestClampRangeSkipsStateLock);
+	RunTest(TestRangeSizesWaitForStateChanges);
 	RunTest(TestCompareBackingMatchesRead);
 	RunTest(TestGuestAddressSpaceHasNoFixedFallback);
 	RunTest(TestGuestFreeRangeSearchDoesNotUnderflow);

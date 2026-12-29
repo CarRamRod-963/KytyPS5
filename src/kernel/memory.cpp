@@ -914,11 +914,8 @@ uint64_t GpuWriteSequence() {
 	           : 0;
 }
 
-uint64_t MappedRangeSize(uint64_t vaddr, uint64_t size) {
-	return g_virtual_ranges == nullptr ? 0 : g_virtual_ranges->ClampRangeSize(vaddr, size, false);
-}
-
-uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
+// Any thread: guest threads change the ranges meanwhile.
+static uint64_t CommittedRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	// Backed pages lie in committed ranges, so a fully backed buffer needs no range walk. Up to
 	// 16 MiB (1024 pages) the page walk costs about as much as the locked range walk.
 	if (size <= (uint64_t {1} << 24u) && g_guest_address_space->IsBacked(vaddr, size)) {
@@ -926,8 +923,15 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	}
 
 	std::shared_lock state(g_memory_state_mutex);
-	const auto       clamped_size = g_virtual_ranges->ClampRangeSize(vaddr, size, span_holes);
-	state.unlock();
+	return g_virtual_ranges->ClampRangeSize(vaddr, size, span_holes);
+}
+
+uint64_t MappedRangeSize(uint64_t vaddr, uint64_t size) {
+	return g_virtual_ranges == nullptr ? 0 : CommittedRangeSize(vaddr, size, false);
+}
+
+uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
+	const auto clamped_size = CommittedRangeSize(vaddr, size, span_holes);
 	if (clamped_size == 0) {
 		EXIT("Memory: attempted to access invalid address 0x%016" PRIx64 " with size 0x%016" PRIx64
 		     "\n",
