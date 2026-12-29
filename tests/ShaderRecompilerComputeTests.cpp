@@ -262,6 +262,10 @@ struct BufferCacheTestAccess {
 
   static void DrainPublished(BufferCache &cache) { cache.DrainPublished(); }
 
+  static StreamBuffer &StagingRing(BufferCache &cache) {
+    return cache.m_staging_buffer;
+  }
+
   static uint64_t &InPlaceLimit(BufferCache &cache) {
     return cache.m_in_place_limit;
   }
@@ -11022,6 +11026,89 @@ public:
   // them waits for the next other command or the end of the batch, a copy over
   // bytes an earlier copy of the batch wrote is ordered after it, and outside a
   // batch every copy is finished at once.
+  // One synchronization uploads two buffers, and the bytes of the second wrap
+  // the staging ring over those of the first: each buffer gets its own bytes.
+  void CheckBdaSyncStagingWrap() {
+    constexpr const char *name = "BdaSyncStagingWrap";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    auto &ring = BufferCacheTestAccess::StagingRing(cache);
+    // The first buffer's bytes lie in the middle of the ring. The second one
+    // does not fit behind them, so its bytes start over and cross the middle.
+    const auto half = ring.Size() / 2;
+    const auto second_size = half + 64 * page;
+    const auto size = 2 * page + second_size;
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, page,
+                0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0,
+                                                         direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    std::memset(mapped, 0x11, page);
+    std::memset(static_cast<uint8_t *>(mapped) + 2 * page, 0x22, second_size);
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, page);
+    context.MapMemory(base + 2 * page, second_size);
+    const auto first_id = cache.FindBuffer(base, page);
+    const auto second_id = cache.FindBuffer(base + 2 * page, second_size);
+    Require(name, "two buffers", first_id != second_id,
+            "the ranges share a buffer");
+    Require(name, "ring position", ring.Map(half, 4).first != nullptr,
+            "the staging ring could not be advanced");
+    ring.Commit();
+    const auto tick = scheduler.CurrentTick();
+    context.PrepareBda();
+    Require(name, "ring wrapped", scheduler.CurrentTick() > tick,
+            "the uploads did not wrap the staging ring");
+    auto readback = CreateHostBuffer(name, 2 * sizeof(u32),
+                                     vk::BufferUsageFlagBits::eTransferDst, {});
+    const auto command = scheduler.Current().Handle();
+    const vk::MemoryBarrier before{
+        .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+    command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                            vk::PipelineStageFlagBits::eTransfer, {}, 1,
+                            &before, 0, nullptr, 0, nullptr);
+    const vk::BufferCopy first{0, 0, sizeof(u32)};
+    const vk::BufferCopy second{second_size - sizeof(u32), sizeof(u32),
+                                sizeof(u32)};
+    command.copyBuffer(cache.GetBuffer(first_id).Handle(), readback.buffer, 1,
+                       &first);
+    command.copyBuffer(cache.GetBuffer(second_id).Handle(), readback.buffer, 1,
+                       &second);
+    const vk::MemoryBarrier after{
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eHostRead};
+    command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                            vk::PipelineStageFlagBits::eHost, {}, 1, &after, 0,
+                            nullptr, 0, nullptr);
+    scheduler.Finish();
+    const auto values = ReadBuffer(name, readback, 2);
+    Require(name, "own bytes",
+            values[0] == 0x11111111u && values[1] == 0x22222222u,
+            "a buffer took the bytes of one uploaded after it");
+    context.UnmapMemory(base, page);
+    context.UnmapMemory(base + 2 * page, second_size);
+    scheduler.Finish();
+    DestroyBuffer(&readback);
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckBatchedUploads() {
     constexpr const char *name = "BatchedUploads";
     constexpr auto page = BufferCache::CACHING_PAGESIZE;
@@ -83228,6 +83315,7 @@ int main(int argc, char **argv) {
     vulkan.CheckBdaPageTableResidency();
     vulkan.CheckSparseBindOrdering();
     vulkan.CheckBdaSyncUploads();
+    vulkan.CheckBdaSyncStagingWrap();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
     vulkan.CheckBdaWatchedEviction();
@@ -83536,6 +83624,7 @@ int main(int argc, char **argv) {
   vulkan.CheckBdaPageTableResidency();
   vulkan.CheckSparseBindOrdering();
   vulkan.CheckBdaSyncUploads();
+  vulkan.CheckBdaSyncStagingWrap();
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();
   vulkan.CheckFaultBufferScan();

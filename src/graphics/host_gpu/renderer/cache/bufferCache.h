@@ -478,7 +478,6 @@ private:
 	std::vector<BufferId>       m_bda_created;
 	std::vector<vk::BufferCopy> m_bda_copies;
 	std::vector<size_t>         m_bda_copy_owners;
-	std::vector<vk::Buffer>     m_bda_sources;
 	void                        NoteGpuWrite(uint64_t vaddr, uint64_t size);
 	void                        DrainPublished();
 	std::map<uint64_t, HotPage> m_hot_pages;

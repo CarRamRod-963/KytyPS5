@@ -2341,13 +2341,14 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped, bool address_writes) {
 	}
 	// One protection change per tracking region for all the written pages (they are typically
 	// many small ranges: the guest's writes since the last synchronization), then one upload
-	// per buffer.
+	// per buffer. Each upload is recorded before the next one takes staging memory: when the
+	// staging ring wraps, it submits the recorded commands and waits for them, and takes every
+	// byte they do not read for free. An upload not recorded by then would copy the bytes of a
+	// later one into its buffer.
 	auto& copies      = m_bda_copies;
 	auto& copy_owners = m_bda_copy_owners;
-	auto& sources     = m_bda_sources;
 	copies.clear();
 	copy_owners.clear();
-	sources.clear();
 	m_memory_tracker.ForEachUploadRanges(
 	    ranges,
 	    [&](size_t index, uint64_t address, uint64_t bytes) noexcept {
@@ -2363,22 +2364,14 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped, bool address_writes) {
 				    copies[last].srcOffset = total;
 				    total += copies[last].size;
 			    }
-			    sources.push_back(UploadCopies(
-			        m_slot_buffers[id], std::span {copies}.subspan(first, last - first), total));
+			    auto&      buffer = m_slot_buffers[id];
+			    const auto upload = std::span {copies}.subspan(first, last - first);
+			    if (const auto source = UploadCopies(buffer, upload, total)) {
+				    RecordUpload(buffer, source, upload);
+			    }
 			    first = last;
 		    }
 	    });
-	size_t group = 0;
-	for (size_t first = 0; first < copies.size(); group++) {
-		const auto id   = owners[copy_owners[first]];
-		size_t     last = first;
-		while (last < copies.size() && owners[copy_owners[last]] == id) {
-			last++;
-		}
-		RecordUpload(m_slot_buffers[id], sources[group],
-		             std::span {copies}.subspan(first, last - first));
-		first = last;
-	}
 }
 
 } // namespace Libs::Graphics
