@@ -3650,7 +3650,7 @@ bool TextureCache::ClearMetaByWrite(uint64_t address, uint64_t size) {
 	found->second.clear_mask.set();
 	// A consumed clear leaves the memory untouched: the next native depth pass writes it again.
 	m_expanded_htiles.Forget(address, size);
-	return true;
+	return found->second.size == 0 || size == found->second.size;
 }
 
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {

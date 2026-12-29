@@ -9672,6 +9672,10 @@ public:
     constexpr uint64_t mixed_meta = 0x0000000204202200ull;
     constexpr uint64_t covered_meta = 0x0000000204202400ull;
     constexpr uint64_t reused_meta = 0x0000000204202500ull;
+    constexpr uint64_t larger_meta = 0x0000000204202600ull;
+    constexpr uint64_t pair_meta = 0x0000000204202700ull;
+    constexpr uint64_t second_pair_meta = 0x0000000204202800ull;
+    constexpr uint64_t beside_meta = 0x0000000204202900ull;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -9688,6 +9692,10 @@ public:
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, covered_meta, 128);
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, reused_meta,
                                               0x8000);
+    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, larger_meta, 64);
+    for (const auto address : {pair_meta, second_pair_meta, beside_meta}) {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, address, 128);
+    }
 
     // An empty dispatch must not inspect even an unreadable shader address.
     shaders.SetCsShader({.data_addr = 1});
@@ -9838,6 +9846,44 @@ public:
             executor, reused_input, command) &&
             !texture_cache.IsMetaCleared(reused_meta, 0),
         "a write smaller than the metadata surface was replaced by a clear");
+
+    // The reuse can be larger than the metadata surface, too: the write clears
+    // it, and has to reach the memory behind it.
+    ShaderRecompiler::IR::CompiledShaderInfo larger_program{};
+    ShaderRecompiler::IR::ResourceSnapshot larger_snapshot;
+    const auto larger_input =
+        MakeInput(larger_meta, false, true, larger_program, larger_snapshot);
+    Require(name, "write past a metadata surface preserved",
+            !RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+                executor, larger_input, command) &&
+                texture_cache.IsMetaCleared(larger_meta, 0),
+            "a write larger than the metadata surface was replaced by a clear");
+
+    // One dispatch may clear several surfaces. It is replaced only when every
+    // write is a clear.
+    ShaderRecompiler::IR::CompiledShaderInfo pair_program{};
+    ShaderRecompiler::IR::ResourceSnapshot pair_snapshot;
+    (void)MakeInput(pair_meta, false, true, pair_program, pair_snapshot);
+    const auto pair_input =
+        MakeInput(second_pair_meta, false, true, pair_program, pair_snapshot);
+    Require(name, "clears of two surfaces consumed",
+            RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+                executor, pair_input, command) &&
+                texture_cache.IsMetaCleared(pair_meta, 0) &&
+                texture_cache.IsMetaCleared(second_pair_meta, 0),
+            "a dispatch clearing two metadata surfaces lost one of them");
+    ShaderRecompiler::IR::CompiledShaderInfo beside_program{};
+    ShaderRecompiler::IR::ResourceSnapshot beside_snapshot;
+    (void)MakeInput(beside_meta, false, true, beside_program, beside_snapshot);
+    const auto beside_input =
+        MakeInput(reused_meta, false, true, beside_program, beside_snapshot);
+    Require(name, "write beside a clear preserved",
+            !RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+                executor, beside_input, command) &&
+                texture_cache.IsMetaCleared(beside_meta, 0) &&
+                !texture_cache.IsMetaCleared(reused_meta, 0),
+            "a dispatch writing reused metadata memory beside a clear was "
+            "replaced by the clear");
     scheduler.Finish();
     std::printf("[host]    %-32s ok\n", name);
   }

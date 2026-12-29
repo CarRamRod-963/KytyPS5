@@ -169,6 +169,9 @@ public:
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	// A write of [address, address + size) clears the metadata registered at address only when
 	// it covers a whole surface registered there: a smaller write is memory the guest reused.
+	// True when the write is that clear and nothing else, so that nothing need reach memory: a
+	// larger one also writes other memory (a guest reused the HTile of one depth target for the
+	// larger metadata of a color target).
 	[[nodiscard]] bool ClearMetaByWrite(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 	// Before a native depth pass writes the depth target `desc`: fills its guest HTile with

@@ -80,19 +80,20 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		}
 	}
 
+	// The guest reuses metadata memory for other buffers: a write of any other size at the address
+	// of a metadata surface also reaches (or only reaches) other memory, so its dispatch runs, and
+	// so does one that makes such a write beside a clear.
+	bool written = false;
+	bool cleared = true;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource = program.info.buffers[i];
-		if (resource.written) {
+		if (program.info.buffers[i].written) {
 			const auto descriptor =
 			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-			// The guest reuses metadata memory for other buffers: a smaller write at the
-			// address of a metadata surface is an ordinary dispatch.
-			if (cache.ClearMetaByWrite(descriptor.Base48(), descriptor.GetSize())) {
-				return true;
-			}
+			written = true;
+			cleared &= cache.ClearMetaByWrite(descriptor.Base48(), descriptor.GetSize());
 		}
 	}
-	return false;
+	return written && cleared;
 }
 
 bool ComputeDispatchFits(const std::array<uint32_t, 3>& max_counts, uint32_t group_x,
