@@ -371,6 +371,20 @@ TEST(EmulatorConfig, BcStorageShadowRunsOnlyWhenAskedFor) {
 	    testing::ExitedWithCode(0), "");
 }
 
+TEST(EmulatorConfig, PendingDrawsAreLeftOutUnlessTurnedOff) {
+	EXPECT_EXIT(
+	    {
+		    Config::Initialize();
+		    Config::Load(Config::ConfigOptions {});
+		    const bool            default_ok = Config::SkipPendingDrawsEnabled();
+		    Config::ConfigOptions options;
+		    options.skip_pending_draws = false;
+		    Config::Load(options);
+		    std::_Exit(default_ok && !Config::SkipPendingDrawsEnabled() ? 0 : 1);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
+
 TEST(EmulatorConfig, MemoryReclaimRunsAfterRefusedAllocationsUnlessTurnedOff) {
 	EXPECT_EXIT(
 	    {

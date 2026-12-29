@@ -229,9 +229,10 @@ static void PrintUsage() {
 	    "                                       not unoptimized first with an optimized build\n"
 	    "                                       in the background.\n");
 	::printf(
-	    "  --skip-pending-draws                 Skip draws that only change the picture while\n"
-	    "                                       their pipelines build in the background (at most\n"
-	    "                                       2 s per pipeline).\n");
+	    "  --no-skip-pending-draws              Wait for the pipeline of every draw. By default a\n"
+	    "                                       draw that only changes the picture is left out\n"
+	    "                                       while its pipeline builds in the background (at\n"
+	    "                                       most 2 s per pipeline).\n");
 	::printf(
 	    "  --precompile-pipelines               Build the compute and graphics pipelines recorded\n"
 	    "                                       in earlier sessions, and those of compute shaders\n"
@@ -509,6 +510,7 @@ static constexpr Flag FLAGS[] = {
     {"--sync-raw-image-buffers", &ConfigOptions::sync_raw_image_buffers},
     {"--no-async-pipelines", &ConfigOptions::async_pipelines_enabled, false},
     {"--skip-pending-draws", &ConfigOptions::skip_pending_draws},
+    {"--no-skip-pending-draws", &ConfigOptions::skip_pending_draws, false},
     {"--precompile-pipelines", &ConfigOptions::precompile_pipelines},
     {"--precompile-only", &ConfigOptions::precompile_only},
     {"--rebuild-pipeline-cache", &ConfigOptions::rebuild_pipeline_cache},

@@ -2093,6 +2093,12 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			    device.destroyPipeline(PipelineFromCompileHandle(handle), nullptr);
 		    });
 	}
+	if (m_scheduler != nullptr) {
+		LOGF("PipelineCache: draws whose pipeline is still being built %s\n",
+		     m_skip_pending_draws
+		         ? "are left out where they only change the picture (skip pending draws: on)"
+		         : "wait for it (skip pending draws: off)");
+	}
 }
 
 PipelineCache::~PipelineCache() {

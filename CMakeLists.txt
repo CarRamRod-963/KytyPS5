@@ -1202,6 +1202,10 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-deferred-readbacks)
 	add_test(NAME emulator_positioned_timestamps_off
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-positioned-timestamps)
+	add_test(NAME emulator_skip_pending_draws_off
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-skip-pending-draws)
+	add_test(NAME emulator_skip_pending_draws_on
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --skip-pending-draws)
 	add_test(NAME emulator_occlusion_queries_on
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --occlusion-queries)
 	add_test(NAME emulator_shared_pipeline_list_off

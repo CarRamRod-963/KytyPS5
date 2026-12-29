@@ -1786,6 +1786,9 @@ void LoadTestConfig(Config::ConfigOptions options) {
       options.deferred_readbacks && TestDeferredReadbacks();
   options.lazy_bda_sync = TestLazyBdaSync();
   options.gpu_idle_submit = TestGpuIdleSubmit();
+  // The cases check what their draws leave behind: every draw waits for its
+  // pipeline. The pending-draw case turns the skipping on itself.
+  options.skip_pending_draws = false;
   // The texts and counts the cases require of their SPIR-V describe the two-lane
   // translation of wave64 programs; --lane-local-only sets the other itself.
   options.lane_local_wave64 = false;

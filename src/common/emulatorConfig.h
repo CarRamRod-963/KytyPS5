@@ -121,7 +121,8 @@ struct ConfigOptions {
 	bool                   sync_raw_image_buffers      = false;
 	uint32_t               flush_draws                 = 0; // 0 is off
 	bool                   async_pipelines_enabled     = true;
-	bool                   skip_pending_draws              = false;
+	// Draws that only change the picture are left out while their pipelines are built.
+	bool                   skip_pending_draws              = true;
 	bool                   serialize_dispatches            = false;
 	bool                   precompile_pipelines            = false;
 	bool                   precompile_only                 = false;
