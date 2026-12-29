@@ -1133,6 +1133,31 @@ struct PipelineCacheTestAccess {
     cache.m_compile_queue->WaitIdle();
   }
 
+  // Keeps every worker of the background queue busy until `release` is ready,
+  // with "optimized builds" of `drawn` that fail (which leaves it as it is).
+  static void StallBackgroundBuilds(PipelineCache &cache,
+                                    std::shared_future<void> release,
+                                    PipelineCache::Pipeline &drawn) {
+    auto &queue = *cache.m_compile_queue;
+    for (uint32_t i = 0; i < queue.ThreadCount(); i++) {
+      cache.DeferOptimization(drawn, [release]() -> uint64_t {
+        release.wait();
+        return 0;
+      });
+    }
+    while (queue.QueuedBelow(UINT64_MAX) != 0) {
+      std::this_thread::yield();
+    }
+  }
+
+  // Queued background builds, and those that start before optimized builds of
+  // pipelines in use.
+  static std::pair<size_t, size_t> QueuedBuilds(PipelineCache &cache) {
+    return {cache.m_compile_queue->QueuedBelow(UINT64_MAX),
+            cache.m_compile_queue->QueuedBelow(
+                PipelineCache::OptimizationOrder)};
+  }
+
   static size_t PendingBuilds(const PipelineCache &cache) {
     return cache.m_pending_builds.size();
   }
@@ -38620,9 +38645,10 @@ public:
       // passed, the draw waits for its pipeline.
       {
         static const auto skip_pixels = [] {
-          std::array<std::vector<u32>, 4> result;
-          constexpr std::array<u32, 4> colors{0x3e800000u, 0x3f000000u,
-                                              0x3f400000u, 0x3e000000u};
+          std::array<std::vector<u32>, 6> result;
+          constexpr std::array<u32, 6> colors{0x3e800000u, 0x3f000000u,
+                                              0x3f400000u, 0x3e000000u,
+                                              0x3e200000u, 0x3e600000u};
           for (uint32_t index = 0; index < result.size(); index++) {
             auto &code = result[index];
             AppendVMovLiteral(&code, 0, colors[index]);
@@ -38704,6 +38730,36 @@ public:
                 drawn(draw_pixel(1), 0x3f000000u) &&
                     PipelineCacheTestAccess::PendingBuilds(pipelines) == 0,
                 "the background pipeline was not installed for the next draw");
+
+        // The build a left-out draw needs starts before queued optimized builds
+        // of pipelines that already draw.
+        {
+          PipelineCacheTestAccess::WaitForBackgroundBuilds(pipelines);
+          std::promise<void> release;
+          PipelineCache::Pipeline drawn_already;
+          drawn_already.pipeline = vk::Pipeline(
+              reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(1)));
+          PipelineCacheTestAccess::StallBackgroundBuilds(
+              pipelines, release.get_future().share(), drawn_already);
+          (void)PipelineCacheTestAccess::SetSkipPendingDraws(
+              pipelines, false, std::chrono::hours(1));
+          const bool waited = drawn(draw_pixel(4), 0x3e200000u);
+          const auto optimizing =
+              PipelineCacheTestAccess::QueuedBuilds(pipelines);
+          (void)PipelineCacheTestAccess::SetSkipPendingDraws(
+              pipelines, true, std::chrono::hours(1));
+          const bool left_out = untouched(draw_pixel(5));
+          const auto pending = PipelineCacheTestAccess::QueuedBuilds(pipelines);
+          release.set_value();
+          PipelineCacheTestAccess::WaitForBackgroundBuilds(pipelines);
+          const bool drawn_late = drawn(draw_pixel(5), 0x3e600000u);
+          Require(name, "pending draw's build goes first",
+                  waited && left_out && drawn_late &&
+                      optimizing == std::pair<size_t, size_t>(1, 0) &&
+                      pending == std::pair<size_t, size_t>(2, 1),
+                  "the build of a left-out draw was queued behind an optimized "
+                  "build");
+        }
 
         // Inside a guest occlusion query a draw whose pipeline is still
         // building waits for it: left out, it would count no samples and its

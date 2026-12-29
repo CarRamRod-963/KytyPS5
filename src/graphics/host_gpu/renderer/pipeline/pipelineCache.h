@@ -399,6 +399,10 @@ private:
 	std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> m_compute_pipelines;
 	// Optimized builds of pipelines that are in use unoptimized, by compile ticket. Pipelines are
 	// never evicted, so the pointers stay valid.
+	// First builds that draws are left out for run before optimized builds of pipelines that
+	// already draw: drivers whose optimized builds take as long keep the queue full of those.
+	static constexpr uint64_t                     PendingBuildOrder = 0;
+	static constexpr uint64_t                     OptimizationOrder = 1;
 	std::unique_ptr<PipelineCompileQueue>         m_compile_queue;
 	std::unordered_map<uint64_t, Pipeline*>       m_pending_optimized;
 	std::vector<PipelineCompileQueue::Completion> m_completed;

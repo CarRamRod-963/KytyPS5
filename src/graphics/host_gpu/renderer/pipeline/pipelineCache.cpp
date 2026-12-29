@@ -2204,7 +2204,7 @@ void PipelineCache::DeferOptimization(Pipeline& pipeline, PipelineCompileQueue::
 	if (!job) {
 		return;
 	}
-	const auto ticket = m_compile_queue->Enqueue(std::move(job));
+	const auto ticket = m_compile_queue->Enqueue(std::move(job), OptimizationOrder);
 	m_pending_optimized.emplace(ticket, &pipeline);
 }
 
@@ -4409,7 +4409,7 @@ PipelineCache::Pipeline* PipelineCache::FindGraphicsPipeline(const CommandBuffer
 	auto& created = *iter->second;
 	if (created.pipeline == nullptr) {
 		const PendingBuild pending {
-		    .ticket        = m_compile_queue->Enqueue(std::move(job)),
+		    .ticket        = m_compile_queue->Enqueue(std::move(job), PendingBuildOrder),
 		    .queued        = std::chrono::steady_clock::now(),
 		    .vs_hash       = vs_input_info.stage.program->shader_hash,
 		    .ps_hash       = ps_active ? ps_input_info.stage.program->shader_hash : 0,
