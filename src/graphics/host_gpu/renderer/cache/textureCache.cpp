@@ -823,7 +823,14 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		info.guest_format = cached.info.guest_format;
 		info.metadata     = cached.info.metadata;
 	}
-	info.htile_initial_clear  = false;
+	// PPSA07631
+	// The depth target keeps the contents of the image it replaces. A color view that nothing was
+	// written through has none of its own, only what the memory held before: an image heap can
+	// create one of new depth memory before its first depth bind, and the target still starts
+	// from its HTile clear.
+	info.htile_initial_clear = requested.htile_initial_clear && requested.IsDepth() &&
+	                           !cached.info.IsDepth() && cached.native_write_sequence == 0 &&
+	                           !cached.IsGpuModified();
 	const auto replacement_id =
 	    InsertImage(info, binding == BindingType::Texture ? cached.backing.memory_class
 	                                                      : MemoryPriority::Class::Target);

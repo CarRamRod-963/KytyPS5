@@ -13452,6 +13452,42 @@ public:
                   std::vector<u32>(2, std::bit_cast<u32>(0.75f)),
           "a depth-to-storage conversion dropped the pending HTile clear");
 
+      // PPSA07631: an image heap creates a color view of new depth memory
+      // before the first depth bind. Without a write through it, the depth
+      // target starts from its HTile clear and not from the old bytes; with
+      // one, it keeps what was written.
+      const std::array<float, 2> old_bytes{123.0f, -7.0f};
+      const auto depth_after_color = [&](uint64_t data, uint64_t htile,
+                                         bool written) {
+        std::memcpy(memory + data, old_bytes.data(), sizeof(old_bytes));
+        auto color = MakeLinearDesc(
+            base + data, sizeof(old_bytes), vk::Format::eR32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, sizeof(float), 1);
+        const auto color_id = texture_cache.FindImage(color);
+        (void)texture_cache.FindTexture(color_id, color);
+        if (written) {
+          texture_cache.MarkGpuWritten(color_id);
+        }
+        auto depth = cleared_depth.desc;
+        depth.info.data = color.info.data;
+        depth.info.metadata.range = {base + htile, 0x200};
+        depth.info.htile_initial_clear = true;
+        const auto depth_id = texture_cache.FindImage(depth);
+        (void)texture_cache.FindDepthTarget(depth_id, depth);
+        Require(name, "depth target over a color view",
+                depth_id != color_id && texture_cache.IsMeta(base + htile),
+                "the depth target did not replace the color view");
+        return texture_cache.IsMetaCleared(base + htile, 0);
+      };
+      Require(name, "depth target after an unwritten color view",
+              depth_after_color(0x2b05000, 0x2b06000, false),
+              "a depth target lost its HTile clear to a color view nothing "
+              "was written through");
+      Require(name, "depth target after a written color view",
+              !depth_after_color(0x2b07000, 0x2b08000, true),
+              "a depth target cleared what was written through a color view");
+
       constexpr uint64_t stencil_only_htile_address = base + 0x2b11000;
       auto stencil_only =
           MakeLinearDesc(base + 0x2b10000, 2, vk::Format::eS8Uint,
