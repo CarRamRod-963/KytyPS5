@@ -2278,6 +2278,9 @@ void PipelineCache::InstallOptimizedPipelines() {
 			     " is ready after %.0f ms; %" PRIu64 " draws were skipped\n",
 			     pending->second.vs_hash, pending->second.ps_hash, ms,
 			     pending->second.skipped_draws);
+			m_late_pipelines++;
+			m_late_draws += pending->second.skipped_draws;
+			m_late_longest = std::max(m_late_longest, ms);
 			m_pending_builds.erase(pending);
 			continue;
 		}
@@ -3533,6 +3536,23 @@ void PipelineCache::LogCoverage() {
 		                 m_graphics_from_cache, m_graphics_from_previous, m_graphics_compiled,
 		                 m_graphics_predicted, m_graphics_recorded);
 	}
+	std::string stops;
+	for (size_t i = 0; i < m_draw_stops.size(); i++) {
+		if (m_draw_stops[i].count != 0) {
+			const auto blocker = static_cast<PendingDrawBlocker>(i);
+			stops += fmt::format(
+			    "{}{} ({} ms) {}", stops.empty() ? "" : ", ", m_draw_stops[i].count,
+			    std::chrono::duration_cast<std::chrono::milliseconds>(m_draw_stops[i].time).count(),
+			    blocker == PendingDrawBlocker::None ? "left out for too long"
+			                                        : PendingDrawBlockerName(blocker));
+		}
+	}
+	if (m_late_pipelines != 0 || !stops.empty()) {
+		PipelineCacheLog("Graphics builds the game stopped for: {}; {} pipelines were built while "
+		                 "{} draws were left out (the longest took {:.0f} ms)",
+		                 stops.empty() ? "none" : stops, m_late_pipelines, m_late_draws,
+		                 m_late_longest);
+	}
 	if (m_expedited_ran.count + m_expedited_waited.count != 0) {
 		const auto ms = [](const Stops& stops) {
 			return std::chrono::duration_cast<std::chrono::milliseconds>(stops.time).count();
@@ -4160,10 +4180,19 @@ PipelineCache::Pipeline* PipelineCache::ResolvePendingBuild(Pipeline&          p
 		     blocker == PendingDrawBlocker::None ? "skipped for too long"
 		                                         : PendingDrawBlockerName(blocker));
 	}
+	const auto start = std::chrono::steady_clock::now();
 	m_compile_queue->Expedite(pending.ticket);
+	CountDrawStop(blocker, start);
 	InstallOptimizedPipelines();
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
 	return &pipeline;
+}
+
+void PipelineCache::CountDrawStop(PendingDrawBlocker                    blocker,
+                                  std::chrono::steady_clock::time_point start) {
+	auto& stops = m_draw_stops[static_cast<size_t>(blocker)];
+	stops.count++;
+	stops.time += std::chrono::steady_clock::now() - start;
 }
 
 void PipelineCache::RecordGraphicsPipeline(const GraphicsPipelineKey& key,
@@ -4389,7 +4418,8 @@ PipelineCache::Pipeline* PipelineCache::FindGraphicsPipeline(const CommandBuffer
 	bool       from_previous     = false;
 	const auto target            = CurrentBuildTarget();
 	LogPipelineTrace("CreatePipelineInternal begin", vs_id, ps_id);
-	auto job = [&] {
+	const auto start = std::chrono::steady_clock::now();
+	auto       job   = [&] {
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
@@ -4398,6 +4428,9 @@ PipelineCache::Pipeline* PipelineCache::FindGraphicsPipeline(const CommandBuffer
 		                              nullptr, target.history, target.previous, &from_previous);
 	}();
 	(from_driver_cache ? m_graphics_from_cache : m_graphics_compiled)++;
+	if (!from_driver_cache && cached->pipeline != nullptr) {
+		CountDrawStop(blocker, start);
+	}
 	m_graphics_from_previous += from_previous ? 1u : 0u;
 	LogPipelineTrace("CreatePipelineInternal done", vs_id, ps_id);
 

@@ -119,6 +119,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -134,7 +135,9 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 #include <xxhash.h>
 
@@ -1150,12 +1153,23 @@ struct PipelineCacheTestAccess {
     }
   }
 
+  // Builds the renderer stopped for with this reason to wait.
+  static uint64_t DrawStops(const PipelineCache &cache,
+                            PendingDrawBlocker blocker) {
+    return cache.m_draw_stops[static_cast<size_t>(blocker)].count;
+  }
+
+  // Pipelines whose draws were left out until they were built, and those draws.
+  static std::pair<uint64_t, uint64_t> LateDraws(const PipelineCache &cache) {
+    return {cache.m_late_pipelines, cache.m_late_draws};
+  }
+
   // Queued background builds, and those that start before optimized builds of
   // pipelines in use.
   static std::pair<size_t, size_t> QueuedBuilds(PipelineCache &cache) {
-    return {cache.m_compile_queue->QueuedBelow(UINT64_MAX),
-            cache.m_compile_queue->QueuedBelow(
-                PipelineCache::OptimizationOrder)};
+    return {
+        cache.m_compile_queue->QueuedBelow(UINT64_MAX),
+        cache.m_compile_queue->QueuedBelow(PipelineCache::OptimizationOrder)};
   }
 
   static size_t PendingBuilds(const PipelineCache &cache) {
@@ -38730,13 +38744,22 @@ public:
                 drawn(draw_pixel(1), 0x3f000000u) &&
                     PipelineCacheTestAccess::PendingBuilds(pipelines) == 0,
                 "the background pipeline was not installed for the next draw");
+        Require(name, "pending draw counts",
+                PipelineCacheTestAccess::LateDraws(pipelines) ==
+                        std::pair<uint64_t, uint64_t>(1, 1) &&
+                    PipelineCacheTestAccess::DrawStops(
+                        pipelines, PendingDrawBlocker::None) == 0 &&
+                    PipelineCacheTestAccess::DrawStops(
+                        pipelines, PendingDrawBlocker::Disabled) != 0,
+                "stops for builds and left-out draws were not told apart");
 
         // The build a left-out draw needs starts before queued optimized builds
         // of pipelines that already draw.
         {
           PipelineCacheTestAccess::WaitForBackgroundBuilds(pipelines);
           std::promise<void> release;
-          PipelineCache::Pipeline drawn_already;
+          // Its failed builds are collected by a later lookup.
+          static PipelineCache::Pipeline drawn_already;
           drawn_already.pipeline = vk::Pipeline(
               reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(1)));
           PipelineCacheTestAccess::StallBackgroundBuilds(
@@ -38750,13 +38773,21 @@ public:
               pipelines, true, std::chrono::hours(1));
           const bool left_out = untouched(draw_pixel(5));
           const auto pending = PipelineCacheTestAccess::QueuedBuilds(pipelines);
+          // Once its time is over the draw runs its queued build itself, while
+          // every worker is busy.
+          (void)PipelineCacheTestAccess::SetSkipPendingDraws(pipelines, true,
+                                                             {});
+          const bool drawn_late = drawn(draw_pixel(5), 0x3e600000u);
+          const auto stops = PipelineCacheTestAccess::DrawStops(
+              pipelines, PendingDrawBlocker::None);
           release.set_value();
           PipelineCacheTestAccess::WaitForBackgroundBuilds(pipelines);
-          const bool drawn_late = drawn(draw_pixel(5), 0x3e600000u);
+          (void)PipelineCacheTestAccess::SetSkipPendingDraws(
+              pipelines, true, std::chrono::hours(1));
           Require(name, "pending draw's build goes first",
                   waited && left_out && drawn_late &&
                       optimizing == std::pair<size_t, size_t>(1, 0) &&
-                      pending == std::pair<size_t, size_t>(2, 1),
+                      pending == std::pair<size_t, size_t>(2, 1) && stops == 1,
                   "the build of a left-out draw was queued behind an optimized "
                   "build");
         }
@@ -38796,6 +38827,8 @@ public:
           Require(name, "pending draw inside a query",
                   drawn(pixels, 0x3e000000u) &&
                       PipelineCacheTestAccess::PendingBuilds(pipelines) == 0 &&
+                      PipelineCacheTestAccess::DrawStops(
+                          pipelines, PendingDrawBlocker::QueryActive) == 1 &&
                       ready && passed != 0,
                   "a draw inside an occlusion query was skipped or counted no "
                   "samples");

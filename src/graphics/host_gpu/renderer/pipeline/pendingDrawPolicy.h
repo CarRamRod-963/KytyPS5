@@ -26,6 +26,8 @@ enum class PendingDrawBlocker : uint8_t {
 	// The draw clears depth or stencil (DB_RENDER_CONTROL); the clear would be lost.
 	DepthStencilClear,
 };
+inline constexpr size_t PendingDrawBlockerCount =
+    static_cast<size_t>(PendingDrawBlocker::DepthStencilClear) + 1u;
 
 struct PendingDrawDescription {
 	bool skip_enabled        = false;

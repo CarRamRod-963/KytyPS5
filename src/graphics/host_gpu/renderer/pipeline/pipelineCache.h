@@ -534,6 +534,14 @@ private:
 	};
 	Stops m_expedited_ran;
 	Stops m_expedited_waited;
+	// Graphics builds the renderer stopped for, by what kept the draw from being left out
+	// (PendingDrawBlocker; None: it had been left out for the whole skip window), and the
+	// pipelines whose draws were left out until they were there.
+	std::array<Stops, PendingDrawBlockerCount> m_draw_stops;
+	uint64_t                                   m_late_pipelines = 0;
+	uint64_t                                   m_late_draws     = 0;
+	double                                     m_late_longest   = 0;
+	void CountDrawStop(PendingDrawBlocker blocker, std::chrono::steady_clock::time_point start);
 
 	void InitializeDriverCache();
 	// Where pipeline builds go: the driver cache and its history, or while a background rebuild
