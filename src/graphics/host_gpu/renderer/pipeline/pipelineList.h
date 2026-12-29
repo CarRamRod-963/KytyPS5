@@ -98,17 +98,19 @@ public:
 		std::string game_version;
 		size_t      dropped_bytes = 0; // Unreadable tail.
 		size_t      rejected      = 0; // Intact entries of a layout this build cannot use.
-		Refusal     refusal       = Refusal::None;
+		size_t  foreign = 0; // Entries dropped as foreign (ManifestFormat::HasValidChannelOrders).
+		Refusal refusal = Refusal::None;
 	};
 
 	// Writes the list; only stages that a pipeline uses are listed, and only pipelines whose
 	// stages are listed.
 	static bool Write(const std::filesystem::path& path, const PipelineListContents& contents);
 	// Reads a list. A refused list returns no entries (ReadStats::refusal says why). An empty
-	// `title_id` takes the list's own title.
+	// `title_id` takes the list's own title. Entries no build of this recompiler could use are
+	// left out (ReadStats::foreign), and so are the pipelines of such a stage.
 	static PipelineListContents Read(const std::filesystem::path& path, const std::string& title_id,
 	                                 ReadStats* stats = nullptr, const Limits& limits = {});
-	// The contents of a title's manifests.
+	// The contents of a title's manifests, without foreign entries.
 	static PipelineListContents FromManifests(const std::string&      title_id,
 	                                          const ProgramManifest*  programs,
 	                                          const ProgramManifest*  created,

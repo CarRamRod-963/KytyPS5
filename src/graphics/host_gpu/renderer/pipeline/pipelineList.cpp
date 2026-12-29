@@ -57,6 +57,12 @@ void PutString(Writer& w, const std::string& value) {
 		w.Put(c);
 }
 
+bool UsesAny(const GraphicsPipelineRecord& pipeline, const std::unordered_set<uint64_t>& stages) {
+	return std::ranges::any_of(pipeline.VertexStages(),
+	                           [&](uint64_t key) { return stages.contains(key); }) ||
+	       stages.contains(pipeline.pixel_stage);
+}
+
 // The serialized compute body with the code's length (the code itself is not listed).
 std::vector<uint8_t> ComputeBody(const PipelineListContents::Compute& entry) {
 	auto record = entry.record;
@@ -98,6 +104,7 @@ PipelineListContents PipelineList::FromManifests(const std::string&      title_i
 	contents.game_version = game_version;
 	std::unordered_set<uint64_t> recorded_shaders;
 	const auto add_compute = [&](const ComputeProgramRecord& record, bool code_only) {
+		if (!ManifestFormat::HasValidChannelOrders(record.specialization)) return;
 		PipelineListContents::Compute entry {
 		    .code = ShaderCodeId::Of(*record.code), .record = record, .code_only = code_only};
 		entry.record.code = nullptr;
@@ -118,8 +125,15 @@ PipelineListContents PipelineList::FromManifests(const std::string&      title_i
 		}
 	}
 	if (pipelines != nullptr) {
+		std::unordered_set<uint64_t> foreign;
+		for (const auto& stage: pipelines->Stages()) {
+			if (!ManifestFormat::HasValidChannelOrders(stage->specialization)) {
+				foreign.insert(stage->Key());
+			}
+		}
 		std::unordered_set<uint64_t> used;
 		for (const auto& pipeline: pipelines->Pipelines()) {
+			if (UsesAny(*pipeline, foreign)) continue;
 			contents.pipelines.push_back(*pipeline);
 			used.insert(pipeline->VertexStages().begin(), pipeline->VertexStages().end());
 			if (pipeline->pixel_stage != 0) {
@@ -199,10 +213,11 @@ PipelineListContents PipelineList::Read(const std::filesystem::path& path,
 		s.refusal = Refusal::TooLarge;
 		return contents;
 	}
-	bool       have_header = false;
-	bool       usable      = false;
-	bool       too_many    = false;
-	const auto parse       = [&](std::span<const uint8_t> payload, uint32_t version) {
+	bool                         have_header = false;
+	bool                         usable      = false;
+	bool                         too_many    = false;
+	std::unordered_set<uint64_t> foreign_stages;
+	const auto                   parse = [&](std::span<const uint8_t> payload, uint32_t version) {
 		if (version != 1 && version != FormatVersion) {
 			return false;
 		}
@@ -261,6 +276,10 @@ PipelineListContents PipelineList::Read(const std::filesystem::path& path,
 				    words != entry.code.words) {
 					return false;
 				}
+				if (!ManifestFormat::HasValidChannelOrders(entry.record.specialization)) {
+					s.foreign++;
+					return true;
+				}
 				contents.compute.push_back(std::move(entry));
 				return true;
 			}
@@ -274,6 +293,11 @@ PipelineListContents PipelineList::Read(const std::filesystem::path& path,
 				    !r.AtEnd()) {
 					return false;
 				}
+				if (!ManifestFormat::HasValidChannelOrders(stage.specialization)) {
+					foreign_stages.insert(stage.Key());
+					s.foreign++;
+					return true;
+				}
 				contents.stages.push_back(std::move(stage));
 				contents.stage_sources.push_back(sources);
 				return true;
@@ -286,6 +310,10 @@ PipelineListContents PipelineList::Read(const std::filesystem::path& path,
 				GraphicsPipelineRecord record;
 				if (!PipelineRecordFormat::GetPipeline(r, record) || !r.AtEnd()) {
 					return false;
+				}
+				if (UsesAny(record, foreign_stages)) {
+					s.foreign++;
+					return true;
 				}
 				contents.pipelines.push_back(record);
 				contents.pipeline_sources.push_back(sources);

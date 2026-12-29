@@ -2885,7 +2885,10 @@ void PipelineCache::ImportPipelineList() {
 			return;
 		}
 		labels.push_back(
-		    fmt::format("the {} list {}{}", what, Common::PathToString(path),
+		    fmt::format("the {} list {}{}{}", what, Common::PathToString(path),
+		                stats.foreign != 0
+		                    ? fmt::format(" ({} foreign entries left out)", stats.foreign)
+		                    : std::string {},
 		                stats.dropped_bytes != 0
 		                    ? fmt::format(" ({} damaged bytes dropped)", stats.dropped_bytes)
 		                    : std::string {}));
@@ -3075,6 +3078,9 @@ void PipelineCache::QueuePrecompile(uint32_t thread_count, bool with_created, bo
 	                          ? m_manifest->Records()
 	                          : std::vector<std::shared_ptr<const ComputeProgramRecord>> {};
 	for (size_t i = 0; i < programs.size(); i++) {
+		if (!ManifestFormat::HasValidChannelOrders(programs[i]->specialization)) {
+			continue; // Recorded by another emulator in the same folder.
+		}
 		EnqueuePrecompile(programs[i], false, FirstSeenPosition(i, programs.size()));
 	}
 	const auto recorded_compute = progress.Get().queued;

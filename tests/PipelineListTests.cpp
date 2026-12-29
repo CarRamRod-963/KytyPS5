@@ -1235,6 +1235,62 @@ void TestProgramWords() {
         "a loaded store finds the program words");
 }
 
+// Records of a fork that reads channel orders at run time: they have the same
+// format, but nothing here ever asks for what they describe.
+void TestForeignRecords() {
+  ListFixture fixture;
+  auto contents = fixture.Contents();
+  Check(contents.compute.size() == 2 && contents.pipelines.size() == 3,
+        "the fixture's list");
+  auto foreign = contents.compute[0];
+  foreign.record.specialization.buffers.resize(2);
+  auto valid = foreign;
+  valid.record.specialization.buffers[1].descriptor_swizzle = 0xfffu;
+  foreign.record.specialization.buffers[1].descriptor_swizzle = UINT32_MAX;
+  auto image = contents.compute[0];
+  image.record.specialization.images.resize(1);
+  image.record.specialization.images[0].shader_swizzle = UINT32_MAX;
+  contents.compute.insert(contents.compute.begin(), {foreign, image, valid});
+  // The pixel stage of the first pipeline.
+  auto &stage = contents.stages[1];
+  Check(stage.Key() == contents.pipelines[0].pixel_stage,
+        "the fixture's stage");
+  stage.specialization.images[0].shader_swizzle = 0x1000u;
+  contents.pipelines[0].pixel_stage = stage.Key();
+  const auto path = TempPath("foreign.plist");
+  Check(PipelineList::Write(path, contents), "the list is written");
+  PipelineList::ReadStats stats;
+  const auto read = PipelineList::Read(path, "PPSA00001", &stats);
+  Check(stats.refusal == PipelineList::Refusal::None &&
+            stats.dropped_bytes == 0 && stats.foreign == 4,
+        "foreign entries are left out one by one");
+  Check(
+      read.compute.size() == 3 && read.stages.size() == 2 &&
+          read.pipelines.size() == 2 &&
+          read.compute[0].record.specialization.buffers[1].descriptor_swizzle ==
+              0xfffu,
+      "everything else is read");
+
+  ProgramManifest programs;
+  auto program = Compute(1, fixture.cs_code);
+  programs.Add(program);
+  program.specialization.buffers.resize(1);
+  program.specialization.buffers[0].descriptor_swizzle = UINT32_MAX;
+  programs.Add(program);
+  PipelineManifest pipelines;
+  auto ps = fixture.ps;
+  ps.specialization.images[0].shader_swizzle = UINT32_MAX;
+  pipelines.AddStage(fixture.vs);
+  pipelines.AddStage(ps);
+  pipelines.AddPipeline(Pipeline(fixture.vs, &ps, 1));
+  pipelines.AddPipeline(Pipeline(fixture.vs, nullptr, 2));
+  const auto own =
+      PipelineList::FromManifests("PPSA00001", &programs, nullptr, &pipelines);
+  Check(own.compute.size() == 1 && own.pipelines.size() == 1 &&
+            own.stages.size() == 1,
+        "a list made of shared manifests has no foreign entries");
+}
+
 int main() {
   TestStageKeys();
   TestManifestRoundTrip();
@@ -1251,6 +1307,7 @@ int main() {
   TestMergeTool();
   TestResolver();
   TestProgramWords();
+  TestForeignRecords();
   TestAttempts();
   std::printf("PipelineListTests: all tests passed\n");
   return 0;

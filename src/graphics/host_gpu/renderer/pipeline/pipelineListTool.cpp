@@ -169,8 +169,11 @@ int MergePipelineLists(std::span<const std::string> args) {
 		if (title_id.empty()) {
 			title_id = contents.title_id;
 		}
-		Print("Pipeline lists: {}: {} (game {}){}", input, Describe(contents),
+		Print("Pipeline lists: {}: {} (game {}){}{}", input, Describe(contents),
 		      contents.game_version.empty() ? "version unknown" : contents.game_version,
+		      stats.foreign != 0
+		          ? fmt::format(", {} entries of another recompiler left out", stats.foreign)
+		          : std::string {},
 		      stats.dropped_bytes != 0
 		          ? fmt::format(", {} damaged bytes at its end dropped", stats.dropped_bytes)
 		          : std::string {});

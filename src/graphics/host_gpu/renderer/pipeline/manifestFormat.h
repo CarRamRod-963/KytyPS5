@@ -113,6 +113,12 @@ void PutSpecialization(Writer&                                             w,
 bool GetSpecialization(Reader& r, ShaderRecompiler::IR::ResourceSpecialization& specialization,
                        SpecializationFields fields = {});
 
+// Whether every channel order of a specialization names four channels (DstSel, three bits each).
+// Another fork marks channel orders it reads at run time with a value that is none; its records
+// have this format too, but no specialization of this recompiler is ever equal to one, so that
+// a build of theirs serves nothing.
+bool HasValidChannelOrders(const ShaderRecompiler::IR::ResourceSpecialization& specialization);
+
 // A file of entries: an 8-byte magic, a u32 format version, then entries of a u32 payload size,
 // the payload's XXH3-64 and the payload.
 using Magic = std::array<char, 8>;

@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/manifestFormat.h"
 
+#include <algorithm>
 #include <system_error>
 #include <utility>
 #include <xxhash.h>
@@ -131,6 +132,16 @@ bool GetSpecialization(Reader& r, Specialization& specialization, Specialization
 		}
 	}
 	return true;
+}
+
+bool HasValidChannelOrders(const Specialization& specialization) {
+	constexpr uint32_t Mask  = 0xfffu;
+	const auto         valid = [](uint32_t order) { return (order & ~Mask) == 0; };
+	return std::ranges::all_of(
+	           specialization.buffers,
+	           [&](const auto& buffer) { return valid(buffer.descriptor_swizzle); }) &&
+	       std::ranges::all_of(specialization.images,
+	                           [&](const auto& image) { return valid(image.shader_swizzle); });
 }
 
 std::vector<uint8_t> EntryFileHeader(const Magic& magic, uint32_t version) {
