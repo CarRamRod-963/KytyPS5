@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "kernel/pthread.h"
+#include "libs/audioStereoFold.h"
 #include "libs/audio_internal.h"
 #include "libs/controller.h"
 #include "libs/dualSenseHaptics.h"
@@ -122,6 +123,9 @@ private:
 		int         volume[12]   = {};
 
 		SDL_AudioStream*                      stream  = nullptr;
+		// Set while the stream takes the port's surround PCM folded to stereo (FoldsToStereo).
+		bool                                  folded = false;
+		StereoFold                            fold;
 		Controller::DualSenseHaptics::Stream* haptics = nullptr;
 	};
 
@@ -155,6 +159,7 @@ private:
 	static const void*     PrepareOutputBuffer(const PortOut& port, const void* data,
 	                                           std::vector<uint8_t>* buffer, float gain,
 	                                           const float* gains);
+	static bool            FoldsToStereo(PortOut* port);
 	static bool QueueSdlAudio(PortOut* port, const void* data, bool blocking, float gain,
 	                          const float* gains);
 };
@@ -297,6 +302,7 @@ void Audio::CloseSdlDevice(PortOut* port) {
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 	}
 	port->stream = nullptr;
+	port->folded = false;
 }
 
 const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
@@ -365,6 +371,35 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 	return buffer->data();
 }
 
+// Whether the port's surround PCM is folded to stereo here (StereoFold) instead of by SDL. Follows
+// the current output device, which may change while the port is open, and gives the stream the
+// format of the PCM it gets from now on.
+bool Audio::FoldsToStereo(PortOut* port) {
+	const auto channels = OutputChannels(*port);
+	if (!StereoFold::Folds(channels)) {
+		return false;
+	}
+	SDL_AudioSpec device {};
+	if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(port->stream), &device, nullptr)) {
+		return port->folded;
+	}
+	const bool fold = device.channels == 2;
+	if (fold != port->folded) {
+		SDL_AudioSpec source {};
+		source.freq     = static_cast<int>(port->freq);
+		source.format   = fold ? SDL_AUDIO_F32 : SdlFormat(port->format);
+		source.channels = fold ? 2 : static_cast<int>(channels);
+		if (!SDL_SetAudioStreamFormat(port->stream, &source, nullptr)) {
+			return port->folded;
+		}
+		port->folded = fold;
+		port->fold   = {};
+		LOGF("AudioOut: %u channels %s\n", channels,
+		     fold ? "are folded to the stereo output device" : "go to the output device");
+	}
+	return fold;
+}
+
 bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float gain,
                           const float* gains) {
 	EXIT_IF(port == nullptr);
@@ -376,8 +411,19 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	std::vector<uint8_t> prepared_buffer;
 	const void*          prepared_data = PrepareOutputBuffer(*port, data, &prepared_buffer, gain, gains);
 	const auto           output_channels = OutputChannels(*port);
-	const auto           prepared_size =
-	    BytesPerSample(port->format) * output_channels * port->samples_num;
+	auto prepared_size = BytesPerSample(port->format) * output_channels * port->samples_num;
+	std::vector<float> folded;
+	if (FoldsToStereo(port)) {
+		if (FormatIsFloat(port->format)) {
+			port->fold.Process(static_cast<const float*>(prepared_data), port->samples_num,
+			                   output_channels, folded);
+		} else {
+			port->fold.Process(static_cast<const int16_t*>(prepared_data), port->samples_num,
+			                   output_channels, folded);
+		}
+		prepared_data = folded.data();
+		prepared_size = static_cast<uint32_t>(folded.size() * sizeof(float));
+	}
 
 	uint32_t min_queued_size = 0;
 	if (blocking) {

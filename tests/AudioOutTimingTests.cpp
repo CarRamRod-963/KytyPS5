@@ -36,6 +36,7 @@ bool                                 pad_connected = false, pad_bluetooth = fals
 uint64_t                             pad_queue_us = 0;
 const float*                         queued_pad_gains = nullptr;
 int                                  clears = 0;
+int device_channels = 8;
 
 Stream& GetStream(SDL_AudioStream* stream) {
 	return *reinterpret_cast<Stream*>(stream);
@@ -98,6 +99,19 @@ bool PutAudioStreamData(SDL_AudioStream* stream, const void* data, int bytes) {
 	return true;
 }
 
+SDL_AudioDeviceID GetAudioStreamDevice(SDL_AudioStream *) { return 1; }
+
+bool GetAudioDeviceFormat(SDL_AudioDeviceID, SDL_AudioSpec *spec, int *) {
+  *spec = {SDL_AUDIO_F32, device_channels, 48000};
+  return device_channels != 0;
+}
+
+bool SetAudioStreamFormat(SDL_AudioStream *stream, const SDL_AudioSpec *source,
+                          const SDL_AudioSpec *) {
+  GetStream(stream).spec = *source;
+  return true;
+}
+
 bool ClearAudioStream(SDL_AudioStream* stream) {
 	auto& state   = GetStream(stream);
 	state.frames  = 0;
@@ -124,6 +138,9 @@ inline void SleepMicro(uint32_t micros) {
 #define SDL_GetAudioStreamQueued    Fake::GetAudioStreamQueued
 #define SDL_PutAudioStreamData      Fake::PutAudioStreamData
 #define SDL_ClearAudioStream        Fake::ClearAudioStream
+#define SDL_GetAudioStreamDevice Fake::GetAudioStreamDevice
+#define SDL_GetAudioDeviceFormat Fake::GetAudioDeviceFormat
+#define SDL_SetAudioStreamFormat Fake::SetAudioStreamFormat
 #include "libs/audio.cpp"
 #undef Thread
 #undef SDL_InitSubSystem
@@ -134,6 +151,9 @@ inline void SleepMicro(uint32_t micros) {
 #undef SDL_GetAudioStreamQueued
 #undef SDL_PutAudioStreamData
 #undef SDL_ClearAudioStream
+#undef SDL_GetAudioStreamDevice
+#undef SDL_GetAudioDeviceFormat
+#undef SDL_SetAudioStreamFormat
 
 namespace Libs::Controller {
 int GetActiveControllerId() {
@@ -183,7 +203,8 @@ struct Fixture {
 		now        = 1000000;
 		processing = oversleep = 0;
 		clears                 = 0;
-		fail_open = fail_put = stalled = false;
+                device_channels = 8;
+                fail_open = fail_put = stalled = false;
 		pad_connected = pad_bluetooth = false;
 		pad_queue_us = 0;
 		queued_pad_gains = nullptr;
@@ -529,6 +550,87 @@ void TestAudio3dObjectPlayback() {
 	Check(Audio3dPortClose(port) == 0 && streams.empty() && Audio3dPortAdvance(port) < 0, "Audio3d close leaked output");
 	Libs::Audio::Shutdown();
 }
+
+// A stereo device gets surround PCM with its front channels at their own level.
+void TestStereoFold() {
+  Fixture f;
+  const auto Near = [](float a, float b) { return std::abs(a - b) < 1e-5f; };
+  const auto Folded = [](size_t frames) {
+    std::vector<float> out(frames * 2);
+    Check(streams.back()->pcm.size() == out.size() * sizeof(float),
+          "folded PCM has a wrong size");
+    std::memcpy(out.data(), streams.back()->pcm.data(),
+                streams.back()->pcm.size());
+    return out;
+  };
+  constexpr float side = 0.70710678f;
+  // Guest order: FL FR FC LFE SL SR BL BR.
+  const std::array<float, 8> pcm{0.5f,  0.25f, 0.1f,  0.1f,
+                                 0.04f, 0.03f, 0.02f, 0.01f};
+  const auto port = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::Float8Ch);
+  Audio::OutputParam output{port, pcm.data()};
+  f.audio.AudioOutOutputs(&output, 1, false);
+  Check(streams.back()->spec.channels == 8 && streams.back()->pcm.size() == 32,
+        "a surround device did not get every channel");
+  device_channels = 2;
+  f.audio.AudioOutOutputs(&output, 1, false);
+  Check(streams.back()->spec.channels == 2 &&
+            streams.back()->spec.format == SDL_AUDIO_F32,
+        "a stereo device kept the surround stream");
+  auto out = Folded(1);
+  const float shared = 0.1f * side + 0.1f * 0.31622777f;
+  Check(Near(out[0], 0.5f + shared + 0.06f * side) &&
+            Near(out[1], 0.25f + shared + 0.04f * side),
+        "the stereo fold has wrong levels");
+  device_channels = 0; // No answer keeps the format the stream has.
+  f.audio.AudioOutOutputs(&output, 1, false);
+  (void)Folded(1);
+  device_channels = 8;
+  f.audio.AudioOutOutputs(&output, 1, false);
+  Check(streams.back()->spec.channels == 8 && streams.back()->pcm.size() == 32,
+        "the stream did not follow the device back to surround");
+
+  device_channels = 2;
+  const std::array<int16_t, 8> integers{16384, -16384, 0, 0, 0, 0, 0, 0};
+  const auto integer =
+      f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::Signed16bit8Ch);
+  output = {integer, integers.data()};
+  f.audio.AudioOutOutputs(&output, 1, false);
+  out = Folded(1);
+  Check(Near(out[0], 0.5f) && Near(out[1], -0.5f),
+        "integer surround PCM folded at a wrong level");
+
+  // Peaks: never beyond full scale, both sides turned down alike, quiet before
+  // and recovered after.
+  constexpr uint32_t frames = 256;
+  std::vector<float> loud(size_t{frames} * 8);
+  for (uint32_t i = 0; i < frames; i++) {
+    loud[size_t{i} * 8] = i >= 200 ? 2.0f : 0.5f;
+    loud[size_t{i} * 8 + 1] = i >= 200 ? 1.0f : 0.25f;
+  }
+  const auto limited =
+      f.audio.AudioOutOpen(0, frames, 48000, Audio::Format::Float8Ch);
+  output = {limited, loud.data()};
+  f.audio.AudioOutOutputs(&output, 1, false);
+  out = Folded(frames);
+  for (uint32_t i = 0; i < frames; i++) {
+    Check(std::abs(out[size_t{i} * 2]) <= 0.9801f, "the stereo fold clips");
+    Check(Near(out[size_t{i} * 2], 2.0f * out[size_t{i} * 2 + 1]),
+          "limiting moved the stereo image");
+    if (i != 0) {
+      Check(std::abs(out[size_t{i} * 2] - out[size_t{i} * 2 - 2]) < 0.75f,
+            "the gain jumped");
+    }
+  }
+  Check(Near(out[0], 0.5f) && Near(out[size_t{frames} * 2 - 2], 0.98f),
+        "a peak changed distant frames");
+  std::fill(loud.begin(), loud.end(), 0.0f);
+  for (uint32_t i = 0; i < frames; i++)
+    loud[size_t{i} * 8] = 0.5f;
+  for (int i = 0; i < 100; i++)
+    f.audio.AudioOutOutputs(&output, 1, false);
+  Check(Near(Folded(frames)[0], 0.5f), "the gain did not recover after a peak");
+}
 } // namespace
 
 int main() {
@@ -544,7 +646,8 @@ int main() {
 	TestInvalidBatchSize();
 	TestZeroOutputFrequency();
 	TestChannelGains();
-	TestSystemState();
+        TestStereoFold();
+        TestSystemState();
 	TestPortState();
 	TestAudio3dObjectPlayback();
 	Check(streams.empty(), "output stream leaked");
