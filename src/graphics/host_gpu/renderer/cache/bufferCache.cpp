@@ -426,54 +426,44 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		written_begin = std::min(written_begin, buffer_address + copy.srcOffset);
 		written_end   = std::max(written_end, buffer_address + copy.srcOffset + copy.size);
 	}
+	// Into the pages that are still GPU-dirty only, under the region lock: a page another
+	// publisher cleaned meanwhile may hold a store the guest made since. That holds for the
+	// garbage collector's downloads too: a download of the page submitted earlier can land, and
+	// the guest store into the page, before the collection's copy completes.
+	auto publish = [this, total_size, buffer_address, copies = std::move(copies),
+	                download = std::move(download), taken = std::move(taken)] {
+		download.buffer->Invalidate(download.offset, total_size);
+		const Common::GuestStoreScope store_path(Common::GuestStorePath::BufferReadback,
+		                                         buffer_address);
+		size_t                        next = 0;
+		for (const auto& range: taken) {
+			m_memory_tracker.PublishGpuModified(
+			    range.address, range.size, [] { return true; },
+			    [&](uint64_t address, uint64_t bytes) noexcept {
+				    while (next < copies.size() &&
+				           buffer_address + copies[next].srcOffset + copies[next].size <= address) {
+					    ++next;
+				    }
+				    for (auto i = next; i < copies.size(); ++i) {
+					    const auto start = buffer_address + copies[i].srcOffset;
+					    if (start >= address + bytes) {
+						    break;
+					    }
+					    const auto from = std::max(address, start);
+					    const auto to   = std::min(address + bytes, start + copies[i].size);
+					    Libs::LibKernel::Memory::WriteBacking(
+					        from,
+					        download.mapped +
+					            (copies[i].dstOffset - download.offset + (from - start)),
+					        to - from);
+				    }
+			    });
+		}
+	};
 	if constexpr (async) {
-		auto publish = [total_size, buffer_address, copies = std::move(copies),
-		                download = std::move(download)] {
-			download.buffer->Invalidate(download.offset, total_size);
-			const Common::GuestStoreScope store_path(Common::GuestStorePath::BufferReadback,
-			                                         buffer_address);
-			for (const auto& copy: copies) {
-				Libs::LibKernel::Memory::WriteBacking(
-				    buffer_address + copy.srcOffset,
-				    download.mapped + (copy.dstOffset - download.offset), copy.size);
-			}
-		};
 		m_scheduler.DeferPriorityOperation(
 		    std::move(publish), GuestWrites {written_begin, written_end - written_begin});
 	} else {
-		// Into the pages that are still GPU-dirty only, under the region lock: a page another
-		// publisher cleaned meanwhile may hold a store the guest made since.
-		auto publish = [this, total_size, buffer_address, copies = std::move(copies),
-		                download = std::move(download), taken = std::move(taken)] {
-			download.buffer->Invalidate(download.offset, total_size);
-			const Common::GuestStoreScope store_path(Common::GuestStorePath::BufferReadback,
-			                                         buffer_address);
-			size_t                        next = 0;
-			for (const auto& range: taken) {
-				m_memory_tracker.PublishGpuModified(
-				    range.address, range.size, [] { return true; },
-				    [&](uint64_t address, uint64_t bytes) noexcept {
-					    while (next < copies.size() &&
-					           buffer_address + copies[next].srcOffset + copies[next].size <=
-					               address) {
-						    ++next;
-					    }
-					    for (auto i = next; i < copies.size(); ++i) {
-						    const auto start = buffer_address + copies[i].srcOffset;
-						    if (start >= address + bytes) {
-							    break;
-						    }
-						    const auto from = std::max(address, start);
-						    const auto to   = std::min(address + bytes, start + copies[i].size);
-						    Libs::LibKernel::Memory::WriteBacking(
-						        from,
-						        download.mapped +
-						            (copies[i].dstOffset - download.offset + (from - start)),
-						        to - from);
-					    }
-				    });
-			}
-		};
 		if (batch != nullptr) {
 			batch->emplace_back(std::move(publish));
 		} else {

@@ -8162,6 +8162,48 @@ public:
               "critical GC did not publish exact ranges before clearing "
               "Buffer ownership");
 
+      // An earlier download publishes a page while the collection's copy of it
+      // is still on its way, and the guest stores into the clean page: the
+      // collection must not write its older bytes over that store. It still
+      // stores the page nothing else published.
+      constexpr uint64_t other_page_offset =
+          first_offset + BufferCache::CACHING_PAGESIZE;
+      constexpr uint32_t guest_store = 0x0badf00du;
+      BufferCacheTestAccess::SetGarbageCollectionThresholds(
+          cache, std::numeric_limits<uint64_t>::max(),
+          std::numeric_limits<uint64_t>::max());
+      for (const auto offset : {first_offset, other_page_offset}) {
+        (void)cache.ObtainBuffer(base + offset, sizeof(first_value), true);
+        cache.FillBuffer(base + offset, sizeof(first_value), first_value,
+                         false);
+      }
+      for (uint32_t tick = 0; tick < 160; tick++) {
+        cache.RunGarbageCollector();
+      }
+      Require(
+          name, "buffer to collect",
+          cache.IsRegionGpuModified(base + first_offset, sizeof(first_value)) &&
+              cache.IsRegionGpuModified(base + other_page_offset,
+                                        sizeof(first_value)),
+          "the pages are not GPU-modified");
+      BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, 0, 0);
+      scheduler.DeferPriorityOperation([&] {
+        BufferCacheTestAccess::Tracker(cache).PublishGpuModified(
+            base + first_offset, sizeof(first_value), [] { return true; },
+            [](uint64_t, uint64_t) noexcept {});
+        Libs::LibKernel::Memory::WriteBacking(base + first_offset, &guest_store,
+                                              sizeof(guest_store));
+      });
+      cache.RunGarbageCollector();
+      std::memcpy(&first_backing, memory + first_offset, sizeof(first_backing));
+      std::memcpy(&second_backing, memory + other_page_offset,
+                  sizeof(second_backing));
+      Require(name, "guest store during a collection",
+              first_backing == guest_store && second_backing == first_value &&
+                  !cache.IsRegionRegistered(base, allocation_size),
+              "the collection wrote over a store the guest made into a page "
+              "an earlier download had published, or lost another page");
+
       constexpr uint64_t starvation_offset = 0x100000;
       constexpr uint64_t starvation_stride = 2 * BufferCache::CACHING_PAGESIZE;
       constexpr uint32_t starvation_count = 33;
