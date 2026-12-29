@@ -18134,7 +18134,8 @@ public:
       const auto check = [&](const char *step, uint64_t address,
                              bool gpu_written_buffer, bool written_after,
                              bool other_layout = false,
-                             uint32_t later_write_backs = 0) {
+                             uint32_t later_write_backs = 0,
+                             bool other_format = false) {
         auto desc = MakeLinearDesc(address, image_size, vk::Format::eR32Uint,
                                    Prospero::BufferFormat::k32UInt,
                                    Prospero::ImageType::kColor2D,
@@ -18209,6 +18210,12 @@ public:
           again_desc.type = BindingType::Storage;
           again_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
         }
+        if (other_format) {
+          again_desc = MakeLinearDesc(
+              address, image_size, vk::Format::eR8G8B8A8Unorm,
+              Prospero::BufferFormat::k8_8_8_8UNorm,
+              Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
+        }
         const auto expected =
             other_layout ? (gpu_written_buffer ? buffer_written : 0x5a5a5a5au)
             : written_after ? written_later
@@ -18238,6 +18245,8 @@ public:
             true, false, true);
       check("many write-backs of other images after it",
             base + 3 * stride + stride / 2, true, false, false, 5000);
+      check("the image again in another format of its texel size",
+            base + 2 * stride + stride / 2, true, false, false, 0, true);
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
       context.ShutdownGpu();

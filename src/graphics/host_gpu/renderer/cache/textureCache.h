@@ -231,20 +231,23 @@ private:
 		uint64_t   tick;
 	};
 	// How an image lays out the memory it was written back to. The stored bytes are what that
-	// image held, so they start only an image created again with the same layout.
+	// image held, so they start only an image created again with the same layout. The number format
+	// of the texels is no part of it: a guest may write an image as 32_UINT and sample it as
+	// 8_8_8_8_UNORM.
 	struct WrittenBackLayout {
-		Prospero::BufferFormat guest_format = Prospero::BufferFormat::kInvalid;
-		Prospero::ImageType    type         = Prospero::ImageType::kColor2D;
-		vk::Extent3D           extent       = {1, 1, 1};
-		ImageSubresources      resources;
-		uint32_t               pitch     = 0;
-		Prospero::TileMode     tile_mode = Prospero::TileMode::kLinear;
+		uint32_t            bytes_per_block  = 0;
+		bool                block_compressed = false;
+		Prospero::ImageType type             = Prospero::ImageType::kColor2D;
+		vk::Extent3D        extent           = {1, 1, 1};
+		ImageSubresources   resources;
+		uint32_t            pitch     = 0;
+		Prospero::TileMode  tile_mode = Prospero::TileMode::kLinear;
 
 		bool operator==(const WrittenBackLayout&) const = default;
 
 		[[nodiscard]] static WrittenBackLayout Of(const ImageInfo& info) noexcept {
-			return {info.guest_format, info.type,  info.extent,
-			        info.resources,    info.pitch, info.tile_mode};
+			return {info.bytes_per_block, info.IsBlock(), info.type,     info.extent,
+			        info.resources,       info.pitch,     info.tile_mode};
 		}
 	};
 	// What the written-back image knew of its guest color metadata (Image::metadata_read_sequence
