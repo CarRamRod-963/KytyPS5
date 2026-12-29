@@ -186,6 +186,18 @@ public:
 	// renderer starts. --no-shader-unpacking turns it off.
 	static void UnpackListedShaders(const std::filesystem::path& game_folder,
 	                                const std::filesystem::path& program);
+	// Looks after the background builds: timeouts, thread counts, and what follows a finished
+	// run. The GPU thread calls it as it records; while the guest does not run yet, whoever waits
+	// for the builds does.
+	void UpdateBackgroundBuilds();
+	// Whether builds run or are queued that a first use would have to wait for: everything but
+	// what a cache being replaced still provides.
+	[[nodiscard]] bool NeededBuildsLeft();
+	// While something waits for the builds, they keep all their threads.
+	void SetBuildsAwaited(bool awaited) { m_builds_awaited = awaited; }
+	[[nodiscard]] PrecompileProgress::Counts GetBuildCounts() {
+		return m_precompile_progress.Get();
+	}
 	// Shows the progress of the background builds (every run below and above that queues them) on
 	// `sign`. Call before any of them starts.
 	void ShowBuildProgress(Common::ShaderProgress& sign);
@@ -479,6 +491,7 @@ private:
 	std::chrono::steady_clock::time_point m_next_timeout_check {};
 	// Precompile threads after the boot (StartPrecompile); 0 without a precompile.
 	uint32_t m_precompile_steady_threads = 0;
+	bool     m_builds_awaited            = false;
 	// When a recorded or listed build was last queued (steady clock ticks; queued from guest
 	// threads too).
 	std::atomic<int64_t> m_last_recorded_enqueue {0};

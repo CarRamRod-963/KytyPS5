@@ -43,9 +43,8 @@ RenderContext::RenderContext(GraphicContext& graphics)
 	const auto host           = std::thread::hardware_concurrency();
 	const auto boot_threads   = std::clamp(host / 2u, 2u, 8u);
 	const auto steady_threads = std::clamp(host / 8u, 1u, 2u);
-	if (Config::ShaderProgressEnabled()) {
-		m_pipeline_cache.ShowBuildProgress(Common::ShaderProgress::Get());
-	}
+	Common::ShaderProgress::Get().ShowBackground(Config::ShaderProgressEnabled());
+	m_pipeline_cache.ShowBuildProgress(Common::ShaderProgress::Get());
 	if (Config::StalePipelineRebuildEnabled() && !Config::PrecompileOnlyEnabled()) {
 		m_pipeline_cache.EnableStaleRebuild(boot_threads, steady_threads);
 	}

@@ -285,6 +285,10 @@ bool ShaderUnpackingEnabled() {
 	return g_config->shader_unpacking;
 }
 
+bool ShaderBuildWaitEnabled() {
+	return g_config->shader_build_wait;
+}
+
 bool ShaderProgressEnabled() {
 	return g_config->shader_progress;
 }

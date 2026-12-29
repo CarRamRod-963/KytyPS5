@@ -1738,6 +1738,68 @@ struct SystemOverlay::Impl {
 		              IM_COL32(255, 255, 255, 255), text, text + length);
 	}
 
+	// The game has not started: it waits for the shaders. A panel in the lower part of the screen,
+	// below the title art, says what happens and how to go on at once.
+	static void DrawShaderWait(vk::Extent2D frame_extent, const Common::ShaderProgress::View& view) {
+		const auto        screen_width  = static_cast<float>(frame_extent.width);
+		const auto        screen_height = static_cast<float>(frame_extent.height);
+		const float       scale =
+		    std::max(std::min(screen_width / 1920.0f, screen_height / 1080.0f), 0.5f);
+		const float       pad   = 28.0f * scale;
+		const float       bar   = 12.0f * scale;
+		const float       width = std::min(1100.0f * scale, screen_width - 2.0f * pad);
+		const std::string lines[] = {
+		    Common::ShaderProgress::Text(view),
+		    "The game starts when they are ready. This is only needed on the first start",
+		    "and after updates of the emulator or the graphics driver.",
+		    std::string(Common::ShaderProgress::SkipHint) +
+		        ". The rest is built while you play.",
+		};
+		constexpr float sizes[]  = {44.0f, 26.0f, 26.0f, 26.0f};
+		constexpr float gaps[]   = {0.0f, 24.0f, 4.0f, 18.0f};
+		float           height   = 2.0f * pad + bar + 16.0f * scale;
+		for (size_t i = 0; i < std::size(lines); i++)
+			height += (sizes[i] + gaps[i]) * scale;
+		const ImVec2 top_left {(screen_width - width) * 0.5f,
+		                       screen_height - height - 90.0f * scale};
+		const ImVec2 bottom_right {top_left.x + width, top_left.y + height};
+		auto*        draw = ImGui::GetForegroundDrawList();
+		draw->AddRectFilled(top_left, bottom_right, IM_COL32(18, 20, 26, 240), 16.0f * scale);
+		draw->AddRect(top_left, bottom_right, IM_COL32(255, 255, 255, 40), 16.0f * scale,
+		              ImDrawFlags_RoundCornersAll, 1.5f * scale);
+		float y = top_left.y + pad;
+		for (size_t i = 0; i < std::size(lines); i++) {
+			const auto* text = lines[i].data();
+			const auto* end  = text + lines[i].size();
+			// A long line shrinks rather than leaving the panel of a narrow window.
+			const float wanted = sizes[i] * scale;
+			const float full   = ImGui::GetFont()
+			                         ->CalcTextSizeA(wanted, std::numeric_limits<float>::max(), 0.0f,
+			                                         text, end)
+			                         .x;
+			const float size =
+			    wanted * std::min(1.0f, (width - 2.0f * pad) / std::max(full, 1.0f));
+			y += gaps[i] * scale;
+			draw->AddText(nullptr, size, {top_left.x + pad, y},
+			              i == 0 ? IM_COL32(255, 255, 255, 255) : IM_COL32(200, 204, 214, 255), text,
+			              end);
+			y += sizes[i] * scale;
+			if (i == 0) {
+				y += 16.0f * scale;
+				const float  done = std::max(Common::ShaderProgress::Fraction(view), 0.0f);
+				const ImVec2 bar_min {top_left.x + pad, y};
+				const float  length = width - 2.0f * pad;
+				draw->AddRectFilled(bar_min, {bar_min.x + length, bar_min.y + bar},
+				                    IM_COL32(255, 255, 255, 40), bar * 0.5f);
+				if (done > 0.0f) {
+					draw->AddRectFilled(bar_min, {bar_min.x + length * done, bar_min.y + bar},
+					                    IM_COL32(90, 170, 255, 255), bar * 0.5f);
+				}
+				y += bar;
+			}
+		}
+	}
+
 	// The progress of the shaders built in the background, in the top left corner (games keep
 	// their health and ammunition at the bottom): they slow the game down meanwhile, and the
 	// player should know why.
@@ -1745,6 +1807,10 @@ struct SystemOverlay::Impl {
 		using Common::ShaderProgress;
 		const auto view = ShaderProgress::Get().Shown(ShaderProgress::NowNs());
 		if (view.kind == ShaderProgress::Kind::None) {
+			return;
+		}
+		if (view.waiting) {
+			DrawShaderWait(frame_extent, view);
 			return;
 		}
 		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,

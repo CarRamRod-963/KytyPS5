@@ -150,6 +150,9 @@ static void Execute(const std::filesystem::path& game_patch) {
 		std::quick_exit(Libs::Graphics::WindowPrecompilePipelines());
 	}
 	std::thread([game_patch] {
+		// Before any guest code runs: a title that finds itself without GPU progress for minutes
+		// ends itself.
+		Libs::Graphics::WindowWaitForShaders();
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patch);
 	}).detach();
 	Libs::Graphics::WindowRun();

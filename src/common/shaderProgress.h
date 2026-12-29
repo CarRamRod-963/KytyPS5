@@ -27,12 +27,18 @@ public:
 	// The sign is redrawn this often while the guest presents nothing.
 	static constexpr uint64_t RefreshNs = 250'000'000;
 
+	// How the player ends a wait (BeginWait).
+	static constexpr const char* SkipHint =
+	    "Press Enter, or Options on the controller, to play now";
+
 	enum class Kind : uint8_t { None, Building, Ready };
 	struct View {
 		Kind     kind = Kind::None;
 		uint64_t done = 0;
 		// 0 while the amount of work is not known.
 		uint64_t total = 0;
+		// The game starts once the builds are done (BeginWait).
+		bool waiting = false;
 
 		bool operator==(const View&) const = default;
 	};
@@ -82,8 +88,32 @@ public:
 		m_grew.store(true, std::memory_order_relaxed);
 	}
 
+	// Whether builds next to the running game are shown (--no-shader-progress); a wait before the
+	// game always is.
+	void ShowBackground(bool show) { m_show_background.store(show, std::memory_order_relaxed); }
+
+	// The game waits for the builds, from BeginWait until EndWait; the player may cut that short.
+	void BeginWait() {
+		m_skip.store(false, std::memory_order_relaxed);
+		m_waiting.store(true, std::memory_order_release);
+	}
+	void               EndWait() { m_waiting.store(false, std::memory_order_release); }
+	[[nodiscard]] bool Waiting() const { return m_waiting.load(std::memory_order_acquire); }
+	void               RequestSkip() { m_skip.store(true, std::memory_order_release); }
+	[[nodiscard]] bool SkipRequested() const { return m_skip.load(std::memory_order_acquire); }
+
 	// What to show at now_ns.
 	[[nodiscard]] View Shown(uint64_t now_ns) const {
+		if (Waiting()) {
+			auto view    = Counts(now_ns);
+			view.waiting = true;
+			// Nothing can add work before the guest runs.
+			view.total = std::max(view.done, m_total.load(std::memory_order_relaxed));
+			return view;
+		}
+		if (!m_show_background.load(std::memory_order_relaxed)) {
+			return {};
+		}
 		const bool running = m_running.load(std::memory_order_acquire);
 		const auto idle    = m_idle_ns.load(std::memory_order_relaxed);
 		if (!running && idle == 0) {
@@ -162,6 +192,9 @@ private:
 	std::atomic<bool>     m_running {false};
 	std::atomic<bool>     m_open_ended {false};
 	std::atomic<bool>     m_grew {false};
+	std::atomic<bool>     m_show_background {true};
+	std::atomic<bool>     m_waiting {false};
+	std::atomic<bool>     m_skip {false};
 	std::atomic<uint64_t> m_since_ns {0};
 	std::atomic<uint64_t> m_idle_ns {0};
 	std::atomic<uint64_t> m_growth_ns {0};

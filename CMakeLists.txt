@@ -1210,6 +1210,8 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-shader-progress)
 	add_test(NAME emulator_shader_unpacking_off
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-shader-unpacking)
+	add_test(NAME emulator_shader_build_wait_off
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-shader-build-wait)
 	add_test(NAME emulator_unpack_shaders_usage
 	         COMMAND $<TARGET_FILE:kyty_emulator> --unpack-shaders)
 	set_tests_properties(emulator_unpack_shaders_usage PROPERTIES WILL_FAIL TRUE)

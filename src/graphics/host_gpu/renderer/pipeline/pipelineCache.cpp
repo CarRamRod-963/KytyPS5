@@ -2202,10 +2202,7 @@ void PipelineCache::DeferOptimization(Pipeline& pipeline, PipelineCompileQueue::
 	m_pending_optimized.emplace(ticket, &pipeline);
 }
 
-// Replaces unoptimized pipelines whose optimized builds finished. Runs on the GPU thread while
-// a command buffer is being recorded: command buffers recorded so far may have bound the old
-// handle, so it is destroyed once the current command buffer has completed.
-void PipelineCache::InstallOptimizedPipelines() {
+void PipelineCache::UpdateBackgroundBuilds() {
 	if (m_precompile_dirty.load(std::memory_order_relaxed) &&
 	    m_precompile_dirty.exchange(false, std::memory_order_relaxed)) {
 		CheckpointDriverCache();
@@ -2231,6 +2228,14 @@ void PipelineCache::InstallOptimizedPipelines() {
 		m_next_list_check = now + std::chrono::seconds {1};
 		UpdateListRun();
 	}
+}
+
+// Replaces unoptimized pipelines whose optimized builds finished. Runs on the GPU thread while
+// a command buffer is being recorded: command buffers recorded so far may have bound the old
+// handle, so it is destroyed once the current command buffer has completed.
+void PipelineCache::InstallOptimizedPipelines() {
+	UpdateBackgroundBuilds();
+	const auto now = std::chrono::steady_clock::now();
 	// Sessions usually end without a save: the coverage is also logged once a minute.
 	if (m_pipeline_manifest != nullptr && now >= m_next_coverage_report) {
 		if (m_next_coverage_report != std::chrono::steady_clock::time_point {}) {
@@ -2767,16 +2772,31 @@ void PipelineCache::UpdatePrecompileThreads() {
 	const auto last_recorded = std::chrono::steady_clock::time_point(
 	    std::chrono::steady_clock::duration(m_last_recorded_enqueue.load()));
 	const bool booting =
-	    !m_game_rendering && (m_precompile_queue->QueuedBelow(PrecompileCodeOnlyOrder) != 0 ||
-	                          now - last_recorded < PrecompileBootQuiet);
+	    m_builds_awaited ||
+	    (!m_game_rendering && (m_precompile_queue->QueuedBelow(PrecompileCodeOnlyOrder) != 0 ||
+	                           now - last_recorded < PrecompileBootQuiet));
 	const auto threads = booting ? m_precompile_queue->ThreadCount() : m_precompile_steady_threads;
 	if (threads != m_precompile_queue->ActiveThreads()) {
 		m_precompile_queue->SetActiveThreads(threads);
 		PipelineCacheLog("Precompile: {} threads from now on ({})", threads,
-		                 booting            ? "recorded builds are left"
+		                 m_builds_awaited   ? "the game waits for them"
+		                 : booting          ? "recorded builds are left"
 		                 : m_game_rendering ? "the game renders"
 		                                    : "no recorded build is left");
 	}
+}
+
+bool PipelineCache::NeededBuildsLeft() {
+	if (m_precompile_queue == nullptr || m_precompile_progress.Complete()) {
+		return false;
+	}
+	if (m_precompile_queue->QueuedBelow(PrecompileProvidedOrder) != 0) {
+		return true;
+	}
+	std::lock_guard lock(m_precompile_runs->mutex);
+	return std::ranges::any_of(m_precompile_runs->running, [](const auto& entry) {
+		return entry.second.order < PrecompileProvidedOrder && !entry.second.settled->load();
+	});
 }
 
 void PipelineCache::EndPrecompileForExit() {

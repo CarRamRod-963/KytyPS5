@@ -270,6 +270,12 @@ static void PrintUsage() {
 	    "                                       of the game's own files (Unreal Engine 5 titles).\n"
 	    "                                       Their pipelines are then built once the game\n"
 	    "                                       creates them.\n");
+	::printf(
+	    "  --no-shader-build-wait               Start the game at once when shaders have to be\n"
+	    "                                       built (first start, emulator or driver update);\n"
+	    "                                       they are built while it runs. Default: the game\n"
+	    "                                       starts when they are ready, or with Enter or the\n"
+	    "                                       controller's Options button.\n");
 	::printf("  --no-shader-progress                 Do not show the progress of shaders built in\n"
 	         "                                       the background on the screen and in the\n"
 	         "                                       window title.\n");
@@ -510,6 +516,7 @@ static constexpr Flag FLAGS[] = {
     {"--no-boot-precompile", &ConfigOptions::boot_precompile, false},
     {"--no-shared-pipeline-list", &ConfigOptions::shared_pipeline_list, false},
     {"--no-shader-unpacking", &ConfigOptions::shader_unpacking, false},
+    {"--no-shader-build-wait", &ConfigOptions::shader_build_wait, false},
     {"--no-shader-progress", &ConfigOptions::shader_progress, false},
     {"--no-gpu-core-reservation", &ConfigOptions::gpu_core_reservation, false},
     {"--gpu-thread-priority", &ConfigOptions::gpu_thread_priority},

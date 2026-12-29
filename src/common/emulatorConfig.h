@@ -137,6 +137,9 @@ struct ConfigOptions {
 	// The shaders the pipeline lists name are unpacked from the game's own files before the
 	// renderer starts, so that their pipelines can be built before the game creates them.
 	bool shader_unpacking = true;
+	// The game starts once the pipelines that are known to be missing are built; the player can
+	// start it at once.
+	bool shader_build_wait = true;
 	// The overlay and the window title show the progress of the background pipeline builds.
 	bool shader_progress = true;
 	// The GPU command processor thread reserves a CPU core (Common::Thread::ReserveCore...).
@@ -318,6 +321,7 @@ bool     StalePipelineRebuildEnabled();
 bool     BootPrecompileEnabled();
 bool                  SharedPipelineListEnabled();
 bool                  ShaderUnpackingEnabled();
+bool                  ShaderBuildWaitEnabled();
 bool                  ShaderProgressEnabled();
 bool     GpuCoreReservationEnabled();
 bool                  GpuThreadPriorityEnabled();

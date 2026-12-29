@@ -500,6 +500,14 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
+	if (Common::ShaderProgress::Get().Waiting() &&
+	    ((event->type == SDL_EVENT_KEY_DOWN &&
+	      (event->key.key == SDLK_RETURN || event->key.key == SDLK_KP_ENTER)) ||
+	     (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+	      event->gbutton.button == SDL_GAMEPAD_BUTTON_START))) {
+		Common::ShaderProgress::Get().RequestSkip();
+		return;
+	}
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
 		switch (event->key.key) {
@@ -893,6 +901,49 @@ void WindowRun() {
 	// The process ends without joining the precompile builds that still run.
 	pipelines.EndPrecompileForExit();
 	pipelines.Save();
+}
+
+void WindowWaitForShaders() {
+	if (!Config::ShaderBuildWaitEnabled()) {
+		return;
+	}
+	EXIT_IF(g_window == nullptr);
+	auto&      progress = Common::ShaderProgress::Get();
+	auto&      mutex    = g_window->render_context->GetMutex();
+	auto&      builds   = g_window->render_context->GetPipelineCache();
+	const auto start    = std::chrono::steady_clock::now();
+	{
+		Common::LockGuard lock(mutex);
+		if (!builds.NeededBuildsLeft()) {
+			return;
+		}
+		builds.SetBuildsAwaited(true);
+		const auto counts = builds.GetBuildCounts();
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Building shaders before the game starts: {} builds left. {}\n",
+		    counts.queued - counts.finished, Common::ShaderProgress::SkipHint));
+	}
+	progress.BeginWait();
+	bool left = true;
+	while (left && !progress.SkipRequested()) {
+		std::this_thread::sleep_for(std::chrono::milliseconds {100});
+		// No GPU thread looks after the builds before the guest runs.
+		Common::LockGuard lock(mutex);
+		builds.UpdateBackgroundBuilds();
+		left = builds.NeededBuildsLeft();
+	}
+	Common::LockGuard lock(mutex);
+	builds.SetBuildsAwaited(false);
+	progress.EndWait();
+	const auto counts  = builds.GetBuildCounts();
+	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+	                         std::chrono::steady_clock::now() - start)
+	                         .count();
+	Log::WriteToConsoleAndLog(
+	    left ? fmt::format("The player starts the game after {} s with {} shader builds left; they "
+	                       "go on in the background\n",
+	                       seconds, counts.queued - counts.finished)
+	         : fmt::format("Shaders built in {} s; the game starts\n", seconds));
 }
 
 int WindowPrecompilePipelines() {

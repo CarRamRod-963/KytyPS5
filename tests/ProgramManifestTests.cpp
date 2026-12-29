@@ -622,6 +622,38 @@ void TestShaderProgress() {
   }
 }
 
+// The game waits for the builds: shown at once, with a total, until EndWait.
+void TestShaderWait() {
+  using Common::ShaderProgress;
+  using Kind = ShaderProgress::Kind;
+  using View = ShaderProgress::View;
+  constexpr uint64_t t0 = 1'000'000'000'000;
+  ShaderProgress sign;
+  sign.ShowBackground(false);
+  sign.SetOpenEnded(true, t0);
+  sign.Publish(100, 20, t0);
+  Check(sign.Shown(t0 + ShaderProgress::ShowDelayNs) == View{},
+        "background builds are not shown when that is off");
+  sign.BeginWait();
+  Check(sign.Waiting() && !sign.SkipRequested(), "a wait starts unskipped");
+  Check(sign.Shown(t0) == View{Kind::Building, 20, 100, true},
+        "a wait is shown at once, with its total and whatever the option");
+  Check(sign.Revision(t0) != sign.Revision(t0 + ShaderProgress::RefreshNs),
+        "a wait is redrawn");
+  sign.RequestSkip();
+  Check(sign.SkipRequested(), "the player ends the wait");
+  sign.EndWait();
+  Check(!sign.Waiting() &&
+            sign.Shown(t0 + ShaderProgress::ShowDelayNs) == View{},
+        "nothing is shown after the wait when that is off");
+  sign.ShowBackground(true);
+  Check(sign.Shown(t0 + ShaderProgress::ShowDelayNs).kind == Kind::Building &&
+            !sign.Shown(t0 + ShaderProgress::ShowDelayNs).waiting,
+        "the ordinary sign goes on after the wait");
+  sign.BeginWait();
+  Check(!sign.SkipRequested(), "an old skip does not end the next wait");
+}
+
 // What PrecompileProgress tells the sign.
 void TestPrecompileProgressSign() {
   using Common::ShaderProgress;
@@ -839,6 +871,7 @@ int main() {
   TestPrecompileQueue();
   TestPrecompileProgress();
   TestShaderProgress();
+  TestShaderWait();
   TestPrecompileProgressSign();
   TestCreatedShaders();
   TestPrecompileAttempts();
