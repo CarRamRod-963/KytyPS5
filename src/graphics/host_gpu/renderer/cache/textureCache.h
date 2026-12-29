@@ -266,7 +266,6 @@ private:
 		WrittenBackLayout   layout;
 		WrittenBackMetadata metadata;
 	};
-	static constexpr size_t MaxWrittenBack = 256;
 
 	// PS5: guest addresses span 44 bits, so an entry keeps the whole image address.
 	struct BucketEntry {
@@ -481,6 +480,9 @@ private:
 	                     const WrittenBackMetadata& metadata);
 	void ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok);
 	[[nodiscard]] std::optional<uint64_t> TakeWrittenBack(Image& image);
+	// The record whose range holds all of `range`.
+	[[nodiscard]] std::map<uint64_t, WrittenBack>::iterator
+	FindWrittenBack(const GuestRange& range);
 	// An image that has not read its color metadata yet takes the metadata state of the image
 	// written back from the memory it was created over (same layout).
 	void                        AdoptWrittenBackMetadata(Image& image);
@@ -548,7 +550,10 @@ private:
 	std::vector<WriteBack>                            m_write_backs;
 	// m_write_backs.size(), read without the mutex by every guest fault.
 	std::atomic<size_t>                               m_write_backs_pending {0};
-	std::vector<WrittenBack>                          m_written_back;
+	// By address; no two overlap. Kept however many follow: with device memory short images are
+	// written back by the thousand, and one the guest wrote once and reads all along must not
+	// start from an older buffer after them.
+	std::map<uint64_t, WrittenBack>                   m_written_back;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	ExpandedHtiles                                    m_expanded_htiles;
 	bool                                              m_skip_overwritten = false;

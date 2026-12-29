@@ -1862,12 +1862,7 @@ void TextureCache::NoteWrittenBack(const GuestRange& range, uint64_t tick,
                                    const WrittenBackLayout&   layout,
                                    const WrittenBackMetadata& metadata) {
 	ForgetWrittenBack(range.address, range.size, false);
-	// Buffer writes test every record: the oldest go first (an image created over their memory
-	// then takes what a buffer holds of it, as before the record).
-	if (m_written_back.size() == MaxWrittenBack) {
-		m_written_back.erase(m_written_back.begin());
-	}
-	m_written_back.push_back({range, tick, layout, metadata});
+	m_written_back.insert_or_assign(range.address, WrittenBack {range, tick, layout, metadata});
 }
 
 void TextureCache::ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok) {
@@ -1876,24 +1871,42 @@ void TextureCache::ForgetWrittenBack(uint64_t address, uint64_t size, bool cover
 	}
 	// A write range that covers a record whole may be conservative (the extent of a written V#):
 	// as for images (PrepareGpuBufferWrite), it says nothing about the bytes it changed.
-	std::erase_if(m_written_back, [&](const WrittenBack& record) {
-		const auto& range  = record.range;
-		const bool  hits   = range.address < address + size && address < range.End();
-		const bool  covers = address <= range.address && address + size >= range.End();
-		return hits && !(covered_ok && covers);
-	});
+	const auto end   = address + size;
+	auto       first = m_written_back.lower_bound(address);
+	const auto last  = m_written_back.lower_bound(end);
+	// The records do not overlap: of those that start before the range, only the last one can
+	// reach into it, and of those that start inside, only the last one can reach past its end.
+	if (first != m_written_back.begin()) {
+		if (const auto before = std::prev(first); before->second.range.End() > address) {
+			m_written_back.erase(before);
+		}
+	}
+	if (covered_ok && first != last) {
+		first = std::prev(last);
+		if (first->second.range.End() <= end) {
+			return;
+		}
+	}
+	m_written_back.erase(first, last);
+}
+
+std::map<uint64_t, TextureCache::WrittenBack>::iterator
+TextureCache::FindWrittenBack(const GuestRange& range) {
+	const auto next = m_written_back.upper_bound(range.address);
+	if (next == m_written_back.begin()) {
+		return m_written_back.end();
+	}
+	const auto record = std::prev(next);
+	return range.End() <= record->second.range.End() ? record : m_written_back.end();
 }
 
 std::optional<uint64_t> TextureCache::TakeWrittenBack(Image& image) {
-	const auto& range  = image.info.data;
-	const auto  record = std::ranges::find_if(m_written_back, [&](const WrittenBack& entry) {
-		return entry.range.address <= range.address && range.End() <= entry.range.End();
-	});
+	const auto record = FindWrittenBack(image.info.data);
 	if (record == m_written_back.end()) {
 		return std::nullopt;
 	}
-	const auto tick = record->tick;
-	if (record->layout != WrittenBackLayout::Of(image.info)) {
+	const auto tick = record->second.tick;
+	if (record->second.layout != WrittenBackLayout::Of(image.info)) {
 		m_written_back.erase(record);
 		return std::nullopt;
 	}
@@ -1908,17 +1921,14 @@ void TextureCache::AdoptWrittenBackMetadata(Image& image) {
 	if (image.metadata_read_sequence != 0) {
 		return;
 	}
-	const auto& range  = image.info.data;
-	const auto  record = std::ranges::find_if(m_written_back, [&](const WrittenBack& entry) {
-		return entry.range.address <= range.address && range.End() <= entry.range.End() &&
-		       entry.layout == WrittenBackLayout::Of(image.info);
-	});
-	if (record == m_written_back.end()) {
+	const auto record = FindWrittenBack(image.info.data);
+	if (record == m_written_back.end() ||
+	    record->second.layout != WrittenBackLayout::Of(image.info)) {
 		return;
 	}
 	// The image starts from the written-back native contents, so it continues that image's
 	// metadata history: a clear code read before them stays stale.
-	const auto& metadata = record->metadata;
+	const auto& metadata = record->second.metadata;
 	image.native_write_sequence =
 	    std::max(image.native_write_sequence, metadata.native_write_sequence);
 	image.metadata_read_sequence  = metadata.metadata_read_sequence;

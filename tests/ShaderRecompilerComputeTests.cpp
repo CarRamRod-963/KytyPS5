@@ -730,6 +730,61 @@ struct TextureCacheTestAccess {
     cache.DeleteImage(id);
   }
 
+  // Records write-backs of `count` ranges of 64 KiB from `address` on.
+  static void NoteWriteBacks(TextureCache &cache, uint64_t address,
+                             uint32_t count, uint64_t tick) {
+    std::lock_guard lock(cache.m_lock);
+    for (uint32_t i = 0; i < count; i++) {
+      cache.NoteWrittenBack({address + i * 0x10000ull, 0x10000u}, tick, {}, {});
+    }
+  }
+
+  // Compares the write-back records with a plain list of them over random
+  // write-backs, buffer writes and lookups; the first step that differs, or -1.
+  static int CheckWriteBackRecords(TextureCache &cache, uint64_t base) {
+    std::lock_guard lock(cache.m_lock);
+    std::vector<std::pair<GuestRange, uint64_t>> model;
+    std::mt19937 random(1229);
+    const auto pick = [&] {
+      const uint64_t first = random() % 64;
+      const uint64_t count = 1 + random() % (random() % 8 == 0 ? 40 : 6);
+      return GuestRange{base + first * 0x100, count * 0x100};
+    };
+    int step = 0;
+    for (; step < 20000; step++) {
+      const auto range = pick();
+      const auto kind = random() % 4;
+      const bool covered_ok = kind == 2;
+      if (kind != 3) {
+        std::erase_if(model, [&](const auto &entry) {
+          const auto &kept = entry.first;
+          return kept.address < range.End() && range.address < kept.End() &&
+                 !(covered_ok && range.address <= kept.address &&
+                   kept.End() <= range.End());
+        });
+      }
+      if (kind == 0) {
+        cache.NoteWrittenBack(range, step + 1u, {}, {});
+        model.emplace_back(range, step + 1u);
+      } else if (kind != 3) {
+        cache.ForgetWrittenBack(range.address, range.size, covered_ok);
+      }
+      const auto probe = pick();
+      const auto found = cache.FindWrittenBack(probe);
+      const auto expected = std::ranges::find_if(model, [&](const auto &entry) {
+        return entry.first.address <= probe.address &&
+               probe.End() <= entry.first.End();
+      });
+      if ((found == cache.m_written_back.end()) != (expected == model.end()) ||
+          (expected != model.end() && found->second.tick != expected->second) ||
+          cache.m_written_back.size() != model.size()) {
+        return step;
+      }
+    }
+    cache.ForgetWrittenBack(base, 0x10000, false);
+    return cache.m_written_back.empty() ? -1 : step;
+  }
+
   static const Image *Owner(const TextureCache &cache, ImageId id) {
     return cache.m_slot_images.try_get(id);
   }
@@ -18071,9 +18126,15 @@ public:
       context.MapMemory(base, allocation_size);
       auto &cache = context.GetTextureCache();
       auto &buffers = context.GetBufferCache();
+      const auto record_step =
+          TextureCacheTestAccess::CheckWriteBackRecords(cache, base);
+      Require(name, "write-back records", record_step == -1,
+              "the records of write-backs differ from a list of them at step " +
+                  std::to_string(record_step));
       const auto check = [&](const char *step, uint64_t address,
                              bool gpu_written_buffer, bool written_after,
-                             bool other_layout = false) {
+                             bool other_layout = false,
+                             uint32_t later_write_backs = 0) {
         auto desc = MakeLinearDesc(address, image_size, vk::Format::eR32Uint,
                                    Prospero::BufferFormat::k32UInt,
                                    Prospero::ImageType::kColor2D,
@@ -18124,6 +18185,8 @@ public:
                      *reinterpret_cast<const uint32_t *>(address + image_size -
                                                          4) == written),
                 "the write-back did not land in guest memory");
+        TextureCacheTestAccess::NoteWriteBacks(cache, base + allocation_size,
+                                               later_write_backs, tick);
         if (written_after) {
           cache.PrepareGpuBufferWrite(address, image_size,
                                       TextureCache::BufferWriteExtent::Exact);
@@ -18173,6 +18236,8 @@ public:
             true);
       check("another image over the written-back memory", base + 3 * stride,
             true, false, true);
+      check("many write-backs of other images after it",
+            base + 3 * stride + stride / 2, true, false, false, 5000);
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
       context.ShutdownGpu();
