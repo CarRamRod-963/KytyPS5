@@ -8,12 +8,12 @@
 #include "configuration.h"
 #include "configurationEditDialog.h"
 #include "configurationItem.h"
+#include "forkGameFolders.h"
 #include "gameContent.h"
 #include "gameViews.h"
 #include "inputMappingDialog.h"
 #include "mainDialog.h"
 #include "patchesDialog.h"
-#include "settingsLocation.h"
 #include "trophyViewerDialog.h"
 
 #include <QAbstractItemModel>
@@ -75,6 +75,9 @@
 
 #include "ui_configuration_list_widget.h"
 
+constexpr char CONF_FILE_NAME[]    = "Kyty.ini";
+constexpr char CONF_ORG_NAME[]     = "Kyty";
+constexpr char CONF_APP_NAME[]     = "Kyty";
 constexpr char CONF_SECTION_NAME[] = "GameConfigurations";
 constexpr char CONF_LAUNCHER[]     = "Launcher";
 constexpr char CONF_GAME_DIR[]     = "game_dir";
@@ -326,7 +329,19 @@ void ConfigurationListWidget::UpdateToolbarIcons() {
 }
 
 void ConfigurationListWidget::WriteSettings() {
-	auto s = SettingsLocation::Open(QDir::current());
+	QFile                      file = QFile(QDir(".").absoluteFilePath(CONF_FILE_NAME));
+	std::unique_ptr<QSettings> s;
+	if (file.exists()) {
+		s = std::make_unique<QSettings>(CONF_FILE_NAME, QSettings::IniFormat);
+	} else {
+#ifdef __linux__
+		s = std::make_unique<QSettings>(QSettings::IniFormat, QSettings::UserScope, CONF_ORG_NAME,
+		                                CONF_APP_NAME);
+#else
+		s = std::make_unique<QSettings>(QSettings::IniFormat, QSettings::SystemScope, CONF_ORG_NAME,
+		                                CONF_APP_NAME);
+#endif
+	}
 
 	MainDialog::WriteSettings(*s);
 	ConfigurationEditDialog::WriteSettings(*s);
@@ -364,7 +379,19 @@ void ConfigurationListWidget::WriteSettings() {
 }
 
 void ConfigurationListWidget::ReadSettings() {
-	auto s = SettingsLocation::Open(QDir::current());
+	QFile                      file = QFile(QDir(".").absoluteFilePath(CONF_FILE_NAME));
+	std::unique_ptr<QSettings> s;
+	if (file.exists()) {
+		s = std::make_unique<QSettings>(CONF_FILE_NAME, QSettings::IniFormat);
+	} else {
+#ifdef __linux__
+		s = std::make_unique<QSettings>(QSettings::IniFormat, QSettings::UserScope, CONF_ORG_NAME,
+		                                CONF_APP_NAME);
+#else
+		s = std::make_unique<QSettings>(QSettings::IniFormat, QSettings::SystemScope, CONF_ORG_NAME,
+		                                CONF_APP_NAME);
+#endif
+	}
 
 	m_settings_file = s->fileName();
 
@@ -768,8 +795,7 @@ void ConfigurationListWidget::ScanGameDirectory() {
 			QDir game_dir = pending_dirs.takeFirst();
 			scan_archives(game_dir, root);
 
-			if (game_dir.exists(eboot_name) &&
-			    !GameContent::IsSubfolderOfGame(game_dir.absolutePath())) {
+			if (game_dir.exists(eboot_name) && !ForkGameFolders::IsSubfolderOfGame(game_dir)) {
 				const QString game_path        = NormalizeGameDirectory(game_dir.absolutePath());
 				const QString legacy_game_path = root.relativeFilePath(game_dir.absolutePath());
 				add_game(game_dir.absolutePath(), game_path, legacy_game_path, game_dir.dirName(),

@@ -57,19 +57,7 @@ target_link_libraries(launcher_cheat_tests Qt6::Network FFmpeg::ffmpeg kyty_test
 target_include_directories(launcher_cheat_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set_target_properties(launcher_cheat_tests PROPERTIES AUTOMOC ON)
 
-add_executable(launcher_configuration_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/LauncherConfigurationTests.cpp"
-	include/configuration.h
-	include/settingsLocation.h
-	src/configuration.cpp
-	src/settingsLocation.cpp
-)
-target_link_libraries(launcher_configuration_tests Qt6::Gui common kyty_test_gtest)
-target_include_directories(launcher_configuration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-set_target_properties(launcher_configuration_tests PROPERTIES AUTOMOC ON)
-if(BUILD_TESTING)
-	add_test(NAME launcher_configuration COMMAND $<TARGET_FILE:launcher_configuration_tests>)
-endif()
+include(fork.cmake)
 
 if(WIN32 AND NOT KYTY_CLANG_CL)
 	set_target_properties(launcher PROPERTIES LINK_FLAGS "${KYTY_LD_OPTIONS}")
@@ -159,13 +147,6 @@ endif()
 
 if(NOT APPLE)
 	install(TARGETS kyty_updater RUNTIME DESTINATION .)
-endif()
-
-# Fork packages ship this marker instead of an empty Kyty.ini: the launcher then
-# creates a portable Kyty.ini, and unpacking a newer package over an older one
-# keeps it.
-if(KYTY_BUILD_ORIGIN STREQUAL "Fork" AND NOT APPLE)
-	install(FILES portable.txt DESTINATION .)
 endif()
 
 if(WIN32)

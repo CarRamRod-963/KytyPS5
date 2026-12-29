@@ -1,4 +1,5 @@
 #include "mainDialog.h"
+#include "forkSettingsLocation.h"
 #include "launcherTheme.h"
 
 #include <QApplication>
@@ -6,6 +7,7 @@
 
 int main(int argc, char* argv[]) {
 	QApplication a(argc, argv);
+	ForkSettingsLocation::Prepare(QDir::current());
 	// Title bars and taskbars get the bolder small-size artwork.
 	const QIcon small_art(QStringLiteral(":/icons/kyty-small.svg"));
 	const QIcon large_art(QStringLiteral(":/icons/kyty.svg"));

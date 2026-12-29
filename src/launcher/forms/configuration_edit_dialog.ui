@@ -119,32 +119,7 @@
            </layout>
           </widget>
          </item>
-         <item row="3" column="0">
-          <widget class="QGroupBox" name="intel_cpu_group">
-           <property name="title"><string>CPU options</string></property>
-           <layout class="QVBoxLayout" name="intelCpuLayout">
-            <item>
-             <widget class="QLabel" name="label_intel_cpu_hint">
-              <property name="text"><string>Keep these as they are when you make a log for a report, unless we ask.</string></property>
-              <property name="wordWrap"><bool>true</bool></property>
-             </widget>
-            </item>
-            <item>
-             <widget class="QCheckBox" name="checkBox_gpu_thread_priority">
-              <property name="toolTip"><string>Run the emulator's graphics thread, and the second recording thread, at the highest normal priority. May help on CPUs with fast and slow cores (most recent Intel CPUs), where Windows can move it to a slow core. Off by default.</string></property>
-              <property name="text"><string>Run the GPU thread at higher priority</string></property>
-             </widget>
-            </item>
-            <item>
-             <widget class="QCheckBox" name="checkBox_recording_thread">
-              <property name="toolTip"><string>Make the graphics driver's command recording calls on a second thread, so the emulator's graphics thread has less to do: faster in fights and busy scenes on any CPU. On by default. Uses about half a CPU core more. Untick it on CPUs with few cores or if the game crashes.</string></property>
-              <property name="text"><string>Record GPU commands on a second thread (faster)</string></property>
-             </widget>
-            </item>
-           </layout>
-          </widget>
-         </item>
-         <item row="0" column="1" rowspan="4">
+         <item row="0" column="1" rowspan="3">
           <widget class="QGroupBox" name="graphics_group">
            <property name="title">
             <string>Graphics &amp;&amp; display</string>
@@ -232,7 +207,7 @@
             </item>
             <item row="9" column="1">
              <widget class="QCheckBox" name="checkBox_occlusion_queries">
-              <property name="toolTip"><string>Count the samples of occlusion queries on the GPU, so hidden lights and objects stay hidden and the game can skip drawing them. On by default; turned off, the game treats every query as visible and draws more.</string></property>
+              <property name="toolTip"><string>Count the samples of occlusion queries on the GPU, so hidden lights and objects stay hidden. Costs some performance.</string></property>
               <property name="text"><string>Enable occlusion queries</string></property>
              </widget>
             </item>
@@ -243,15 +218,15 @@
              </widget>
             </item>
             <item row="11" column="1">
-             <widget class="QCheckBox" name="checkBox_relaxed_shader_float">
-              <property name="toolTip"><string>Use the host GPU's native float operations in shaders. Faster, but can be inaccurate.</string></property>
-              <property name="text"><string>Relaxed shader float math</string></property>
+             <widget class="QCheckBox" name="checkBox_shader_cache">
+              <property name="toolTip"><string>Save compiled shaders and pipelines per game and load them at startup.</string></property>
+              <property name="text"><string>Cache shaders</string></property>
              </widget>
             </item>
             <item row="12" column="1">
-             <widget class="QCheckBox" name="checkBox_emulate_wave64">
-              <property name="toolTip"><string>Run wave64 compute and mesh shaders 32 lanes wide, as on GPUs with 32-lane subgroups, also on GPUs that support 64 lanes.</string></property>
-              <property name="text"><string>Emulate wave64 compute and mesh shaders</string></property>
+             <widget class="QCheckBox" name="checkBox_relaxed_shader_float">
+              <property name="toolTip"><string>Use the host GPU's native float operations in shaders. Faster, but can be inaccurate.</string></property>
+              <property name="text"><string>Relaxed shader float math</string></property>
              </widget>
             </item>
             <item row="13" column="1">
@@ -260,66 +235,10 @@
               <property name="text"><string>Native ray tracing (experimental)</string></property>
              </widget>
             </item>
-            <item row="14" column="1">
-             <widget class="QCheckBox" name="checkBox_no_async_pipelines">
-              <property name="toolTip"><string>Build each new shader pipeline fully optimized before it is used, instead of a quick unoptimized build first. New shaders take longer to appear; can help on GPUs whose driver crashes during the quick build.</string></property>
-              <property name="text"><string>Build shader pipelines fully optimized (no quick first build)</string></property>
-             </widget>
-            </item>
-            <item row="15" column="0">
-             <widget class="QLabel" name="label_maximal_reconvergence">
-              <property name="text"><string>Maximal reconvergence:</string></property>
-             </widget>
-            </item>
-            <item row="15" column="1">
-             <widget class="QComboBox" name="comboBox_maximal_reconvergence">
-              <property name="toolTip"><string>Whether shaders ask the GPU driver for maximal reconvergence. Auto asks for it except on AMD drivers, whose shader compiler crashes with it; On and Off override Auto.</string></property>
-             </widget>
-            </item>
-            <item row="16" column="1">
-             <widget class="QCheckBox" name="checkBox_no_shader_simplification">
-              <property name="toolTip"><string>Give the GPU driver the shaders as translated, without the emulator's simplification pass. Can help on GPUs whose driver crashes while building shaders; first builds may take longer.</string></property>
-              <property name="text"><string>Skip shader simplification for the driver</string></property>
-             </widget>
-            </item>
-            <item row="17" column="1">
-             <widget class="QCheckBox" name="checkBox_no_selection_feedback">
-              <property name="toolTip"><string>Turn selection feedback off: every texture a shader's table lists stays loaded and bound, as in v0.1.9, instead of only the ones the GPU has used recently. Uses more video memory; meant for checking missing or flickering textures and fog glitches.</string></property>
-              <property name="text"><string>Keep every listed texture loaded (uses more video memory)</string></property>
-             </widget>
-            </item>
-            <item row="18" column="1">
-             <widget class="QCheckBox" name="checkBox_lazy_bda_sync">
-              <property name="toolTip"><string>Copy the game's memory writes to the GPU only for the buffers its shaders read by address; the others get them when they are bound. Faster in fights and busy scenes. Untick it if textures or geometry look wrong or the game crashes.</string></property>
-              <property name="text"><string>Lazy GPU memory synchronization (faster)</string></property>
-             </widget>
-            </item>
-            <item row="19" column="0">
-             <widget class="QLabel" name="label_in_place_readbacks">
-              <property name="text"><string>Read GPU results in place:</string></property>
-             </widget>
-            </item>
-            <item row="19" column="1">
-             <widget class="QComboBox" name="comboBox_in_place_readbacks">
-              <property name="toolTip"><string>How the emulator reads data the GPU wrote: straight from the GPU's memory (On) or through a copy the GPU makes into system memory (Off). Some PCs read GPU memory very slowly. Auto measures both at start and picks the faster one; On and Off override Auto.</string></property>
-             </widget>
-            </item>
-            <item row="20" column="1">
-             <widget class="QCheckBox" name="checkBox_game_thread_readbacks">
-              <property name="toolTip"><string>Let a game thread that waits for results from the GPU copy them itself, and fetch only the memory the game asks for instead of a larger block around it. Takes this work off the emulator's graphics thread. Untick it if the game crashes or misbehaves with it; the graphics thread then fetches every result, as before.</string></property>
-              <property name="text"><string>Let game threads fetch GPU results themselves (faster)</string></property>
-             </widget>
-            </item>
-            <item row="21" column="1">
-             <widget class="QCheckBox" name="checkBox_skip_overwritten_textures">
-              <property name="toolTip"><string>Free the video memory of textures the game still lists but has rendered over and no longer uses. Off by default. Try it on graphics cards with 12 GB or less, where the game can run out of video memory. Does nothing together with "Keep every listed texture loaded". Untick it if textures are missing.</string></property>
-              <property name="text"><string>Skip overwritten textures (for cards with 12 GB or less)</string></property>
-             </widget>
-            </item>
            </layout>
           </widget>
          </item>
-         <item row="4" column="0">
+         <item row="3" column="0">
           <widget class="QGroupBox" name="notifications_group">
            <property name="title"><string>Notifications</string></property>
            <layout class="QVBoxLayout" name="notificationsLayout">
@@ -357,7 +276,7 @@
            </layout>
           </widget>
          </item>
-         <item row="4" column="1">
+         <item row="3" column="1">
           <widget class="QGroupBox" name="general_group">
            <property name="title"><string>General</string></property>
            <layout class="QVBoxLayout" name="generalLayout">
@@ -452,6 +371,12 @@
              <widget class="QCheckBox" name="checkBox_guest_tsc">
               <property name="toolTip"><string>Run the CPU time stamp counter (TSC) at the PS5's 1.6 GHz instead of the host rate. Fixes games that run too fast.</string></property>
               <property name="text"><string>PS5 TSC rate (experimental)</string></property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QCheckBox" name="checkBox_red_zone_protection">
+              <property name="toolTip"><string>Helps prevent crashes in some games on Windows</string></property>
+              <property name="text"><string>Windows SysV red zone crash protection (experimental)</string></property>
              </widget>
             </item>
            </layout>
@@ -663,102 +588,6 @@
             <property name="toolTip"><string>Specify directory to dump command buffers</string></property>
             <property name="clearButtonEnabled"><bool>true</bool></property>
            </widget>
-          </item>
-          <item row="5" column="0" colspan="2">
-           <widget class="QCheckBox" name="checkBox_log_pipeline_executables">
-            <property name="toolTip"><string>Write to the log how many lanes the GPU driver runs each shader with, and which shaders it runs at another width than the emulator translated them for. For reports about broken pictures; off for normal play.</string></property>
-            <property name="text"><string>Log shader lane widths (GPU report)</string></property>
-           </widget>
-          </item>
-          <item row="6" column="0" colspan="2">
-           <widget class="QCheckBox" name="checkBox_no_required_lane_widths">
-            <property name="toolTip"><string>Let the GPU driver pick how many lanes mesh shaders run with, as before. By default the emulator asks for the width it translated them for where the GPU could pick another (AMD Radeon). For comparing pictures in a report; off for normal play.</string></property>
-            <property name="text"><string>Let the driver pick mesh shader lane widths (GPU test)</string></property>
-           </widget>
-          </item>
-          <item row="7" column="0" colspan="2">
-           <widget class="QCheckBox" name="checkBox_no_quad_helper_reads">
-            <property name="toolTip"><string>Read the neighbouring pixels of a 2x2 pixel group through subgroup shuffles, as before. By default quad operations are used, which also read the extra (helper) pixels along triangle edges on every GPU; AMD Radeon leaves them out of shuffles. For comparing pictures in a report; off for normal play.</string></property>
-            <property name="text"><string>Read neighbour pixels without quad operations (GPU test)</string></property>
-           </widget>
-          </item>
-          <item row="8" column="0" colspan="2">
-           <widget class="QCheckBox" name="checkBox_bc_storage_shadow">
-            <property name="toolTip"><string>Where the GPU does not let shaders write a compressed (BC) texture format (AMD Radeon refuses BC5 and BC6H), let them write an uncompressed copy that is then copied into the texture. Slower. For comparing pictures in a report; off for normal play.</string></property>
-            <property name="text"><string>Write compressed textures through an uncompressed copy (GPU test)</string></property>
-           </widget>
-          </item>
-          <item row="9" column="0">
-           <widget class="QLabel" name="label_shader_simplification">
-            <property name="text"><string>Shader simplification (GPU test):</string></property>
-           </widget>
-          </item>
-          <item row="9" column="1">
-           <widget class="QComboBox" name="comboBox_shader_simplification">
-            <property name="toolTip"><string>Which steps of the emulator's shader simplification run. Full is normal. NoLoads keeps bounds-checked memory reads behind their checks; NoPeephole, NoCse and NoSink leave out one step each; Off gives the GPU driver the shaders as translated. For comparing pictures in a report (AMD Radeon); Full for normal play.</string></property>
-           </widget>
-          </item>
-         </layout>
-        </widget>
-       </item>
-       <item>
-        <widget class="QGroupBox" name="radeon_fixes_group">
-         <property name="title"><string>Radeon fixes (GPU test)</string></property>
-         <layout class="QVBoxLayout" name="radeonFixesLayout">
-          <item>
-           <widget class="QLabel" name="label_radeon_fixes">
-            <property name="text"><string>All fixes are on when these are left as they are. Change one at a time only to compare pictures in a report.</string></property>
-            <property name="wordWrap"><bool>true</bool></property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QCheckBox" name="checkBox_no_wave32_lane_groups">
-            <property name="toolTip"><string>Turns off the fix for holes in the character on AMD Radeon: wave32 shaders treat each 32 lanes of a 64-lane subgroup as one wave. Ticked = as in earlier builds. For comparing pictures in a report; off for normal play.</string></property>
-            <property name="text"><string>Run wave32 shaders as one wave per subgroup (Radeon holes fix off)</string></property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QCheckBox" name="checkBox_no_subgroup_scope_fences">
-            <property name="toolTip"><string>Turns off the fix for the hang at the start of gameplay on older AMD Radeon cards (RX 6000 and older): memory barriers and ordered atomics inside one wave get subgroup scope. Ticked = as in earlier builds; may hang. For comparing in a report; off for normal play.</string></property>
-            <property name="text"><string>Emit memory orderings as on other GPUs (Radeon start hang fix off)</string></property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QCheckBox" name="checkBox_no_mesh_layer_block">
-            <property name="toolTip"><string>Turns off the fix for a driver compiler crash on older AMD Radeon cards: mesh shaders write their Layer output as a block member. Ticked = as in earlier builds; may crash older cards. For comparing in a report; off for normal play.</string></property>
-            <property name="text"><string>Declare mesh Layer outputs on their own (Radeon compiler crash fix off)</string></property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QCheckBox" name="checkBox_no_mesh_outputs_at_entry">
-            <property name="toolTip"><string>Turns off allocating mesh shader outputs at the start of the shader with the declared maxima on AMD Radeon. Ticked = as in earlier builds. For comparing in a report; off for normal play.</string></property>
-            <property name="text"><string>Allocate mesh outputs after the shader (Radeon mesh output fix off)</string></property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QCheckBox" name="checkBox_no_native_half_rte">
-            <property name="toolTip"><string>Turns off the faster 16-bit float conversion on AMD Radeon: shaders convert with integer arithmetic instead. The picture should be the same. Ticked = as in earlier builds, slower. For comparing speed in a report; off for normal play.</string></property>
-            <property name="text"><string>Convert 16-bit floats with integer math (Radeon speed fix off)</string></property>
-           </widget>
-          </item>
-          <item>
-           <layout class="QHBoxLayout" name="meshLayerWindowsLayout">
-            <item>
-             <widget class="QLabel" name="label_mesh_layer_windows">
-              <property name="text"><string>Mesh layer windows (Radeon colour fix):</string></property>
-             </widget>
-            </item>
-            <item>
-             <widget class="QComboBox" name="comboBox_mesh_layer_windows">
-              <property name="toolTip"><string>Fix for wrong colours (white or black world) on older AMD Radeon cards, whose driver keeps only 3 bits of a mesh shader's Layer: layered mesh draws are drawn in windows of 8 layers. Auto (normal) decides with a test at start; On always; Off = as in earlier builds.</string></property>
-             </widget>
-            </item>
-            <item>
-             <spacer name="meshLayerWindowsSpacer">
-              <property name="orientation"><enum>Qt::Horizontal</enum></property>
-             </spacer>
-            </item>
-           </layout>
           </item>
          </layout>
         </widget>

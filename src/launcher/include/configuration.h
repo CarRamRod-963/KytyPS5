@@ -2,6 +2,7 @@
 #define LAUNCHER_INCLUDE_CONFIGURATION_H_
 
 #include "common/emulatorConfig.h"
+#include "forkSettings.h"
 
 #include <QByteArray>
 #include <QChar>
@@ -90,20 +91,6 @@ public:
 	enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 	Q_ENUM(AudioOutput)
 
-	enum class MaximalReconvergence { Auto, On, Off };
-	Q_ENUM(MaximalReconvergence)
-
-	// --shader-simplification (GPU test).
-	enum class ShaderSimplification { Full, NoLoads, NoPeephole, NoCse, NoSink, Off };
-	Q_ENUM(ShaderSimplification)
-
-	// --mesh-layer-windows (Radeon fix, GPU test).
-	enum class MeshLayerWindows { Auto, On, Off };
-	Q_ENUM(MeshLayerWindows)
-
-	enum class InPlaceReadbacks { Auto, On, Off };
-	Q_ENUM(InPlaceReadbacks)
-
 	enum class GameStatus { Unknown, InGame, Logo, DoesntBoot, MainMenu };
 	Q_ENUM(GameStatus)
 
@@ -147,20 +134,10 @@ public:
 	bool                   sync_raw_image_buffers      = false;
 	int                    flush_draws                 = 0;
 	bool                   tessellation_enabled        = false;
-	bool                   occlusion_queries           = true;
+	bool                   occlusion_queries_enabled   = false;
 	bool                   relaxed_shader_float        = false;
 	bool                   native_rt                   = false;
-	bool                   emulate_wave64              = false;
-	bool                   no_async_pipelines          = false;
-	MaximalReconvergence   maximal_reconvergence       = MaximalReconvergence::Auto;
-	InPlaceReadbacks       in_place_readbacks          = InPlaceReadbacks::Auto;
-	bool                   no_shader_simplification    = false;
-	bool                   no_selection_feedback       = false;
-	bool                   lazy_bda_sync               = true;
-	bool                   game_thread_readbacks       = true;
-	bool                   skip_overwritten_textures   = false;
-	bool                   gpu_thread_priority         = false;
-	bool                   recording_thread            = true;
+	bool                   shader_cache_enabled        = true;
 	bool                   trophy_enabled              = true;
 	int                    trophy_duration_seconds     = 6;
 	bool                   perf_overlay_enabled        = false;
@@ -178,17 +155,6 @@ public:
 	LogDirection           printf_direction            = LogDirection::Silent;
 	QString                printf_output_file          = "_kyty.txt";
 	bool                   profiler_enabled            = false;
-	bool                   log_pipeline_executables    = false;
-	bool                   no_required_lane_widths     = false;
-	bool                   no_quad_helper_reads        = false;
-	bool                   bc_storage_shadow           = false;
-	ShaderSimplification   shader_simplification       = ShaderSimplification::Full;
-	bool                   no_wave32_lane_groups       = false;
-	bool                   no_subgroup_scope_fences    = false;
-	bool                   no_mesh_layer_block         = false;
-	bool                   no_mesh_outputs_at_entry    = false;
-	bool                   no_native_half_rte          = false;
-	MeshLayerWindows       mesh_layer_windows          = MeshLayerWindows::Auto;
 	bool                   renderdoc_enabled           = false;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
@@ -196,7 +162,11 @@ public:
 	QString                fsr_folder;
 	bool                   amd_cpu_enabled             = false;
 	bool                   guest_tsc_enabled           = false;
+#if defined(_WIN32)
+	bool red_zone_protection_enabled = false;
+#endif
 	QStringList host_input_mapping;
+	ForkSettings fork;
 
 	QString elf = QStringLiteral("eboot.bin");
 
@@ -219,20 +189,10 @@ public:
 		sync_raw_image_buffers      = other.sync_raw_image_buffers;
 		flush_draws                 = other.flush_draws;
 		tessellation_enabled        = other.tessellation_enabled;
-		occlusion_queries           = other.occlusion_queries;
+		occlusion_queries_enabled   = other.occlusion_queries_enabled;
 		relaxed_shader_float        = other.relaxed_shader_float;
 		native_rt                   = other.native_rt;
-		emulate_wave64              = other.emulate_wave64;
-		no_async_pipelines          = other.no_async_pipelines;
-		maximal_reconvergence       = other.maximal_reconvergence;
-		in_place_readbacks          = other.in_place_readbacks;
-		no_shader_simplification    = other.no_shader_simplification;
-		no_selection_feedback       = other.no_selection_feedback;
-		lazy_bda_sync               = other.lazy_bda_sync;
-		game_thread_readbacks       = other.game_thread_readbacks;
-		skip_overwritten_textures   = other.skip_overwritten_textures;
-		gpu_thread_priority         = other.gpu_thread_priority;
-		recording_thread            = other.recording_thread;
+		shader_cache_enabled        = other.shader_cache_enabled;
 		trophy_enabled              = other.trophy_enabled;
 		trophy_duration_seconds     = other.trophy_duration_seconds;
 		perf_overlay_enabled        = other.perf_overlay_enabled;
@@ -250,17 +210,6 @@ public:
 		printf_direction            = other.printf_direction;
 		printf_output_file          = other.printf_output_file;
 		profiler_enabled            = other.profiler_enabled;
-		log_pipeline_executables    = other.log_pipeline_executables;
-		no_required_lane_widths     = other.no_required_lane_widths;
-		no_quad_helper_reads        = other.no_quad_helper_reads;
-		bc_storage_shadow           = other.bc_storage_shadow;
-		shader_simplification       = other.shader_simplification;
-		no_wave32_lane_groups       = other.no_wave32_lane_groups;
-		no_subgroup_scope_fences    = other.no_subgroup_scope_fences;
-		no_mesh_layer_block         = other.no_mesh_layer_block;
-		no_mesh_outputs_at_entry    = other.no_mesh_outputs_at_entry;
-		no_native_half_rte          = other.no_native_half_rte;
-		mesh_layer_windows          = other.mesh_layer_windows;
 		renderdoc_enabled           = other.renderdoc_enabled;
 		pro_enabled                 = other.pro_enabled;
 		pssr_upscaler               = other.pssr_upscaler;
@@ -268,7 +217,11 @@ public:
 		fsr_folder                  = other.fsr_folder;
 		amd_cpu_enabled             = other.amd_cpu_enabled;
 		guest_tsc_enabled           = other.guest_tsc_enabled;
+#if defined(_WIN32)
+		red_zone_protection_enabled = other.red_zone_protection_enabled;
+#endif
 		host_input_mapping = other.host_input_mapping;
+		fork               = other.fork;
 	}
 
 	void CopyGameInfoFrom(const Configuration& other) {

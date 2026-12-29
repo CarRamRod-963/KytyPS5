@@ -2,6 +2,7 @@
 
 #include "common/emulatorConfig.h"
 #include "configuration.h"
+#include "forkSettingsPage.h"
 #include "mandatoryLineEdit.h"
 #include <SDL3/SDL.h>
 
@@ -128,6 +129,7 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
     : QDialog(parent, Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint),
       m_ui(new Ui::ConfigurationEditDialog), m_info(info) {
 	m_ui->setupUi(this);
+	m_fork_page = new ForkSettingsPage(m_ui->settings_tabs);
 	MakeTabsScrollable();
 	InitGameDirectories();
 	m_ui->controller_group->setVisible(false);
@@ -223,6 +225,7 @@ static void ListInit(QComboBox* combo, T value) {
 }
 
 void ConfigurationEditDialog::Init(const Configuration& info) {
+	m_fork_page->Load(info.fork);
 	m_ui->lineEdit_user_name->setMaxLength(static_cast<int>(Config::MAX_USER_NAME_LENGTH));
 	m_ui->lineEdit_user_name->setText(info.user_name);
 	m_ui->spinBox_user_id->setMaximum(Config::MAX_USER_ID);
@@ -310,20 +313,10 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_sync_raw_image_buffers->setChecked(info.sync_raw_image_buffers);
 	m_ui->spinBox_flush_draws->setValue(info.flush_draws);
 	m_ui->checkBox_tessellation->setChecked(info.tessellation_enabled);
-	m_ui->checkBox_occlusion_queries->setChecked(info.occlusion_queries);
+	m_ui->checkBox_occlusion_queries->setChecked(info.occlusion_queries_enabled);
 	m_ui->checkBox_relaxed_shader_float->setChecked(info.relaxed_shader_float);
 	m_ui->checkBox_native_rt->setChecked(info.native_rt);
-	m_ui->checkBox_emulate_wave64->setChecked(info.emulate_wave64);
-	m_ui->checkBox_no_async_pipelines->setChecked(info.no_async_pipelines);
-	ListInit(m_ui->comboBox_maximal_reconvergence, info.maximal_reconvergence);
-	ListInit(m_ui->comboBox_in_place_readbacks, info.in_place_readbacks);
-	m_ui->checkBox_no_shader_simplification->setChecked(info.no_shader_simplification);
-	m_ui->checkBox_no_selection_feedback->setChecked(info.no_selection_feedback);
-	m_ui->checkBox_lazy_bda_sync->setChecked(info.lazy_bda_sync);
-	m_ui->checkBox_game_thread_readbacks->setChecked(info.game_thread_readbacks);
-	m_ui->checkBox_skip_overwritten_textures->setChecked(info.skip_overwritten_textures);
-	m_ui->checkBox_gpu_thread_priority->setChecked(info.gpu_thread_priority);
-	m_ui->checkBox_recording_thread->setChecked(info.recording_thread);
+	m_ui->checkBox_shader_cache->setChecked(info.shader_cache_enabled);
 	m_ui->checkBox_skip_notice_screen->setChecked(info.skip_notice_screen);
 	m_ui->checkBox_network_connected->setChecked(info.network_connected);
 	m_ui->checkBox_psn_emulation->setChecked(info.psn_emulation_enabled);
@@ -358,6 +351,11 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 #if defined(__APPLE__)
 	m_ui->checkBox_amd_cpu->setVisible(false);
 #endif
+#if defined(_WIN32)
+	m_ui->checkBox_red_zone_protection->setChecked(info.red_zone_protection_enabled);
+#else
+	m_ui->checkBox_red_zone_protection->setVisible(false);
+#endif
 	ListInit(m_ui->comboBox_shader_log_direction, info.shader_log_direction);
 	m_ui->lineEdit_shader_log_folder->setText(info.shader_log_folder);
 	m_ui->lineEdit_shader_log_folder->setEnabled(info.shader_log_direction ==
@@ -370,17 +368,6 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->lineEdit_printf_file->setEnabled(info.printf_direction ==
 	                                       Configuration::LogDirection::File);
 	m_ui->checkBox_profiler->setChecked(info.profiler_enabled);
-	m_ui->checkBox_log_pipeline_executables->setChecked(info.log_pipeline_executables);
-	m_ui->checkBox_no_required_lane_widths->setChecked(info.no_required_lane_widths);
-	m_ui->checkBox_no_quad_helper_reads->setChecked(info.no_quad_helper_reads);
-	m_ui->checkBox_bc_storage_shadow->setChecked(info.bc_storage_shadow);
-	ListInit(m_ui->comboBox_shader_simplification, info.shader_simplification);
-	m_ui->checkBox_no_wave32_lane_groups->setChecked(info.no_wave32_lane_groups);
-	m_ui->checkBox_no_subgroup_scope_fences->setChecked(info.no_subgroup_scope_fences);
-	m_ui->checkBox_no_mesh_layer_block->setChecked(info.no_mesh_layer_block);
-	m_ui->checkBox_no_mesh_outputs_at_entry->setChecked(info.no_mesh_outputs_at_entry);
-	m_ui->checkBox_no_native_half_rte->setChecked(info.no_native_half_rte);
-	ListInit(m_ui->comboBox_mesh_layer_windows, info.mesh_layer_windows);
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -582,22 +569,10 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.sync_raw_image_buffers    = ui.checkBox_sync_raw_image_buffers->isChecked();
 	info.flush_draws               = ui.spinBox_flush_draws->value();
 	info.tessellation_enabled      = ui.checkBox_tessellation->isChecked();
-	info.occlusion_queries         = ui.checkBox_occlusion_queries->isChecked();
+	info.occlusion_queries_enabled = ui.checkBox_occlusion_queries->isChecked();
 	info.relaxed_shader_float      = ui.checkBox_relaxed_shader_float->isChecked();
 	info.native_rt                 = ui.checkBox_native_rt->isChecked();
-	info.emulate_wave64            = ui.checkBox_emulate_wave64->isChecked();
-	info.no_async_pipelines        = ui.checkBox_no_async_pipelines->isChecked();
-	info.maximal_reconvergence     = TextToEnum<Configuration::MaximalReconvergence>(
-	    ui.comboBox_maximal_reconvergence->currentText());
-	info.in_place_readbacks =
-	    TextToEnum<Configuration::InPlaceReadbacks>(ui.comboBox_in_place_readbacks->currentText());
-	info.no_shader_simplification  = ui.checkBox_no_shader_simplification->isChecked();
-	info.no_selection_feedback     = ui.checkBox_no_selection_feedback->isChecked();
-	info.lazy_bda_sync             = ui.checkBox_lazy_bda_sync->isChecked();
-	info.game_thread_readbacks     = ui.checkBox_game_thread_readbacks->isChecked();
-	info.skip_overwritten_textures = ui.checkBox_skip_overwritten_textures->isChecked();
-	info.gpu_thread_priority       = ui.checkBox_gpu_thread_priority->isChecked();
-	info.recording_thread          = ui.checkBox_recording_thread->isChecked();
+	info.shader_cache_enabled      = ui.checkBox_shader_cache->isChecked();
 	info.skip_notice_screen        = ui.checkBox_skip_notice_screen->isChecked();
 	info.network_connected         = ui.checkBox_network_connected->isChecked();
 	info.psn_emulation_enabled     = ui.checkBox_psn_emulation->isChecked();
@@ -616,6 +591,9 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.fsr_folder                = ui.lineEdit_fsr_folder->text();
 	info.amd_cpu_enabled           = ui.checkBox_amd_cpu->isChecked();
 	info.guest_tsc_enabled         = ui.checkBox_guest_tsc->isChecked();
+#if defined(_WIN32)
+	info.red_zone_protection_enabled = ui.checkBox_red_zone_protection->isChecked();
+#endif
 	info.shader_log_direction = TextToEnum<Configuration::LogDirection>(
 	    ui.comboBox_shader_log_direction->currentText());
 	info.shader_log_folder           = ui.lineEdit_shader_log_folder->text();
@@ -625,19 +603,6 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	    TextToEnum<Configuration::LogDirection>(ui.comboBox_printf_direction->currentText());
 	info.printf_output_file = ui.lineEdit_printf_file->text();
 	info.profiler_enabled = ui.checkBox_profiler->isChecked();
-	info.log_pipeline_executables = ui.checkBox_log_pipeline_executables->isChecked();
-	info.no_required_lane_widths  = ui.checkBox_no_required_lane_widths->isChecked();
-	info.no_quad_helper_reads     = ui.checkBox_no_quad_helper_reads->isChecked();
-	info.bc_storage_shadow        = ui.checkBox_bc_storage_shadow->isChecked();
-	info.shader_simplification    = TextToEnum<Configuration::ShaderSimplification>(
-	    ui.comboBox_shader_simplification->currentText());
-	info.no_wave32_lane_groups    = ui.checkBox_no_wave32_lane_groups->isChecked();
-	info.no_subgroup_scope_fences = ui.checkBox_no_subgroup_scope_fences->isChecked();
-	info.no_mesh_layer_block      = ui.checkBox_no_mesh_layer_block->isChecked();
-	info.no_mesh_outputs_at_entry = ui.checkBox_no_mesh_outputs_at_entry->isChecked();
-	info.no_native_half_rte       = ui.checkBox_no_native_half_rte->isChecked();
-	info.mesh_layer_windows =
-	    TextToEnum<Configuration::MeshLayerWindows>(ui.comboBox_mesh_layer_windows->currentText());
 }
 
 void ConfigurationEditDialog::save() {
@@ -679,6 +644,7 @@ void ConfigurationEditDialog::save() {
 	}
 
 	UpdateInfo(m_info, *m_ui, m_global_settings);
+	m_fork_page->Store(m_info.fork);
 
 	emit accept();
 }

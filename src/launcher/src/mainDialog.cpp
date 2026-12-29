@@ -285,21 +285,10 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	AddFlag(args, info.network_connected, "--network-connected");
 	AddFlag(args, info.psn_emulation_enabled, "--emulate-psn");
 	AddFlag(args, info.tessellation_enabled, "--tessellation");
-	AddFlag(args, !info.occlusion_queries, "--no-occlusion-queries");
+	AddFlag(args, info.occlusion_queries_enabled, "--occlusion-queries");
 	AddFlag(args, info.relaxed_shader_float, "--relaxed-shader-float");
 	AddFlag(args, info.native_rt, "--native-rt");
-	AddFlag(args, info.emulate_wave64, "--emulate-wave64");
-	AddFlag(args, info.no_async_pipelines, "--no-async-pipelines");
-	args << "--maximal-reconvergence" << EnumToText(info.maximal_reconvergence);
-	AddFlag(args, info.no_shader_simplification, "--no-shader-simplification");
-	AddFlag(args, info.no_selection_feedback, "--no-selection-feedback");
-	AddFlag(args, !info.lazy_bda_sync, "--no-lazy-bda-sync");
-	args << "--in-place-readbacks" << EnumToText(info.in_place_readbacks);
-	AddFlag(args, !info.game_thread_readbacks, "--no-guest-thread-readbacks");
-	AddFlag(args, !info.game_thread_readbacks, "--no-narrow-readbacks");
-	AddFlag(args, info.skip_overwritten_textures, "--skip-overwritten-textures");
-	AddFlag(args, info.gpu_thread_priority, "--gpu-thread-priority");
-	AddFlag(args, !info.recording_thread, "--no-vulkan-recording-thread");
+	AddFlag(args, info.shader_cache_enabled, "--shader-cache");
 	args << "--vblank-frequency" << QString::number(info.vblank_frequency);
 	args << "--console-language" << QString::number(info.console_language);
 	AddFlag(args, info.vulkan_validation_enabled, "--vulkan-validation");
@@ -311,21 +300,6 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	args << "--printf-direction" << EnumToText(info.printf_direction);
 	args << "--printf-output-file" << info.printf_output_file;
 	AddFlag(args, info.profiler_enabled, "--profile");
-	AddFlag(args, info.log_pipeline_executables, "--log-pipeline-executables");
-	AddFlag(args, info.no_required_lane_widths, "--no-required-lane-widths");
-	AddFlag(args, info.no_quad_helper_reads, "--no-quad-helper-reads");
-	AddFlag(args, info.bc_storage_shadow, "--bc-storage-shadow");
-	if (info.shader_simplification != Configuration::ShaderSimplification::Full) {
-		args << "--shader-simplification" << EnumToText(info.shader_simplification);
-	}
-	AddFlag(args, info.no_wave32_lane_groups, "--no-wave32-lane-groups");
-	AddFlag(args, info.no_subgroup_scope_fences, "--no-subgroup-scope-fences");
-	AddFlag(args, info.no_mesh_layer_block, "--no-mesh-layer-block");
-	AddFlag(args, info.no_mesh_outputs_at_entry, "--no-mesh-outputs-at-entry");
-	AddFlag(args, info.no_native_half_rte, "--no-native-half-rte");
-	if (info.mesh_layer_windows != Configuration::MeshLayerWindows::Auto) {
-		args << "--mesh-layer-windows" << EnumToText(info.mesh_layer_windows);
-	}
 	AddFlag(args, info.pro_enabled, "--trinity");
 	if (info.pro_enabled) {
 		args << "--pssr-upscaler" << EnumToText(info.pssr_upscaler);
@@ -337,10 +311,14 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	}
 	AddFlag(args, info.amd_cpu_enabled, "--amd-cpu");
 	AddFlag(args, info.guest_tsc_enabled, "--guest-tsc");
+#if defined(_WIN32)
+	AddFlag(args, info.red_zone_protection_enabled, "--redzone");
+#endif
 	for (const auto& binding: info.host_input_mapping) {
 		args << "--keymap" << binding;
 	}
 	AddFlag(args, info.renderdoc_enabled, "--rd");
+	ForkSettings::AddArgs(args, info);
 
 	QString game = info.basedir;
 	if (!info.elf.isEmpty() && !GameContent::IsArchive(info.basedir)) {

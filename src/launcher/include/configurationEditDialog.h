@@ -15,6 +15,7 @@ class QSettings;
 class QWidget;
 
 class Configuration;
+class ForkSettingsPage;
 namespace Ui {
 class ConfigurationEditDialog;
 } // namespace Ui
@@ -41,6 +42,7 @@ signals:
 private:
 	Ui::ConfigurationEditDialog* m_ui = nullptr;
 	Configuration&               m_info;
+	ForkSettingsPage*            m_fork_page              = nullptr;
 	QGroupBox*                   m_game_dirs_group        = nullptr;
 	QListWidget*                 m_game_dirs_list         = nullptr;
 	QLineEdit*                   m_addons_dir_edit        = nullptr;
