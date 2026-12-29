@@ -281,6 +281,10 @@ bool SharedPipelineListEnabled() {
 	return g_config->shared_pipeline_list;
 }
 
+bool ShaderUnpackingEnabled() {
+	return g_config->shader_unpacking;
+}
+
 bool ShaderProgressEnabled() {
 	return g_config->shader_progress;
 }

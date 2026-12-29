@@ -1,162 +1,16 @@
-#include "graphics/shader/unrealShaderLibrary.h"
+#include "UnrealTestFiles.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
-using namespace Libs::Graphics::UnrealShaders;
-using Data = std::vector<uint8_t>;
-
-void Check(bool value, const char *text) {
-  if (!value) {
-    std::fprintf(stderr, "UnrealShaderLibraryTests: failed: %s\n", text);
-    std::abort();
-  }
-}
-
-void Put(Data &data, uint64_t value, uint32_t size, bool big = false) {
-  for (uint32_t i = 0; i < size; i++) {
-    data.push_back(
-        static_cast<uint8_t>(value >> (big ? size - 1 - i : i) * 8u));
-  }
-}
-
-void Set(Data &data, size_t at, uint64_t value, uint32_t size) {
-  for (uint32_t i = 0; i < size; i++) {
-    data[at + i] = static_cast<uint8_t>(value >> i * 8u);
-  }
-}
-
-ChunkId Id(uint64_t name, ChunkType type) {
-  ChunkId id{};
-  std::memcpy(id.data(), &name, sizeof(name));
-  id[11] = static_cast<uint8_t>(type);
-  return id;
-}
-
-// "Packing" of these tests: every byte xor 0x5a after an 0x8c, half the size
-// where the second half repeats the first.
-Data Pack(const Data &data) {
-  Data packed{0x8c};
-  for (size_t i = 0; i < data.size() / 2; i++)
-    packed.push_back(data[i] ^ 0x5au);
-  return packed;
-}
-
-bool Unpack(std::span<const uint8_t> packed, std::span<uint8_t> out) {
-  if (packed.empty() || packed[0] != 0x8c ||
-      (packed.size() - 1) * 2 != out.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < out.size(); i++) {
-    out[i] = packed[1 + i % (out.size() / 2)] ^ 0x5au;
-  }
-  return true;
-}
-
-struct Files {
-  Data toc;
-  std::map<uint32_t, Data> data;
-
-  [[nodiscard]] ReadData Reader() const {
-    return [this](uint32_t partition, uint64_t offset, std::span<uint8_t> out) {
-      const auto found = data.find(partition);
-      if (found == data.end() || offset + out.size() > found->second.size())
-        return false;
-      std::copy_n(found->second.begin() + static_cast<std::ptrdiff_t>(offset),
-                  out.size(), out.begin());
-      return true;
-    };
-  }
-};
-
-constexpr uint32_t BlockSize = 64;
-constexpr uint64_t PartitionSize = 256;
-
-struct Chunk {
-  ChunkId id;
-  Data data;
-};
-
-// A container as the engine writes it: chunks start at a block, a block never
-// crosses a partition.
-Files MakeContainer(const std::vector<Chunk> &chunks, bool compressed = false,
-                    uint8_t version = 5) {
-  Files files;
-  Data ids, ranges, blocks;
-  uint32_t block_count = 0;
-  uint64_t place = 0;
-  for (const auto &chunk : chunks) {
-    ids.insert(ids.end(), chunk.id.begin(), chunk.id.end());
-    Put(ranges, uint64_t{block_count} * BlockSize, 5, true);
-    Put(ranges, chunk.data.size(), 5, true);
-    for (size_t at = 0; at < chunk.data.size(); at += BlockSize) {
-      const auto size = std::min<size_t>(BlockSize, chunk.data.size() - at);
-      Data block(chunk.data.begin() + static_cast<std::ptrdiff_t>(at),
-                 chunk.data.begin() + static_cast<std::ptrdiff_t>(at + size));
-      const bool twice =
-          size % 2 == 0 && std::equal(block.begin(), block.begin() + size / 2,
-                                      block.begin() + size / 2);
-      const auto stored = compressed && twice ? Pack(block) : block;
-      if (place % PartitionSize + stored.size() > PartitionSize) {
-        place = (place / PartitionSize + 1) * PartitionSize;
-      }
-      Put(blocks, place, 5);
-      Put(blocks, stored.size(), 3);
-      Put(blocks, size, 3);
-      Put(blocks, compressed && twice ? 1 : 0, 1);
-      auto &file = files.data[static_cast<uint32_t>(place / PartitionSize)];
-      file.resize(place % PartitionSize);
-      file.insert(file.end(), stored.begin(), stored.end());
-      place += stored.size();
-      block_count++;
-    }
-  }
-  auto &toc = files.toc;
-  for (const char c : std::string("-==--==--==--==-"))
-    toc.push_back(static_cast<uint8_t>(c));
-  toc.resize(144);
-  toc[16] = version;
-  Set(toc, 20, 144, 4);
-  Set(toc, 24, chunks.size(), 4);
-  Set(toc, 28, block_count, 4);
-  Set(toc, 32, 12, 4);
-  Set(toc, 36, compressed ? 1 : 0, 4);
-  Set(toc, 40, 32, 4);
-  Set(toc, 44, BlockSize, 4);
-  Set(toc, 52, files.data.size(), 4);
-  toc[80] = compressed ? 1 : 0;
-  Set(toc, 84, 3, 4); // perfect hash seeds
-  Set(toc, 88, PartitionSize, 8);
-  Set(toc, 96, 2, 4); // chunks without a perfect hash
-  toc.insert(toc.end(), ids.begin(), ids.end());
-  toc.insert(toc.end(), ranges.begin(), ranges.end());
-  toc.resize(toc.size() + 4 * (3 + 2), 0xee);
-  toc.insert(toc.end(), blocks.begin(), blocks.end());
-  if (compressed) {
-    Data name(32);
-    std::memcpy(name.data(), "Oodle", 5);
-    toc.insert(toc.end(), name.begin(), name.end());
-  }
-  return files;
-}
-
-Data Pattern(size_t size, uint8_t seed, bool twice = false) {
-  Data data(size);
-  for (size_t i = 0; i < size; i++) {
-    const auto k = twice ? i % (BlockSize / 2) : i;
-    data[i] = static_cast<uint8_t>(seed + k * 7);
-  }
-  return data;
-}
-
+using namespace UnrealTestFiles;
 void TestContainer() {
   const Chunk a{Id(1, ChunkType::ShaderCodeLibrary), Pattern(200, 3)};
   const Chunk b{Id(2, ChunkType::ShaderCode), Pattern(1, 9)};
@@ -265,57 +119,6 @@ void TestDamagedContainer() {
       }
     }
   }
-}
-
-Data Agc(uint8_t type, uint32_t header_size, const Data &code) {
-  Data data(header_size, 0x11);
-  Set(data, 0, 0x34333231, 4);
-  Set(data, 4, 0x18, 4);
-  Set(data, 0x40, header_size, 4);
-  Set(data, 0x44, code.size(), 4);
-  data[0x5a] = type;
-  data.insert(data.end(), code.begin(), code.end());
-  return data;
-}
-
-struct LibraryShader {
-  uint8_t frequency;
-  uint32_t group;
-  uint32_t offset;
-};
-
-Data MakeLibrary(const std::vector<LibraryShader> &shaders,
-                 const std::vector<ShaderLibrary::Group> &groups,
-                 const std::vector<uint32_t> &indices) {
-  Data data;
-  Put(data, 1, 4);
-  Put(data, 2, 4); // shader maps
-  data.resize(data.size() + 2 * 20, 0xaa);
-  Put(data, shaders.size(), 4);
-  data.resize(data.size() + shaders.size() * 20, 0xbb);
-  Put(data, groups.size(), 4);
-  for (const auto &group : groups)
-    data.insert(data.end(), group.chunk.begin(), group.chunk.end());
-  Put(data, 2, 4);
-  data.resize(data.size() + 2 * 8, 0xcc);
-  Put(data, shaders.size(), 4);
-  for (const auto &shader : shaders) {
-    Put(data,
-        shader.frequency | uint64_t{shader.group} << 4u |
-            uint64_t{shader.offset} << 34u,
-        8);
-  }
-  Put(data, groups.size(), 4);
-  for (const auto &group : groups) {
-    Put(data, group.first, 4);
-    Put(data, group.count, 4);
-    Put(data, group.size, 4);
-    Put(data, group.packed_size, 4);
-  }
-  Put(data, indices.size(), 4);
-  for (const auto index : indices)
-    Put(data, index, 4);
-  return data;
 }
 
 void TestLibrary() {
@@ -449,6 +252,44 @@ void TestAgcBinaries() {
         "a stray magic is skipped");
 }
 
+void TestProgramShaders() {
+  // Two headers in one place, their code in another, 256-byte aligned and
+  // ending with the footer.
+  Data headers(5, 0x99);
+  Data code;
+  std::vector<Data> shaders;
+  for (const uint8_t type : {0, 1}) {
+    auto shader = Pattern(200 + type * 100, static_cast<uint8_t>(9 + type));
+    std::memcpy(shader.data() + shader.size() - 0x30, "barefoot", 8);
+    const auto header = Agc(type, 0x90, shader);
+    headers.insert(headers.end(), header.begin(), header.begin() + 0x90);
+    code.insert(code.end(), shader.begin(), shader.end());
+    code.resize((code.size() + 255) / 256 * 256);
+    shaders.push_back(shader);
+  }
+  std::vector<std::pair<uint8_t, Data>> seen;
+  const auto note = [&](uint8_t type, std::span<const uint8_t> bytes) {
+    seen.emplace_back(type, Data(bytes.begin(), bytes.end()));
+  };
+  const auto find = [&](std::span<const uint8_t> a,
+                        std::span<const uint8_t> b) {
+    seen.clear();
+    const std::span<const uint8_t> data[] = {a, b};
+    return ForEachProgramShader(data, note);
+  };
+  Check(find(headers, code) == 2 &&
+            seen[0] == std::pair{uint8_t{0}, shaders[0]} &&
+            seen[1] == std::pair{uint8_t{1}, shaders[1]},
+        "shaders are found where a footer fits a header");
+  Check(find(code, headers) == 2, "whatever comes first");
+  Check(find(headers, std::span(code).first(256 + 299)) == 1,
+        "a cut footer is not one");
+  Check(find(code, code) == 0, "no header, no shader");
+  auto moved = code;
+  moved.insert(moved.begin(), 4, 0);
+  Check(find(headers, moved) == 0, "code starts at 256 bytes");
+}
+
 } // namespace
 
 int main() {
@@ -458,6 +299,7 @@ int main() {
   TestLibrary();
   TestDamagedLibrary();
   TestAgcBinaries();
+  TestProgramShaders();
   std::puts("UnrealShaderLibraryTests: passed");
   return 0;
 }

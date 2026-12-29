@@ -181,6 +181,11 @@ public:
 	// program then takes its translation and module instead of translating it on the GPU thread.
 	// Zero, or shader dumps and logs, start nothing.
 	void StartProgramPreparation(uint32_t thread_count);
+	// Unpacks the shaders a title's pipeline lists name out of the game's own files, so that
+	// their builds need not wait for the guest to create them (ShaderUnpacker). Call before the
+	// renderer starts. --no-shader-unpacking turns it off.
+	static void UnpackListedShaders(const std::filesystem::path& game_folder,
+	                                const std::filesystem::path& program);
 	// Shows the progress of the background builds (every run below and above that queues them) on
 	// `sign`. Call before any of them starts.
 	void ShowBuildProgress(Common::ShaderProgress& sign);

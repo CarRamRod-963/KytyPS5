@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/pipeline/driverCacheListed.h"
 #include "graphics/host_gpu/renderer/pipeline/resourceLookahead.h"
 #include "graphics/host_gpu/renderer/pipeline/scalarReadCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderUnpacker.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/subgroupPlan.h"
@@ -2897,6 +2898,32 @@ std::filesystem::path PipelineCache::SharedPipelineListPath(const std::string& t
 		return {};
 	}
 	return executable.parent_path() / "pipeline-lists" / (title_id + ".kyplist");
+}
+
+void PipelineCache::UnpackListedShaders(const std::filesystem::path& game_folder,
+                                        const std::filesystem::path& program) {
+	const auto title_id = PipelineCacheTitleId();
+	if (!Config::ShaderUnpackingEnabled() || title_id.empty() || KYTY_BUILD != KYTY_BUILD_RELEASE) {
+		return;
+	}
+	ShaderUnpacker::Request request {.game_folder  = game_folder,
+	                                 .program      = program,
+	                                 .cache_folder = "_PipelineCache",
+	                                 .title_id     = title_id,
+	                                 .emulator     = Common::File::ExecutablePath()};
+	(void)Loader::SystemContentParamSfoGetString("APP_VER", &request.game_version);
+	std::error_code error;
+	if (Config::SharedPipelineListEnabled()) {
+		if (const auto path = SharedPipelineListPath(title_id);
+		    !path.empty() && std::filesystem::is_regular_file(path, error)) {
+			request.lists.push_back(path);
+		}
+	}
+	if (const auto path = Config::ImportPipelineListPath();
+	    !path.empty() && std::filesystem::is_regular_file(path, error)) {
+		request.lists.push_back(path);
+	}
+	ShaderUnpacker::Prepare(request);
 }
 
 void PipelineCache::ImportPipelineList() {

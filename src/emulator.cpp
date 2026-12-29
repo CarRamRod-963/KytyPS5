@@ -11,6 +11,7 @@
 #include "common/subsystems.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
@@ -88,9 +89,10 @@ static void MountSandboxDirs() {
 	MountOrCreateDir("_TempData/" + title_id, "/temp");
 }
 
-static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
+static void Init(const RunOptions& options, const std::filesystem::path& param_json,
                  Common::Subsystems& subsystems) {
 	EXIT_IF(!Common::Thread::IsMainThread());
+	const auto& cfg = options.config;
 
 	subsystems.Initialize<Config::Lifecycle>();
 	Config::Load(cfg);
@@ -111,6 +113,11 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Libs::LibKernel::FileSystem::Lifecycle>();
 	subsystems.Initialize<Libs::Controller::Lifecycle>();
 	subsystems.Initialize<Libs::Audio::Lifecycle>();
+	if (Config::ExportPipelineListPath().empty()) {
+		// Before the renderer resolves the pipeline list. The program is a file of /app0.
+		Libs::Graphics::PipelineCache::UnpackListedShaders(
+		    options.app0_dir, options.app0_dir / options.elf.lexically_relative("/app0"));
+	}
 	subsystems.Initialize<Libs::Graphics::Lifecycle>();
 }
 
@@ -160,7 +167,7 @@ void Run(const RunOptions& options) {
 
 	const auto         param_json = options.app0_dir / "sce_sys" / "param.json";
 	Common::Subsystems subsystems(true);
-	Init(options.config, param_json, subsystems);
+	Init(options, param_json, subsystems);
 
 	PrintSystemInfo();
 	if (!Common::File::IsFileExisting(param_json)) {

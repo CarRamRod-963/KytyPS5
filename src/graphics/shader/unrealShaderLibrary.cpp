@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -313,8 +315,16 @@ bool ShaderLibrary::ForEachShader(
 	return true;
 }
 
-size_t ForEachAgcBinary(std::span<const uint8_t>                     shader,
-                        const std::function<void(const AgcBinary&)>& func) {
+namespace {
+
+struct AgcHeader {
+	uint64_t header_size = 0;
+	uint64_t code_size   = 0;
+	uint8_t  type        = 0;
+};
+
+// Moves `left` to the next bytes that look like a shader's header. False at the end.
+bool NextAgcHeader(std::span<const uint8_t>& left, AgcHeader& header) {
 	constexpr uint8_t Start[8] = {AgcMagic & 0xffu,
 	                              AgcMagic >> 8u & 0xffu,
 	                              AgcMagic >> 16u & 0xffu,
@@ -323,30 +333,81 @@ size_t ForEachAgcBinary(std::span<const uint8_t>                     shader,
 	                              0,
 	                              0,
 	                              0};
-
-	size_t count = 0;
-	for (auto left = shader; left.size() >= AgcMinHeader;) {
+	while (left.size() >= AgcMinHeader) {
 		const auto found =
 		    std::search(left.begin(), left.end(), std::begin(Start), std::end(Start));
 		left = left.subspan(static_cast<size_t>(found - left.begin()));
 		if (left.size() < AgcMinHeader) {
 			break;
 		}
+		header.header_size = Bytes::Little(left.subspan(AgcHeaderSizeAt, 4));
+		header.code_size   = Bytes::Little(left.subspan(AgcHeaderSizeAt + 4, 4));
+		header.type        = left[AgcTypeAt];
+		if (header.header_size >= AgcMinHeader && header.header_size <= left.size() &&
+		    header.code_size != 0 && header.code_size % 4 == 0 && header.type < AgcTypeCount) {
+			return true;
+		}
+		left = left.subspan(sizeof(Start));
+	}
+	return false;
+}
+
+} // namespace
+
+size_t ForEachAgcBinary(std::span<const uint8_t>                     shader,
+                        const std::function<void(const AgcBinary&)>& func) {
+	size_t    count = 0;
+	AgcHeader header;
+	for (auto left = shader; NextAgcHeader(left, header);) {
 		// The code follows its header.
-		const auto header_size = Bytes::Little(left.subspan(AgcHeaderSizeAt, 4));
-		const auto code_size   = Bytes::Little(left.subspan(AgcHeaderSizeAt + 4, 4));
-		const auto type        = left[AgcTypeAt];
-		if (header_size < AgcMinHeader || code_size == 0 || code_size % 4 != 0 ||
-		    type >= AgcTypeCount || header_size + code_size > left.size()) {
-			left = left.subspan(sizeof(Start));
+		const auto header_size = static_cast<size_t>(header.header_size);
+		if (header.code_size > left.size() - header_size) {
+			left = left.subspan(sizeof(uint64_t));
 			continue;
 		}
-		func({.type   = type,
-		      .header = left.first(static_cast<size_t>(header_size)),
-		      .code =
-		          left.subspan(static_cast<size_t>(header_size), static_cast<size_t>(code_size))});
+		const auto code_size = static_cast<size_t>(header.code_size);
+		func({.type   = header.type,
+		      .header = left.first(header_size),
+		      .code   = left.subspan(header_size, code_size)});
 		count++;
-		left = left.subspan(static_cast<size_t>(header_size + code_size));
+		left = left.subspan(header_size + code_size);
+	}
+	return count;
+}
+
+size_t
+ForEachProgramShader(std::span<const std::span<const uint8_t>>                          data,
+                     const std::function<void(uint8_t type, std::span<const uint8_t>)>& func) {
+	constexpr char   Footer[]      = "barefoot";
+	constexpr size_t FooterText    = sizeof(Footer) - 1;
+	constexpr size_t FooterSize    = 0x30;
+	constexpr size_t CodeAlignment = 256;
+
+	std::set<std::pair<uint64_t, uint8_t>> sizes;
+	for (auto left: data) {
+		for (AgcHeader header; NextAgcHeader(left, header);) {
+			sizes.emplace(header.code_size, header.type);
+			left = left.subspan(static_cast<size_t>(header.header_size));
+		}
+	}
+	size_t count = 0;
+	for (const auto bytes: data) {
+		for (auto from = bytes.begin();;) {
+			const auto found = std::search(from, bytes.end(), Footer, Footer + FooterText);
+			const auto end   = static_cast<size_t>(found - bytes.begin()) + FooterSize;
+			if (end > bytes.size()) {
+				break;
+			}
+			for (const auto& [size, type]: sizes) {
+				if (size > end) break;
+				const auto start = end - static_cast<size_t>(size);
+				if (size > FooterSize && start % CodeAlignment == 0) {
+					func(type, bytes.subspan(start, static_cast<size_t>(size)));
+					count++;
+				}
+			}
+			from = found + FooterText;
+		}
 	}
 	return count;
 }

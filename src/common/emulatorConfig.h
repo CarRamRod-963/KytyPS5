@@ -134,6 +134,9 @@ struct ConfigOptions {
 	// A session builds the entries of the pipeline list shipped next to the emulator
 	// (pipeline-lists/<title>.kyplist) in the background.
 	bool shared_pipeline_list = true;
+	// The shaders the pipeline lists name are unpacked from the game's own files before the
+	// renderer starts, so that their pipelines can be built before the game creates them.
+	bool shader_unpacking = true;
 	// The overlay and the window title show the progress of the background pipeline builds.
 	bool shader_progress = true;
 	// The GPU command processor thread reserves a CPU core (Common::Thread::ReserveCore...).
@@ -314,6 +317,7 @@ bool     RebuildPipelineCacheEnabled();
 bool     StalePipelineRebuildEnabled();
 bool     BootPrecompileEnabled();
 bool                  SharedPipelineListEnabled();
+bool                  ShaderUnpackingEnabled();
 bool                  ShaderProgressEnabled();
 bool     GpuCoreReservationEnabled();
 bool                  GpuThreadPriorityEnabled();

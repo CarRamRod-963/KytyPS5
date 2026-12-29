@@ -119,6 +119,14 @@ struct AgcBinary {
 size_t ForEachAgcBinary(std::span<const uint8_t>                     shader,
                         const std::function<void(const AgcBinary&)>& func);
 
+// What the shaders that lie in a program itself can be: a linker puts their headers into one place
+// and their code, at 256-byte addresses and ending with its footer, into another, so that a header
+// only tells its code's size. Calls `func` for every place of every footer that fits a header;
+// which of them are shaders their content has to tell. Returns how many there were.
+size_t
+ForEachProgramShader(std::span<const std::span<const uint8_t>>                          data,
+                     const std::function<void(uint8_t type, std::span<const uint8_t>)>& func);
+
 } // namespace Libs::Graphics::UnrealShaders
 
 #endif // EMULATOR_SRC_GRAPHICS_SHADER_UNREALSHADERLIBRARY_H_

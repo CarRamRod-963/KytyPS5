@@ -976,6 +976,21 @@ add_executable(unreal_shader_library_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(unreal_shader_library_tests PRIVATE ${inc_headers})
 
+add_executable(shader_unpacker_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ShaderUnpackerTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/driverCacheFile.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/manifestFormat.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineList.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/programManifest.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderUnpacker.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/oodleDecoder.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/unrealShaderLibrary.cpp"
+	"${KYTY_SOURCE_DIR}/loader/guestImageCopy.cpp"
+)
+target_link_libraries(shader_unpacker_tests common fmt::fmt xxhash SDL3::SDL3-static Vulkan::Headers)
+target_include_directories(shader_unpacker_tests PRIVATE ${inc_headers})
+
 add_executable(device_fault_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DeviceFaultTests.cpp"
 )
@@ -1193,6 +1208,11 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-shared-pipeline-list)
 	add_test(NAME emulator_shader_progress_off
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-shader-progress)
+	add_test(NAME emulator_shader_unpacking_off
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-shader-unpacking)
+	add_test(NAME emulator_unpack_shaders_usage
+	         COMMAND $<TARGET_FILE:kyty_emulator> --unpack-shaders)
+	set_tests_properties(emulator_unpack_shaders_usage PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME emulator_merge_pipeline_lists_usage
 	         COMMAND $<TARGET_FILE:kyty_emulator> --merge-pipeline-lists)
 	set_tests_properties(emulator_merge_pipeline_lists_usage PROPERTIES WILL_FAIL TRUE)
@@ -1256,6 +1276,7 @@ if(BUILD_TESTING)
 	add_test(NAME in_place_readbacks COMMAND $<TARGET_FILE:in_place_readbacks_tests>)
 	add_test(NAME extent_report COMMAND $<TARGET_FILE:extent_report_tests>)
 	add_test(NAME unreal_shader_library COMMAND $<TARGET_FILE:unreal_shader_library_tests>)
+	add_test(NAME shader_unpacker COMMAND $<TARGET_FILE:shader_unpacker_tests>)
 	add_test(NAME device_fault COMMAND $<TARGET_FILE:device_fault_tests>)
 	add_test(NAME command_log COMMAND $<TARGET_FILE:command_log_tests>)
 	add_test(NAME recording_stream COMMAND $<TARGET_FILE:recording_stream_tests>)
@@ -1454,6 +1475,7 @@ if(BUILD_TESTING)
 		in_place_readbacks_tests
 		extent_report_tests
 		unreal_shader_library_tests
+		shader_unpacker_tests
 		device_fault_tests
 		command_log_tests
 		recording_stream_tests

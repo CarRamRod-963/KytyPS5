@@ -231,7 +231,11 @@ public:
 
 	// Adds the code of a created shader of the given ShaderBinaryType unless its content is
 	// known. Returns whether it was new.
-	bool                     Add(uint8_t binary_type, std::span<const uint32_t> code);
+	bool Add(uint8_t binary_type, std::span<const uint32_t> code);
+	// Adds every shader of another store. Returns how many were new.
+	size_t AddAll(const ShaderCodeStore& other);
+	// Whether what is added also reaches a file.
+	[[nodiscard]] bool Persistent() const { return m_file.IsOpen(); }
 	// Finds code by the id of its whole binary or, for a binary whose footer sizes a shorter
 	// program, by the id of the program words that pipeline records name.
 	[[nodiscard]] ShaderCode Find(const ShaderCodeId& id) const;
@@ -241,12 +245,17 @@ public:
 	[[nodiscard]] size_t                 LoadedDroppedBytes() const { return m_dropped; }
 
 private:
+	struct Shader {
+		uint8_t    type = 0;
+		ShaderCode code;
+	};
+
 	void AddProgram(const ShaderCode& code);
 
 	std::filesystem::path                                          m_path;
 	mutable std::mutex                                             m_mutex;
 	ManifestFormat::EntryAppender                                  m_file;
-	std::unordered_map<ShaderCodeId, ShaderCode, ShaderCodeIdHash> m_code;
+	std::unordered_map<ShaderCodeId, Shader, ShaderCodeIdHash>     m_code;
 	std::unordered_map<ShaderCodeId, ShaderCode, ShaderCodeIdHash> m_program;
 	std::array<size_t, 16>                                         m_by_type {};
 	size_t                                                         m_dropped = 0;

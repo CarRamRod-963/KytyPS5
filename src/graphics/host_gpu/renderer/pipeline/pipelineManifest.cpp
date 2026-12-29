@@ -962,8 +962,9 @@ ShaderCodeStore::ShaderCodeStore(std::filesystem::path path): m_path(std::move(p
 		        !r.Get(type) || type >= m_by_type.size() || !GetCode(r, id, *code)) {
 			    return false;
 		    }
-		    if (const auto [found, added] = m_code.try_emplace(id, std::move(code)); added) {
-			    AddProgram(found->second);
+		    if (const auto [found, added] = m_code.try_emplace(id, Shader {type, std::move(code)});
+		        added) {
+			    AddProgram(found->second.code);
 			    m_by_type[type]++;
 			    kept.emplace_back(payload.begin(), payload.end());
 		    }
@@ -989,12 +990,27 @@ bool ShaderCodeStore::Add(uint8_t binary_type, std::span<const uint32_t> code) {
 	if (m_code.contains(id)) {
 		return false;
 	}
-	const auto [found, added] =
-	    m_code.emplace(id, std::make_shared<const std::vector<uint32_t>>(code.begin(), code.end()));
-	AddProgram(found->second);
+	const auto [found, added] = m_code.emplace(
+	    id, Shader {binary_type,
+	                std::make_shared<const std::vector<uint32_t>>(code.begin(), code.end())});
+	AddProgram(found->second.code);
 	m_by_type[binary_type]++;
 	m_file.Append(EncodeCode(KindCreatedCode, binary_type, code));
 	return true;
+}
+
+size_t ShaderCodeStore::AddAll(const ShaderCodeStore& other) {
+	std::vector<Shader> shaders;
+	{
+		std::lock_guard lock(other.m_mutex);
+		shaders.reserve(other.m_code.size());
+		for (const auto& [id, shader]: other.m_code)
+			shaders.push_back(shader);
+	}
+	size_t added = 0;
+	for (const auto& shader: shaders)
+		added += Add(shader.type, *shader.code) ? 1u : 0u;
+	return added;
 }
 
 void ShaderCodeStore::AddProgram(const ShaderCode& code) {
@@ -1009,7 +1025,7 @@ void ShaderCodeStore::AddProgram(const ShaderCode& code) {
 ShaderCode ShaderCodeStore::Find(const ShaderCodeId& id) const {
 	std::lock_guard lock(m_mutex);
 	if (const auto found = m_code.find(id); found != m_code.end()) {
-		return found->second;
+		return found->second.code;
 	}
 	const auto found = m_program.find(id);
 	return found != m_program.end() ? found->second : nullptr;

@@ -1254,6 +1254,15 @@ void TestProgramWords() {
   ShaderCodeStore again(path);
   Check(again.Find(ShaderCodeId::Of(*program)) != nullptr,
         "a loaded store finds the program words");
+
+  ShaderCodeStore other;
+  Check(!other.Persistent() && again.Persistent(),
+        "a store without a file is not persistent");
+  other.Add(3, *vs.code);
+  other.Add(1, binary);
+  Check(again.AddAll(other) == 1 && again.Size() == 2 &&
+            again.CountByType()[3] == 1 && again.CountByType()[1] == 1,
+        "another store's new shaders are added with their types");
 }
 
 // Records of a fork that reads channel orders at run time: they have the same
