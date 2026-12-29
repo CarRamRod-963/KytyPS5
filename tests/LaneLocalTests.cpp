@@ -232,6 +232,20 @@ const Case Cases[] = {
       0xbeea0410, 0xbeae042c, 0x87fe107e, 0xbf860007, 0x7e360285, 0xbefe042e,
       0x7dac3684, 0xbf880003, 0x7e360280, 0x81348134, 0xbf82fff1, 0xbefe042c,
       0x7da43685, 0x7e800281, 0xbefe042c, 0xbf810000}},
+    // s[10:11] = exec; v_cmp_ne_u32 vcc, 0, v1; s[8:9] = exec & vcc; exec =
+    // s[8:9]; v_cmpx_ne_u32 0, v0; s_cbranch_execz L; s_nop; exec = s[8:9];
+    // v_cmpx_ne_u32 0, v0 (the same compare of the same lanes: none again);
+    // L: exec = s[10:11]; v_mov_b32 v2, 1
+    {"repeat",
+     "",
+     {0xbe8a047e, 0x7d8a0280, 0x87886a7e, 0xbefe0408, 0x7daa0080, 0xbf880003,
+      0xbf800000, 0xbefe0408, 0x7daa0080, 0xbefe040a, 0x7e040281, 0xbf810000}},
+    // the same with s[8:9] = s[10:11] for the s_nop: more lanes than the
+    // branch's compare had
+    {"repeat_wider",
+     "EXEC gaining",
+     {0xbe8a047e, 0x7d8a0280, 0x87886a7e, 0xbefe0408, 0x7daa0080, 0xbf880003,
+      0xbe88040a, 0xbefe0408, 0x7daa0080, 0xbefe040a, 0x7e040281, 0xbf810000}},
     // loop_break with exec = exec & ~s[16:17]: VCC holds none of EXEC's lanes
     {"loop_complement",
      "a branch on VCC",

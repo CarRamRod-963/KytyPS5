@@ -71165,6 +71165,23 @@ template <bool loads_first> TestCase ImageLoadsFollowStoresToOneImage() {
   return test;
 }
 
+// The sweeps above, translated one lane per invocation: the lane-local program
+// must still read its own stores through the storage view.
+void CheckLaneLocalImageLoadsAfterStores(VulkanHarness &vulkan) {
+  if (vulkan.SubgroupSize() != 32u) {
+    std::printf("[gpu]     %-32s skipped (no 32-lane subgroups)\n",
+                "LaneLocalImageLoadsAfterStores");
+    return;
+  }
+  ShaderRecompiler::Frontend::SetLaneLocalTranslation(true);
+  const auto test = ImageLoadsFollowStoresToOneImage<false>();
+  Require("LaneLocalImageLoadsAfterStores", "lane-local translation",
+          CompileCase(test, 32u).program.lane_local,
+          "the proof refused lanes that touch only their own texels");
+  RunCase(&vulkan, test);
+  ShaderRecompiler::Frontend::SetLaneLocalTranslation(false);
+}
+
 TestCase ImageStoreR32UintUsesFormatlessStorageImage() {
   using O = ShaderOpcode;
 
@@ -82476,6 +82493,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, ImageLoadsFollowStoresToOneImage<false>());
     RunCase(&vulkan, ImageLoadsFollowStoresToOneImage<true>());
+    CheckLaneLocalImageLoadsAfterStores(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--wave32-lane-groups-only") == 0) {
@@ -83586,6 +83604,7 @@ int main(int argc, char **argv) {
   }
   CheckHelperInvocations(vulkan);
   CheckWave32LaneGroups(&vulkan);
+  CheckLaneLocalImageLoadsAfterStores(vulkan);
   CheckNativeHalfRte(&vulkan);
   CheckMeshOutputEmission();
   vulkan.CheckMeshLayers();
