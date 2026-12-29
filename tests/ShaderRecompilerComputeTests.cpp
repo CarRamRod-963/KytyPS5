@@ -1195,14 +1195,15 @@ struct PipelineCacheTestAccess {
   }
 
   // StartBootPrecompile for a cache without a title: `build` stands for this
-  // emulator build, `loaded` and `covered` for the cache file's data and its
-  // coverage record.
+  // emulator build, `loaded` and `covered` for the cache file's data and the
+  // build of its coverage record, which lacks the last `uncovered` entries.
   static void StartBootPrecompile(PipelineCache &cache, uint64_t build,
-                                  bool loaded,
-                                  std::optional<uint64_t> covered) {
+                                  bool loaded, uint64_t covered,
+                                  size_t uncovered = 0) {
     cache.m_build_key = build;
     cache.m_cache_loaded = loaded;
-    cache.m_loaded_coverage = covered;
+    cache.m_loaded_coverage = Libs::Graphics::DriverCacheCoverage::Record{
+        .build = covered, .entries = cache.RecordedEntries() - uncovered};
     cache.StartBootPrecompile(1, 1);
   }
 
@@ -74296,7 +74297,8 @@ void CheckComputePrecompile(VulkanHarness &vulkan) {
   }
 
   // A driver cache that lacks what this build compiles for the records
-  // (another emulator build filled it, or no data was loaded) gets the recorded
+  // (another emulator build filled it, no data was loaded, or the session that
+  // recorded them ended before the cache was saved again) gets the recorded
   // programs built in the background from the boot, without a stale record; a
   // cache this build covers starts nothing.
   {
@@ -74316,7 +74318,13 @@ void CheckComputePrecompile(VulkanHarness &vulkan) {
                   PipelineCacheTestAccess::CoveredBuild(covered) == 5,
               "a driver cache this build covers started a background build");
     }
-    for (const bool loaded : {true, false}) {
+    struct Lacking {
+      bool loaded;
+      uint64_t covered;
+      size_t uncovered;
+    };
+    for (const auto &lacking :
+         {Lacking{true, 5, 0}, Lacking{false, 5, 0}, Lacking{true, 6, 1}}) {
       PipelineCache cache(graphics, nullptr);
       auto manifest = std::make_unique<ProgramManifest>();
       (void)manifest->Add(*record);
@@ -74324,13 +74332,14 @@ void CheckComputePrecompile(VulkanHarness &vulkan) {
                                                  new_driver_cache());
       const auto history = std::make_shared<DriverCacheHistory>();
       PipelineCacheTestAccess::AttachHistory(cache, history);
-      PipelineCacheTestAccess::StartBootPrecompile(cache, 6, loaded, 5);
+      PipelineCacheTestAccess::StartBootPrecompile(
+          cache, 6, lacking.loaded, lacking.covered, lacking.uncovered);
       Require(name, "boot precompile started",
               PipelineCacheTestAccess::CoverageRunOpen(cache) &&
                   PipelineCacheTestAccess::CoveredBuild(cache) == 0 &&
                   history->StaleCount() == 0,
-              "a driver cache another build filled was not built in the "
-              "background");
+              "a driver cache without the recorded pipelines was not built in "
+              "the background");
       PipelineCacheTestAccess::FinishCoverageRun(cache);
       const auto counts = PipelineCacheTestAccess::PrecompileCounts(cache);
       Require(name, "boot precompile built",

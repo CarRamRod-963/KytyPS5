@@ -3252,9 +3252,7 @@ void PipelineCache::StartBootPrecompile(uint32_t thread_count, uint32_t steady_t
 	if (m_manifest == nullptr || m_driver_cache == nullptr) {
 		return;
 	}
-	const auto recorded =
-	    m_manifest->Records().size() +
-	    (m_pipeline_manifest != nullptr ? m_pipeline_manifest->Pipelines().size() : 0);
+	const auto recorded = RecordedEntries();
 	const auto decision = DriverCacheCoverage::Decide(
 	    {.enabled      = Config::BootPrecompileEnabled() && thread_count != 0,
 	     .other_run    = m_precompile_only || m_rebuild.Running() || m_coverage_run_open,
@@ -3273,8 +3271,15 @@ void PipelineCache::StartBootPrecompile(uint32_t thread_count, uint32_t steady_t
 	                 "build ({}); building them in the background",
 	                 decision == DriverCacheCoverage::Decision::StartEmptyCache
 	                     ? "no cache data was loaded"
+	                 : decision == DriverCacheCoverage::Decision::StartNewEntries
+	                     ? "some were recorded after its last save"
 	                     : "they were built by another emulator build");
 	StartPrecompile(thread_count, steady_thread_count, false);
+}
+
+size_t PipelineCache::RecordedEntries() const {
+	return m_manifest->Size() +
+	       (m_pipeline_manifest != nullptr ? m_pipeline_manifest->Pipelines().size() : 0);
 }
 
 void PipelineCache::UpdateCoverageRun() {
@@ -3678,7 +3683,8 @@ bool PipelineCache::Save() {
 bool PipelineCache::WriteDriverCache() {
 	// Taken first: every pipeline it names is in the data below, and so are the recorded
 	// entries of a covering build.
-	const auto covered = m_covered_build.load();
+	const DriverCacheCoverage::Record covered {
+	    .build = m_covered_build.load(), .entries = m_manifest != nullptr ? RecordedEntries() : 0};
 	std::vector<uint64_t> listed;
 	{
 		std::lock_guard lock(m_list_mutex);
@@ -3719,7 +3725,7 @@ bool PipelineCache::WriteDriverCache() {
 	if (history != nullptr) {
 		WriteDriverHistory(*history, built, hash, stale);
 	}
-	if (covered != 0 && !m_coverage_path.empty() &&
+	if (covered.build != 0 && !m_coverage_path.empty() &&
 	    !DriverCacheCoverage::Store(m_coverage_path,
 	                                DriverCacheCoverage::Signature(signature, hash), covered)) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",

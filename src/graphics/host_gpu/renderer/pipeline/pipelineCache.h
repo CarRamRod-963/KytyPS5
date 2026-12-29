@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/createdShaderBuilds.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCacheCoverage.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheHistory.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheRebuild.h"
 #include "graphics/host_gpu/renderer/pipeline/pendingDrawPolicy.h"
@@ -377,10 +378,10 @@ private:
 	uint32_t                              m_rebuild_steady_threads = 0;
 	std::chrono::steady_clock::time_point m_next_rebuild_check {};
 	// DriverCacheCoverage: this emulator build (zero when unknown), the coverage record next to
-	// the cache file and the build it named for the loaded data, and whether data was loaded.
+	// the cache file as read for the loaded data, and whether data was loaded.
 	uint64_t                m_build_key = 0;
 	std::filesystem::path   m_coverage_path;
-	std::optional<uint64_t> m_loaded_coverage;
+	std::optional<DriverCacheCoverage::Record> m_loaded_coverage;
 	bool                    m_cache_loaded = false;
 	// The build whose recorded entries the driver cache holds (zero: not known to hold them);
 	// a cache file written while it is set gets a coverage record. Read by the cache writer.
@@ -548,6 +549,8 @@ private:
 	// holds the recorded entries.
 	void UpdateCoverageRun();
 	void FinishCoverageRun();
+	// Recorded compute programs plus graphics pipelines.
+	[[nodiscard]] size_t RecordedEntries() const;
 	// Counts the windows of guest flips that tell whether the game renders steadily.
 	void TrackGameRendering(std::chrono::steady_clock::time_point now);
 	void CheckpointDriverCache();

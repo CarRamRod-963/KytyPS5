@@ -20,13 +20,15 @@ namespace Libs::Graphics::DriverCacheCoverage {
 // its first use; the cache lacks them after an emulator build that generates other SPIR-V, after
 // a driver update, and without a cache file. (A stale entry, which the cache keeps but does not
 // provide, is the background rebuild's case: DriverCacheRebuildPolicy.) The cache file carries a
-// coverage record (_PipelineCache/<title>.v1.covered): the emulator build that last built every
-// recorded entry into the cache, tied to the hash of the cache data it was written with. A cache
-// that build covers is left alone. Vulkan-free.
+// coverage record (_PipelineCache/<title>.v2.covered): the emulator build that last built every
+// recorded entry into the cache and how many entries were recorded then, tied to the hash of the
+// cache data it was written with. A cache that covers this build's records is left alone. The
+// manifests take a new entry at once, the cache file its pipeline minutes later: after a session
+// that ended without a last save the manifests hold entries the cache lacks. Vulkan-free.
 
 [[nodiscard]] inline std::filesystem::path PathFor(const std::filesystem::path& directory,
                                                    const std::string&           title_id) {
-	return directory / (title_id + ".v1.covered");
+	return directory / (title_id + ".v2.covered");
 }
 
 // The record's signature: the driver cache's signature and the hash of the cache data
@@ -35,27 +37,37 @@ namespace Libs::Graphics::DriverCacheCoverage {
 [[nodiscard]] inline std::string Signature(std::string_view driver_cache_signature,
                                            uint64_t         cache_payload_hash) {
 	char prefix[32];
-	std::snprintf(prefix, sizeof(prefix), "KytyCover1:%016" PRIx64 ":", cache_payload_hash);
+	std::snprintf(prefix, sizeof(prefix), "KytyCover2:%016" PRIx64 ":", cache_payload_hash);
 	return prefix + std::string(driver_cache_signature);
 }
 
-// The emulator build the record names; none for a missing, damaged or foreign file.
-[[nodiscard]] inline std::optional<uint64_t> Load(const std::filesystem::path& path,
-                                                  std::string_view             signature) {
+// What a cache file covers.
+struct Record {
+	// The emulator build whose pipelines it holds.
+	uint64_t build = 0;
+	// Recorded compute programs plus graphics pipelines when its data was taken.
+	uint64_t entries = 0;
+
+	bool operator==(const Record&) const = default;
+};
+
+// None for a missing, damaged or foreign file.
+[[nodiscard]] inline std::optional<Record> Load(const std::filesystem::path& path,
+                                                std::string_view             signature) {
 	const auto loaded = DriverCacheFile::Load(path, signature);
 	if (loaded.status != DriverCacheFile::LoadStatus::Loaded ||
-	    loaded.payload.size() != sizeof(uint64_t)) {
+	    loaded.payload.size() != sizeof(Record)) {
 		return std::nullopt;
 	}
-	uint64_t build = 0;
-	std::memcpy(&build, loaded.payload.data(), sizeof(build));
-	return build;
+	Record record;
+	std::memcpy(&record, loaded.payload.data(), sizeof(record));
+	return record;
 }
 
 [[nodiscard]] inline bool Store(const std::filesystem::path& path, std::string_view signature,
-                                uint64_t build) {
-	return DriverCacheFile::Store(path, signature, reinterpret_cast<const uint8_t*>(&build),
-	                              sizeof(build));
+                                const Record& record) {
+	return DriverCacheFile::Store(path, signature, reinterpret_cast<const uint8_t*>(&record),
+	                              sizeof(record));
 }
 
 struct Inputs {
@@ -68,8 +80,8 @@ struct Inputs {
 	size_t recorded = 0;
 	// The driver cache was created from the cache file's data.
 	bool cache_loaded = false;
-	// The build the cache file's coverage record names.
-	std::optional<uint64_t> covered;
+	// The cache file's coverage record.
+	std::optional<Record> covered;
 	// This emulator build; zero when unknown.
 	uint64_t build = 0;
 };
@@ -84,6 +96,8 @@ enum class Decision : uint8_t {
 	StartEmptyCache,
 	// The cache was filled by another emulator build (or before coverage was recorded).
 	StartOtherBuild,
+	// Entries were recorded after the cache data was last written.
+	StartNewEntries,
 };
 
 [[nodiscard]] inline Decision Decide(const Inputs& in) {
@@ -96,11 +110,15 @@ enum class Decision : uint8_t {
 	if (!in.cache_loaded) {
 		return Decision::StartEmptyCache;
 	}
-	return in.covered == in.build ? Decision::Covered : Decision::StartOtherBuild;
+	if (!in.covered.has_value() || in.covered->build != in.build) {
+		return Decision::StartOtherBuild;
+	}
+	return in.recorded <= in.covered->entries ? Decision::Covered : Decision::StartNewEntries;
 }
 
 [[nodiscard]] inline bool Starts(Decision decision) {
-	return decision == Decision::StartEmptyCache || decision == Decision::StartOtherBuild;
+	return decision == Decision::StartEmptyCache || decision == Decision::StartOtherBuild ||
+	       decision == Decision::StartNewEntries;
 }
 
 } // namespace Libs::Graphics::DriverCacheCoverage

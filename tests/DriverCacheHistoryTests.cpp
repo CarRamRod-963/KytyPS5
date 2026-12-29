@@ -162,13 +162,15 @@ void TestCoverage() {
   using Decision = Coverage::Decision;
   const auto dir = TempDir();
   const auto path = Coverage::PathFor(dir, "PPSA00000");
-  Check(path.filename() == "PPSA00000.v1.covered", "the record's file name");
+  Check(path.filename() == "PPSA00000.v2.covered", "the record's file name");
   Check(!Coverage::Load(path, "x").has_value(), "no file: no coverage");
   const auto signature = Coverage::Signature(DriverSignature, 0x1234);
   Check(signature != Coverage::Signature(DriverSignature, 0x1235),
         "another cache payload has another signature");
-  Check(Coverage::Store(path, signature, 77), "the record is written");
-  Check(Coverage::Load(path, signature) == 77, "the record names its build");
+  const Coverage::Record record{.build = 77, .entries = 10};
+  Check(Coverage::Store(path, signature, record), "the record is written");
+  Check(Coverage::Load(path, signature) == record,
+        "the record names its build and entries");
   Check(!Coverage::Load(path, Coverage::Signature(DriverSignature, 0x9999))
              .has_value(),
         "a rewritten cache file has no coverage");
@@ -181,10 +183,17 @@ void TestCoverage() {
   Coverage::Inputs in;
   in.recorded = 10;
   in.cache_loaded = true;
-  in.covered = 77;
+  in.covered = record;
   in.build = 77;
   Check(Coverage::Decide(in) == Decision::Covered,
         "a cache this build covers starts nothing");
+  in.recorded = 11;
+  Check(Coverage::Decide(in) == Decision::StartNewEntries,
+        "an entry recorded after the last save (the session crashed) is built");
+  in.recorded = 9;
+  Check(Coverage::Decide(in) == Decision::Covered,
+        "a manifest that lost entries starts nothing");
+  in.recorded = 10;
   in.build = 78;
   Check(Coverage::Decide(in) == Decision::StartOtherBuild,
         "a cache another build filled is built again");
@@ -192,7 +201,7 @@ void TestCoverage() {
   Check(Coverage::Decide(in) == Decision::StartOtherBuild,
         "a cache without a record is built again");
   in.cache_loaded = false;
-  in.covered = 78;
+  in.covered = Coverage::Record{.build = 78, .entries = 10};
   Check(Coverage::Decide(in) == Decision::StartEmptyCache,
         "no cache data: everything is built");
   in.recorded = 0;
@@ -211,6 +220,7 @@ void TestCoverage() {
         "an unknown build would start every session");
   Check(Coverage::Starts(Decision::StartEmptyCache) &&
             Coverage::Starts(Decision::StartOtherBuild) &&
+            Coverage::Starts(Decision::StartNewEntries) &&
             !Coverage::Starts(Decision::Covered) &&
             !Coverage::Starts(Decision::Off),
         "which decisions start a run");
