@@ -425,6 +425,17 @@ void DefineDescriptors(EmitterState& state) {
 				                 counts[index], 0u, IR::NativeBinding(state.program.stage, kind));
 				state.builder.AddName(definition.variable,
 				                      ("image_" + std::to_string(static_cast<uint32_t>(kind))).c_str());
+				// Loads that follow stores (ImageResource::storage_alias) also see those of other
+				// invocations past a barrier.
+				if (state.profile.storage_image_reads &&
+				    std::ranges::any_of(info.images, [&](const IR::ImageResource& image) {
+					    return image.storage_alias != IR::ImageResource::NoStorageAlias &&
+					           IR::DescriptorBindingForImage(info.images[image.storage_alias]) ==
+					               kind;
+				    })) {
+					state.builder.AddAnnotation(spv::OpDecorate, definition.variable,
+					                            spv::DecorationCoherent);
+				}
 				break;
 			}
 		}

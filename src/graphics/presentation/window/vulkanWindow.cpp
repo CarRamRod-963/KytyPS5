@@ -743,6 +743,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.depthClamp  = VK_TRUE;
 #endif
 	device_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+	device_features.shaderStorageImageReadWithoutFormat =
+	    supported2.features.shaderStorageImageReadWithoutFormat;
+	graphics.storage_image_reads_enabled =
+	    device_features.shaderStorageImageReadWithoutFormat == VK_TRUE;
 	device_features.shaderStorageImageMultisample =
 	    supported2.features.shaderStorageImageMultisample;
 	device_features.shaderImageGatherExtended            = VK_TRUE;

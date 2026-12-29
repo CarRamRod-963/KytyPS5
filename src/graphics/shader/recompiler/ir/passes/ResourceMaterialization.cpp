@@ -382,6 +382,66 @@ uint32_t FormatFillSwizzle(Prospero::BufferFormat format) {
 	}
 }
 
+// Whether two T#s name the same texels of their base level: address, format, extent, base level,
+// tiling, type and slices. Swizzle, level count, metadata and sampling fields may differ.
+bool SameBaseLevelTexels(const DescriptorValue& lhs, const DescriptorValue& rhs) {
+	constexpr std::array<uint32_t, 5> Fields {0xffffffffu, 0xdff000ffu, 0xffffffffu, 0xf1f0f000u,
+	                                          0x1fff1fffu};
+	for (size_t i = 0; i < Fields.size(); i++) {
+		if (((lhs.dwords[i] ^ rhs.dwords[i]) & Fields[i]) != 0u) return false;
+	}
+	return true;
+}
+
+// See ResourceSpecialization::Image::storage_alias. Only pairs whose storage view returns what the
+// sampled view does: no conversion or swizzle beyond the format's fill, one sample.
+void FindStorageAliases(const ResourcePlan& program, const ResourceSnapshot& snapshot,
+                        ResourceSpecialization& specialization) {
+	auto& images = specialization.images;
+	if (std::ranges::none_of(program.info.images, &ImageResource::read_after_write) ||
+	    std::ranges::any_of(images, &ResourceSpecialization::Image::fmask)) {
+		return; // fmask resources are compacted away, which renumbers the images
+	}
+	const auto plain = [&](uint32_t index, ImageResourceClass resource_class) {
+		const auto& base  = program.info.images[index];
+		const auto& image = images[index];
+		return base.resource_class == resource_class && !base.atomic && !base.r128 &&
+		       base.mip_mode == ImageMipMode::None && !image.bindless && !image.heap &&
+		       image.indirect_root == ImageResource::NoIndirectImage &&
+		       image.conversion_format == Prospero::BufferFormat::kInvalid &&
+		       image.srgb_decode == Prospero::BufferFormat::kInvalid &&
+		       image.shader_swizzle == ShaderImageIdentitySwizzle &&
+		       image.dimension != Decoder::ImageDimension::Dim2DMsaa &&
+		       image.dimension != Decoder::ImageDimension::Dim2DMsaaArray &&
+		       !NullImageDescriptor(snapshot.images[index]);
+	};
+	const auto count = static_cast<uint32_t>(program.info.images.size());
+	for (uint32_t read = 0; read < count; read++) {
+		if (!program.info.images[read].read_after_write ||
+		    !plain(read, ImageResourceClass::Sampled) || program.info.images[read].depth_compare) {
+			continue;
+		}
+		const auto& descriptor = snapshot.images[read];
+		const auto  format =
+		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
+		const auto swizzle = DescriptorImageSwizzle(descriptor);
+		if (Prospero::IsSrgbFormat(format) ||
+		    (swizzle != FormatFillSwizzle(format) && swizzle != ShaderImageIdentitySwizzle)) {
+			continue;
+		}
+		for (uint32_t write = 0; write < count; write++) {
+			if (program.info.images[write].written && plain(write, ImageResourceClass::Storage) &&
+			    images[write].numeric_class == images[read].numeric_class &&
+			    images[write].dimension == images[read].dimension &&
+			    images[write].cube == images[read].cube &&
+			    SameBaseLevelTexels(snapshot.images[write], descriptor)) {
+				images[read].storage_alias = write;
+				break;
+			}
+		}
+	}
+}
+
 Prospero::BufferFormat ImageConversionFormat(Prospero::BufferFormat format) {
 	return Prospero::RemapTextureFormat(format) != format ? format
 	                                                      : Prospero::BufferFormat::kInvalid;
@@ -2105,6 +2165,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			}
 		}
 	}
+	FindStorageAliases(program, snapshot, specialization);
 	CompactImages(snapshot.images, [&](size_t index) { return !specialization.images[index].fmask; });
 	return true;
 }
@@ -3668,9 +3729,14 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.heap                       = source.heap;
 		image.bindless                   = source.bindless;
 		image.bindless_byte_keys         = source.bindless_byte_keys;
+		image.storage_alias              = source.storage_alias;
 		image.indirect_resources.clear();
 	}
 	for (uint32_t index = 0; index < images.size(); index++) {
+		const auto alias = images[index].storage_alias;
+		EXIT_IF(alias != ImageResource::NoStorageAlias &&
+		        (alias >= images.size() ||
+		         images[alias].resource_class != ImageResourceClass::Storage));
 		const auto root = images[index].indirect_root;
 		if (root != ImageResource::NoIndirectImage) {
 			EXIT_IF(root >= images.size());

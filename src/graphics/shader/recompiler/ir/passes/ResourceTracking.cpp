@@ -5023,9 +5023,40 @@ PatternCopyPlan RecognizePatternCopy(const Program& program, const Decoder::Prog
 
 } // namespace
 
+// Marks the sampled images whose unfiltered loads can run after an image store of the same
+// invocation (later in its block, or in a block its block reaches).
+static void MarkImageReadsAfterWrites(Program& program) {
+	std::unordered_set<const Block*> reached;
+	std::vector<const Block*>        pending;
+	const auto                       mark = [&](const Block& block, bool written) {
+		for (const auto& inst: block) {
+			if (inst.GetOpcode() == ValueOpcode::ImageWrite) {
+				if (!written && !reached.contains(&block)) pending.push_back(&block);
+				written = true;
+			} else if (written && inst.GetOpcode() == ValueOpcode::ImageRead) {
+				const auto& memory = program.memory_info[inst.Flags<MemoryFlags>().index];
+				if (!memory.image_has_mip)
+					program.info.images[memory.resource].read_after_write = true;
+			}
+		}
+	};
+	for (const auto* block: program.blocks)
+		mark(*block, false);
+	while (!pending.empty()) {
+		const auto* block = pending.back();
+		pending.pop_back();
+		for (const auto* next: block->ImmSuccessors()) {
+			if (reached.insert(next).second) pending.push_back(next);
+		}
+	}
+	for (const auto* block: reached)
+		mark(*block, true);
+}
+
 void TrackResources(Program& program, const Decoder::Program& decoded, const CFG::Graph& native_cfg,
                     ShaderStageInputInfo input) {
 	Tracker(program, decoded, native_cfg, input).Run();
+	MarkImageReadsAfterWrites(program);
 	program.uniform_fill = RecognizePatternFill(program, decoded, input);
 	program.pattern_copy = RecognizePatternCopy(program, decoded, input);
 }

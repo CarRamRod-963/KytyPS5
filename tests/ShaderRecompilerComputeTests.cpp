@@ -2243,6 +2243,8 @@ struct TestCase {
   u32 sampled_image_view_base_layer = 0;
   u32 sampled_image_view_layers = 0;
   std::vector<u32> storage_image_rgba;
+  // The sampled binding is a view of the storage image, as T#s of one address.
+  bool sampled_image_is_storage = false;
   std::vector<u32> expected_storage_image_rgba;
   vk::Format storage_image_format = vk::Format::eR32G32B32A32Sfloat;
   u32 storage_image_dwords_per_pixel = 4;
@@ -2698,6 +2700,9 @@ LoadedResourcePlan(const char *name,
 // Cleared to emit pixel quad permutes as shuffles (--no-quad-helper-reads).
 bool g_quad_helper_reads = true;
 
+// Set where the device enables shaderStorageImageReadWithoutFormat.
+bool g_storage_image_reads = false;
+
 // Whether a SPIR-V module holds an instruction with the opcode.
 bool SpirvHasOpcode(const std::vector<uint32_t> &spirv, uint32_t opcode) {
   for (size_t at = 5; at < spirv.size();) {
@@ -2724,6 +2729,7 @@ DeviceProfile(const ShaderRecompiler::Spirv::Profile &profile) {
   ret.mesh_outputs_at_entry |= g_mesh_outputs_at_entry;
   ret.mesh_layer_windows |= g_mesh_layer_windows;
   ret.quad_helper_reads &= g_quad_helper_reads;
+  ret.storage_image_reads |= g_storage_image_reads;
   return ret;
 }
 
@@ -42754,6 +42760,11 @@ private:
     // The emulator requires and enables it; speculated buffer loads rely on it.
     device_features.robustBufferAccess = true;
     device_features.shaderStorageImageWriteWithoutFormat = true;
+    device_features.shaderStorageImageReadWithoutFormat =
+        available_features.shaderStorageImageReadWithoutFormat;
+    g_storage_image_reads =
+        device_features.shaderStorageImageReadWithoutFormat == VK_TRUE &&
+        std::getenv("KYTY_TEST_NO_STORAGE_IMAGE_READS") == nullptr;
     device_features.shaderStorageImageMultisample =
         available_features.shaderStorageImageMultisample;
     device_features.shaderImageGatherExtended = true;
@@ -43356,7 +43367,7 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
     gds_buffer =
         vulkan->CreateStorageBuffer(test.name, test.gds_initial, gds_dwords);
   }
-  if (needs_sampled_image) {
+  if (needs_sampled_image && !test.sampled_image_is_storage) {
     auto sampled_mips = test.sampled_image_rgba_mips;
     auto sampled_format = test.sampled_image_format;
     auto sampled_dwords_per_pixel = test.sampled_image_dwords_per_pixel;
@@ -43388,7 +43399,10 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
             : vk::Format::eR32Uint;
     storage_image = vulkan->CreateImage2D(
         test.name, test.image_width, test.image_height,
-        test.storage_image_format, vk::ImageUsageFlagBits::eStorage,
+        test.storage_image_format,
+        vk::ImageUsageFlagBits::eStorage |
+            (test.sampled_image_is_storage ? vk::ImageUsageFlagBits::eSampled
+                                           : vk::ImageUsageFlags{}),
         test.storage_image_rgba, test.storage_image_dwords_per_pixel,
         vk::ImageLayout::eGeneral);
     storage_image_uint = vulkan->CreateImage2D(
@@ -43404,7 +43418,9 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
   }
 
   vulkan->Dispatch(test, compiled, buffer, needs_gds ? &gds_buffer : nullptr,
-                   needs_sampled_image ? &sampled_image : nullptr,
+                   test.sampled_image_is_storage ? &storage_image
+                   : needs_sampled_image         ? &sampled_image
+                                                 : nullptr,
                    needs_storage_image ? &storage_image : nullptr,
                    needs_storage_image ? &storage_image_uint : nullptr,
                    sampler);
@@ -71014,6 +71030,109 @@ TestCase ImageStoreR32SintUsesRawUintView() {
   return test;
 }
 
+// Each of 64 lanes sweeps its own row of one image several times: per step it
+// loads a = texel[i] and b = texel[i + 1] through s[0:7], then stores texel[i]
+// = b + 1 and texel[i + 1] = a + 2 through s[8:15], a T# of the same address,
+// so every step reads what the step before it wrote. Saros relaxes the hair of
+// a swamp enemy this way. With `loads_first` the stores follow every load,
+// which leaves the sampled view.
+template <bool loads_first> TestCase ImageLoadsFollowStoresToOneImage() {
+  using O = ShaderOpcode;
+  constexpr u32 Last = 63;
+  constexpr u32 Rows = 64;
+  constexpr u32 Sweeps = loads_first ? 1 : 8;
+
+  std::vector<u32> code;
+  code.push_back(EncodeVop1(0x01, 21, 256u + 0u)); // v21 = v0, the thread id
+  code.push_back(EncodeVop1(0x01, 23, 256u + 0u));
+  code.push_back(EncodeSMovB32(101, InlineU32(0)));
+  const auto sweep = code.size();
+  code.push_back(EncodeSMovB32(100, InlineU32(0)));
+  const auto step = code.size();
+  code.push_back(EncodeVop1(0x01, 20, 100));
+  code.push_back(EncodeSop2(0x00, 100, 100, InlineU32(1)));
+  code.push_back(EncodeVop1(0x01, 22, 100));
+  code.push_back(EncodeMimg0(0x00, 0xf)); // v[8:11] = texel[i + 1]
+  code.push_back(EncodeMimg1(8, 22));
+  code.push_back(EncodeMimg0(0x00, 0xf)); // v[4:7] = texel[i]
+  code.push_back(EncodeMimg1(4, 20));
+  const auto store = [&] {
+    code.push_back(EncodeVop2(0x03, 8, 242u /* 1.0 */, 8));
+    code.push_back(EncodeVop2(0x03, 4, 244u /* 2.0 */, 4));
+    code.push_back(EncodeMimg0(0x08, 0xf));
+    code.push_back(EncodeMimg1(8, 20, 2));
+    code.push_back(EncodeMimg0(0x08, 0xf));
+    code.push_back(EncodeMimg1(4, 22, 2));
+  };
+  const auto branch_back = [&](size_t target) {
+    code.push_back(EncodeSopp(
+        0x05, static_cast<u32>(static_cast<int32_t>(target) -
+                               static_cast<int32_t>(code.size()) - 1)));
+  };
+  if (!loads_first) {
+    store();
+  }
+  code.push_back(EncodeSopc(0x0a, 100, InlineU32(Last)));
+  branch_back(step);
+  code.push_back(EncodeSop2(0x00, 101, 101, InlineU32(1)));
+  code.push_back(EncodeSopc(0x0a, 101, InlineU32(Sweeps)));
+  branch_back(sweep);
+  if (loads_first) {
+    store();
+  }
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = loads_first ? "ImageLoadsBeforeStoresToOneImage"
+                          : "ImageLoadsFollowStoresToOneImage";
+  test.code = code;
+  test.user_data =
+      MakeStorageTextureData(Prospero::BufferFormat::k32_32_32_32Float);
+  test.user_data[3] |= DstSel(4, 5, 6, 7);
+  std::copy_n(test.user_data.begin(), 8, test.user_data.begin() + 8);
+  test.has_user_data = true;
+  test.has_compute_info = true;
+  test.compute_info.threads_num[0] = Rows;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64;
+  test.image_width = Last + 1;
+  test.image_height = Rows;
+  test.sampled_image_is_storage = true;
+  std::vector<float> texels((Last + 1) * Rows);
+  test.storage_image_rgba.resize(texels.size() * 4);
+  for (u32 i = 0; i < texels.size(); i++) {
+    texels[i] = static_cast<float>(i);
+    test.storage_image_rgba[i * 4] = std::bit_cast<u32>(texels[i]);
+  }
+  for (u32 row = 0; row < Rows; row++) {
+    auto *texel = &texels[row * (Last + 1)];
+    for (u32 sweeps = 0; sweeps < Sweeps; sweeps++) {
+      for (u32 i = loads_first ? Last - 1 : 0; i < Last; i++) {
+        const auto first = texel[i];
+        texel[i] = texel[i + 1] + 1.0f;
+        texel[i + 1] = first + 2.0f;
+      }
+    }
+  }
+  test.expected_storage_image_rgba.resize(texels.size() * 4);
+  for (u32 i = 0; i < texels.size(); i++) {
+    test.expected_storage_image_rgba[i * 4] = std::bit_cast<u32>(texels[i]);
+  }
+  if (loads_first ||
+      std::getenv("KYTY_TEST_NO_STORAGE_IMAGE_READS") != nullptr) {
+    test.required_spirv = {"OpImageFetch"};
+    test.forbidden_spirv = {"OpImageRead"};
+  } else {
+    test.required_spirv = {"OpImageRead",
+                           "OpCapability StorageImageReadWithoutFormat"};
+    test.forbidden_spirv = {"OpImageFetch"};
+  }
+  test.opcodes = {O::V_MOV_B32, O::IMAGE_LOAD, O::IMAGE_STORE, O::S_ENDPGM};
+  return test;
+}
+
 TestCase ImageStoreR32UintUsesFormatlessStorageImage() {
   using O = ShaderOpcode;
 
@@ -73453,6 +73572,8 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageStoreYzwxUsesInverseSwizzle);
   AddCase(ImageStoreR32FloatUsesFormatlessStorageImage);
   AddCase(ImageStoreR32SintUsesRawUintView);
+  AddCase(ImageLoadsFollowStoresToOneImage<false>);
+  AddCase(ImageLoadsFollowStoresToOneImage<true>);
   AddCase(ImageStoreR32UintUsesFormatlessStorageImage);
   AddCase(ImageStorePackedUintSaturatesChannels);
   AddCase(ImageStorePackedUintHonorsSparseDmask);
@@ -82239,6 +82360,13 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunGraphicsCase(&vulkan, GraphicsObjectPrimitiveId(false));
     RunGraphicsCase(&vulkan, GraphicsObjectPrimitiveId(true));
+    return 0;
+  }
+  if (argc == 2 &&
+      std::strcmp(argv[1], "--image-loads-after-stores-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, ImageLoadsFollowStoresToOneImage<false>());
+    RunCase(&vulkan, ImageLoadsFollowStoresToOneImage<true>());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--wave32-lane-groups-only") == 0) {

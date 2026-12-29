@@ -79,7 +79,13 @@ MakeRecord(uint32_t seed, std::shared_ptr<const std::vector<uint32_t>> code) {
   image.cube = true;
   image.bindless = (seed & 1u) != 0;
   image.heap = (seed & 2u) != 0;
-  record.specialization.images = {image};
+  Specialization::Image aliased;
+  aliased.storage_alias = 2;
+  Specialization::Image mapped;
+  mapped.indirect_root = 0;
+  mapped.indirect_mapping_offset = 9;
+  record.specialization.images = {image, aliased, Specialization::Image{},
+                                  mapped};
   record.specialization.samplers.resize(3);
   record.specialization.samplers[2].indirect_search_iterations = 7;
   record.spirv_hash = 0xabcdef00u + seed;

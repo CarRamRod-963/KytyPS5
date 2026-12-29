@@ -343,7 +343,8 @@ ShaderRecompiler::Spirv::Profile HostShaderProfile(const GraphicContext& graphic
 	        .wave32_lane_groups         = lane_groups.graphics,
 	        .wave32_lane_groups_mesh    = lane_groups.mesh,
 	        .wave32_lane_groups_compute = lane_groups.compute,
-	        .quad_helper_reads          = Config::QuadHelperReadsEnabled()};
+	        .quad_helper_reads          = Config::QuadHelperReadsEnabled(),
+	        .storage_image_reads        = graphics.storage_image_reads_enabled};
 }
 
 bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
@@ -969,7 +970,7 @@ struct PipelineCache::ProgramCache {
 			if (a == b) continue;
 			LOGF("Permutation: %s %016" PRIx64 " image %zu numeric %u->%u dimension %u->%u mips "
 			     "%u->%u conversion %u->%u swizzle %u->%u root %u->%u mapping %u->%u iterations "
-			     "%u->%u cube %d->%d fmask %d->%d bindless %d->%d\n",
+			     "%u->%u cube %d->%d fmask %d->%d bindless %d->%d storage alias %d->%d\n",
 			     stage_name, hash, i, static_cast<uint32_t>(a.numeric_class),
 			     static_cast<uint32_t>(b.numeric_class), static_cast<uint32_t>(a.dimension),
 			     static_cast<uint32_t>(b.dimension), a.mip_count, b.mip_count,
@@ -977,7 +978,8 @@ struct PipelineCache::ProgramCache {
 			     a.shader_swizzle, b.shader_swizzle, a.indirect_root, b.indirect_root,
 			     a.indirect_mapping_offset, b.indirect_mapping_offset, a.indirect_search_iterations,
 			     b.indirect_search_iterations, a.cube ? 1 : 0, b.cube ? 1 : 0, a.fmask ? 1 : 0,
-			     b.fmask ? 1 : 0, a.bindless ? 1 : 0, b.bindless ? 1 : 0);
+			     b.fmask ? 1 : 0, a.bindless ? 1 : 0, b.bindless ? 1 : 0,
+			     static_cast<int>(a.storage_alias), static_cast<int>(b.storage_alias));
 			return;
 		}
 		for (size_t i = 0; i < now.samplers.size(); ++i) {

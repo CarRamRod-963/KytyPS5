@@ -77,6 +77,9 @@ struct Profile {
 	// Quad DPP permutes of pixel shaders read through quad operations, which include helper
 	// invocations on every vendor; AMD leaves helpers out of the shuffle and ballot otherwise used.
 	bool quad_helper_reads = true;
+	// shaderStorageImageReadWithoutFormat: loads that can follow a store to the same image read
+	// through its storage view (ResourceSpecialization::Image::storage_alias).
+	bool storage_image_reads = false;
 };
 
 inline constexpr Profile DefaultProfile {};

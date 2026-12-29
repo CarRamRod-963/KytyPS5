@@ -1063,6 +1063,20 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				        const auto& candidate = state.program.info.images[resource];
 				        const auto dimension = candidate.dimension;
 				        const auto& dimension_info = ImageDimensionInfoFor(dimension);
+				        if (candidate.storage_alias != IR::ImageResource::NoStorageAlias &&
+				            array_index == 0u && !mem.image_has_mip &&
+				            state.profile.storage_image_reads) {
+					        // The load can follow a store to the same texel (see
+					        // ResourceSpecialization::Image::storage_alias).
+					        state.builder.RequireCapability(
+					            spv::CapabilityStorageImageReadWithoutFormat);
+					        const auto texel = state.builder.AllocateId();
+					        state.builder.AddFunction(
+					            spv::OpImageRead, result_type, texel,
+					            LoadImageDescriptor(state, candidate.storage_alias),
+					            CoordU32(ctx, mem, *address, dimension));
+					        return texel;
+				        }
 				        const auto descriptor = LoadImageDescriptor(state, resource, 0u, array_index);
 				        const auto fetched = state.builder.AllocateId();
 				        const auto coord = CoordU32(ctx, mem, *address, dimension);

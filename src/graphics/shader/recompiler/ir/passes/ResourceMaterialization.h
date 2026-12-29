@@ -56,6 +56,10 @@ struct ResourceSpecialization {
 		bool                          bindless_byte_keys             = false;
 		// See Buffer::indirect_mapping_header.
 		bool                          indirect_mapping_header        = false;
+		// The storage image of the program with the same T# texels: a load that can follow a store
+		// reads through its storage view. The guest reads its own stores back from the L0 cache,
+		// but Vulkan makes them visible to storage reads only, never to a sampled view.
+		uint32_t                      storage_alias = ImageResource::NoStorageAlias;
 		bool                          operator==(const Image&) const = default;
 	};
 

@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/manifestFormat.h"
 
 #include <system_error>
+#include <utility>
 #include <xxhash.h>
 
 namespace Libs::Graphics::ManifestFormat {
@@ -10,11 +11,15 @@ using Specialization = ShaderRecompiler::IR::ResourceSpecialization;
 // Serialized field by field; these trip when a stored struct changes so that the formats are
 // revisited (a new field must be stored, or the versions bumped).
 static_assert(sizeof(Specialization::Buffer) == 32);
-static_assert(sizeof(Specialization::Image) == 44);
+static_assert(sizeof(Specialization::Image) == 48);
 static_assert(sizeof(Specialization::Sampler) == 16);
 
 namespace {
 constexpr size_t EntryHeaderSize = sizeof(uint32_t) + sizeof(uint64_t);
+
+bool HasKeyMap(const Specialization::Image& image) {
+	return image.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+}
 } // namespace
 
 void PutSpecialization(Writer& w, const Specialization& specialization,
@@ -40,7 +45,9 @@ void PutSpecialization(Writer& w, const Specialization& specialization,
 		w.PutEnum(image.conversion_format);
 		w.Put(image.shader_swizzle);
 		w.Put(image.indirect_root);
-		w.Put(image.indirect_mapping_offset);
+		// A direct image has no key map: the word holds its storage alias plus one, so the formats
+		// keep their versions (builds before the alias ignore it, and wrote zero).
+		w.Put(HasKeyMap(image) ? image.indirect_mapping_offset : image.storage_alias + 1u);
 		w.Put(image.indirect_search_iterations);
 		w.PutBool(image.cube);
 		w.PutBool(image.fmask);
@@ -103,6 +110,13 @@ bool GetSpecialization(Reader& r, Specialization& specialization, Specialization
 		    !r.GetBool(image.bindless_byte_keys) || !get_header(image.indirect_mapping_header) ||
 		    !get_heap(image.heap) || !get_srgb(image)) {
 			return false;
+		}
+		if (!HasKeyMap(image)) {
+			image.storage_alias = std::exchange(image.indirect_mapping_offset, 0u) - 1u;
+			if (image.storage_alias != ShaderRecompiler::IR::ImageResource::NoStorageAlias &&
+			    image.storage_alias >= count) {
+				return false;
+			}
 		}
 	}
 	if (!r.Get(count) || count > MaxResources) {

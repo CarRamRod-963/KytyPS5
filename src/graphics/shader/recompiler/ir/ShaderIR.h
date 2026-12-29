@@ -162,6 +162,7 @@ constexpr uint32_t ShaderImageIdentitySwizzle = 0x00000facu;
 
 struct ImageResource {
 	static constexpr uint32_t NoIndirectImage = UINT32_MAX;
+	static constexpr uint32_t NoStorageAlias  = UINT32_MAX;
 
 	uint32_t                      source            = 0;
 	uint32_t                      descriptor_index  = UINT32_MAX;
@@ -197,6 +198,10 @@ struct ImageResource {
 	bool                          bindless          = false;
 	// The key is a byte offset into the heap's DWORD records (ResourceSpecialization::Image).
 	bool bindless_byte_keys = false;
+	// An unfiltered load of this image can run after a store to an image in the same program.
+	bool read_after_write = false;
+	// The written storage image that names the same texels (ResourceSpecialization::Image).
+	uint32_t storage_alias = NoStorageAlias;
 
 	bool operator==(const ImageResource& other) const = default;
 };
