@@ -360,36 +360,61 @@ const QVariantMap &EarlierDefaults() {
   return values;
 }
 
+// The settings added since v0.1.26, with their defaults. A settings file of an
+// earlier launcher lacks them and gets the defaults.
+const QVariantMap &AddedDefaults() {
+  static const QVariantMap values{{"skip_pending_draws", "true"}};
+  return values;
+}
+
+const QVariantMap &CurrentDefaults() {
+  static const QVariantMap values = [] {
+    auto all = EarlierDefaults();
+    all.insert(AddedDefaults());
+    return all;
+  }();
+  return values;
+}
+
+// EarlierArgs plus those of the added settings.
+QStringList ExpectedArgs(const QVariantMap &values) {
+  auto args = EarlierArgs(values);
+  if (values.value("skip_pending_draws").toString() != QStringLiteral("true")) {
+    args << QStringLiteral("--no-skip-pending-draws");
+  }
+  return args;
+}
+
 } // namespace
 
 TEST(ForkSettingsTest, KeysAndDefaultsAreThoseOfEarlierLaunchers) {
-  EXPECT_EQ(ToValues(ForkSettings()), EarlierDefaults());
+  EXPECT_EQ(ToValues(ForkSettings()), CurrentDefaults());
 }
 
 TEST(ForkSettingsTest, ArgumentsAreThoseOfEarlierLaunchers) {
-  EXPECT_EQ(CurrentArgs(EarlierDefaults()), EarlierArgs(EarlierDefaults()));
+  EXPECT_EQ(CurrentArgs(CurrentDefaults()), ExpectedArgs(CurrentDefaults()));
 
   const auto others = OtherValues();
-  ASSERT_GE(others.size(), 23u);
+  ASSERT_GE(others.size(), 24u);
   for (const auto &[key, value] : others) {
-    auto values = EarlierDefaults();
+    auto values = CurrentDefaults();
     values.insert(key, value);
-    EXPECT_NE(CurrentArgs(values), EarlierArgs(EarlierDefaults()))
+    EXPECT_NE(CurrentArgs(values), ExpectedArgs(CurrentDefaults()))
         << key.toStdString() << " passes nothing";
-    EXPECT_EQ(CurrentArgs(values), EarlierArgs(values))
+    EXPECT_EQ(CurrentArgs(values), ExpectedArgs(values))
         << key.toStdString() << "=" << value.toStdString();
   }
 
   std::mt19937 random(1);
   for (int i = 0; i < 500; i++) {
-    auto values = EarlierDefaults();
+    auto values = CurrentDefaults();
     for (const auto &[key, value] : others) {
       if (random() % 2 != 0) {
         values.insert(key, value);
       }
     }
     ASSERT_EQ(ToValues(FromValues(values)), values);
-    ASSERT_EQ(CurrentArgs(values), EarlierArgs(values)) << i;
+    ASSERT_EQ(CurrentArgs(values), ExpectedArgs(values)) << i;
   }
 }
 
@@ -400,7 +425,7 @@ TEST(ForkSettingsTest, ReplacedUpstreamOptionsAreTakenOut) {
                    "--redzone", "--rd"};
   ForkSettings::AddArgs(args, Configuration());
   EXPECT_EQ(args, (QStringList{"--fullscreen", "--rd"} +
-                   EarlierArgs(EarlierDefaults())));
+                   ExpectedArgs(CurrentDefaults())));
 }
 
 TEST(ForkSettingsTest, AnUnknownChoiceReadsAsTheDefault) {
@@ -408,7 +433,7 @@ TEST(ForkSettingsTest, AnUnknownChoiceReadsAsTheDefault) {
                                            {"in_place_readbacks", 7},
                                            {"shader_simplification", ""},
                                            {"mesh_layer_windows", "x"}}));
-  EXPECT_EQ(values, EarlierDefaults());
+  EXPECT_EQ(values, CurrentDefaults());
 }
 
 // Settings from before the three-way choice stored a checkbox.
@@ -451,7 +476,7 @@ TEST_F(LauncherConfigurationTests, KeysNoLongerUsedAreIgnored) {
 
 TEST_F(LauncherConfigurationTests, ExportedSettingsLoadAgain) {
   Configuration exported;
-  auto values = EarlierDefaults();
+  auto values = CurrentDefaults();
   for (const auto &[key, value] : OtherValues()) {
     values.insert(key, value);
   }
@@ -532,7 +557,17 @@ TEST(ForkSettingsTest, ASettingsFileOfV0126StaysAsItIs) {
     game.WriteSettings(&s);
     s.endArray();
   }
-  const auto after = contents();
+  auto after = contents();
+  for (auto it = AddedDefaults().constBegin(); it != AddedDefaults().constEnd();
+       ++it) {
+    for (const auto *section :
+         {"GlobalConfiguration/", "GameConfigurations/1\\"}) {
+      const auto key = QLatin1String(section) + it.key();
+      EXPECT_FALSE(before.contains(key));
+      EXPECT_EQ(after.take(key).toString(), it.value().toString())
+          << key.toStdString();
+    }
+  }
   EXPECT_EQ(after.keys(), before.keys());
   for (auto it = before.constBegin(); it != before.constEnd(); ++it) {
     EXPECT_EQ(after.value(it.key()).toString(), it.value().toString())
@@ -543,7 +578,7 @@ TEST(ForkSettingsTest, ASettingsFileOfV0126StaysAsItIs) {
   Configuration started;
   started.CopyEmulatorSettingsFrom(game);
   EXPECT_EQ(ToValues(started.fork), ToValues(game.fork));
-  EXPECT_NE(ToValues(started.fork), EarlierDefaults());
+  EXPECT_NE(ToValues(started.fork), CurrentDefaults());
 }
 
 namespace {
@@ -579,10 +614,10 @@ TEST(ForkSettingsPageTest, ThePageHoldsEverySetting) {
   page.Load(ForkSettings());
   ForkSettings stored = FromValues({{"lazy_bda_sync", "false"}});
   page.Store(stored);
-  EXPECT_EQ(ToValues(stored), EarlierDefaults());
+  EXPECT_EQ(ToValues(stored), CurrentDefaults());
 
   for (const auto &[key, value] : OtherValues()) {
-    auto values = EarlierDefaults();
+    auto values = CurrentDefaults();
     values.insert(key, value);
     page.Load(FromValues(values));
     ForkSettings read;
@@ -603,7 +638,7 @@ TEST(ForkSettingsPageTest, ThePageHoldsEverySetting) {
     }
     ForkSettings read;
     page.Store(read);
-    auto values = EarlierDefaults();
+    auto values = CurrentDefaults();
     values.insert(key, value);
     EXPECT_EQ(ToValues(read), values) << key.toStdString();
   }

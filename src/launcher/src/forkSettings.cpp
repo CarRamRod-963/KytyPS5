@@ -100,4 +100,5 @@ void ForkSettings::AddArgs(QStringList& args, const Configuration& info) {
 	if (fork.mesh_layer_windows != MeshLayerWindows::Auto) {
 		args << "--mesh-layer-windows" << EnumToText(fork.mesh_layer_windows);
 	}
+	flag(!fork.skip_pending_draws, "--no-skip-pending-draws");
 }

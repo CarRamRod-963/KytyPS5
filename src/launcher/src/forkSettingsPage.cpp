@@ -90,6 +90,10 @@ void ForkSettingsPage::AddRows(QVBoxLayout* left, QVBoxLayout* right) {
 	       tr("Count the samples of occlusion queries on the GPU, so hidden lights and objects "
 	          "stay hidden and the game can skip drawing them. On by default; turned off, the "
 	          "game treats every query as visible and draws more."));
+	AddBox(rows, &ForkSettings::skip_pending_draws, "checkBox_skip_pending_draws",
+	       tr("Draw objects late instead of pausing for a new shader"),
+	       tr("An object whose shader is new appears up to 2 seconds late instead of the whole "
+	          "game stopping. Untick this if something stays missing or looks wrong."));
 	AddBox(rows, &ForkSettings::emulate_wave64, "checkBox_emulate_wave64",
 	       tr("Emulate wave64 compute and mesh shaders"),
 	       tr("Run wave64 compute and mesh shaders 32 lanes wide, as on GPUs with 32-lane "

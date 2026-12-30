@@ -57,6 +57,7 @@ public:
 	bool                 no_mesh_outputs_at_entry  = false;
 	bool                 no_native_half_rte        = false;
 	MeshLayerWindows     mesh_layer_windows        = MeshLayerWindows::Auto;
+	bool                 skip_pending_draws        = true;
 
 	// Calls visit(key, member) for every setting; the key is its name in settings files.
 	template <class Settings, class Visitor>
@@ -84,6 +85,7 @@ public:
 		visit("no_mesh_outputs_at_entry", s.no_mesh_outputs_at_entry);
 		visit("no_native_half_rte", s.no_native_half_rte);
 		visit("mesh_layer_windows", s.mesh_layer_windows);
+		visit("skip_pending_draws", s.skip_pending_draws);
 	}
 
 	// Adds the settings to a configuration's values and takes out the keys of upstream settings
